@@ -119,11 +119,14 @@ describe('navigation, access and settings search', () => {
     const links = within(screen.getByRole('navigation', { name: 'Settings' })).getAllByRole('link');
     expect(links.map((a) => a.textContent)).toEqual([
       'Notifications',
+      'Profile',
       'Sessions',
       'Connected accounts',
       'Mobile devices',
       'Personal webhooks',
+      'Calendar',
       'Appearance',
+      'Preferences',
     ]);
     expect(api.calls.some((c) => c.url.pathname.includes('/integrations'))).toBe(false);
   });

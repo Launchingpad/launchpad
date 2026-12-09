@@ -30,9 +30,11 @@ import {
 import styles from './git.module.css';
 import settings from '../settings.module.css';
 import ui from '../../../styles/ui.module.css';
+import { useDisplayFormats } from '../../../lib/time';
 
 /** Settings, Integrations, one connection (LAUN-9, decisions-T17 #47). */
 export function IntegrationPage() {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const { integration: id = '' } = useParams();
   const org = useOrgSlug();
   const q = useGitIntegration(id);

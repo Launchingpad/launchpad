@@ -13,6 +13,8 @@ const CSRF_EXEMPT = new Set([
   '/api/v1/signups',
   '/api/v1/signups/confirm',
   '/api/v1/invites/accept',
+  // LAUN-298: the link in the mail to the old address. Public, reads no cookie, the token is in the body.
+  '/api/v1/email-change/old-address',
 ]);
 // LAUN-36: the one-click unsubscribe route. Public, reads no cookie, and the token is in the path.
 const CSRF_EXEMPT_PREFIX = '/api/v1/notifications/unsubscribe/';

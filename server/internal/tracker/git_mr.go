@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"time"
 
@@ -122,6 +123,13 @@ func (s *Service) applyStandalone(ctx context.Context, hook GitHook, onlyTeam *u
 		if err != nil {
 			return err
 		}
+		// A backfill reads old links: its link changes are no news for an
+		// assignee, so no outcome word is sent (LAUN-311, decisions-T68 #4).
+		for _, e := range evs {
+			if p, ok := e.Event.Payload.(map[string]any); ok {
+				delete(p, "mrOutcome")
+			}
+		}
 		if err := events.EmitAll(ctx, q, hook.OrgID, evs); err != nil {
 			return err
 		}
@@ -217,10 +225,14 @@ pages:
 				Provider: integ.Provider, Kind: scm.KindChange, RepoKey: row.RepoKey, RepoPath: row.RepoPath,
 				Number: c.Number, Action: scm.ActionOpened, URL: c.URL, Title: c.Title, SourceBranch: c.SourceBranch,
 				Description: c.Description, Author: c.Author, Draft: c.Draft, HeadSHA: c.HeadSHA,
-				Review: c.Review, ReviewRead: c.ReviewKnown, Checks: c.Checks, OccurredAt: c.UpdatedAt,
+				Review: c.Review, ReviewRead: c.ReviewKnown, Reviewers: c.Reviewers, ReviewersRead: c.ReviewersKnown,
+				Checks: c.Checks, OccurredAt: c.UpdatedAt,
 			}
 			if _, err := validateLinkURL(ev.URL); err != nil {
 				continue // a change the host gave no usable URL for is not linked
+			}
+			if err := s.vetEventURL(ctx, s.q, hook, &ev); err != nil {
+				return BackfillResult{}, err
 			}
 			// The host's review state (LAUN-96): the list answer may not carry it.
 			// A read that fails keeps the stored review (the change is still
@@ -267,6 +279,27 @@ func refuseUnmappedBackfill(ctx context.Context, q *dbq.Queries, orgID uuid.UUID
 	}
 	if restricted {
 		return conflict("some members see only selected teams, so this repository needs a team before a backfill")
+	}
+	return nil
+}
+
+// vetEventURL clears ev.URL when its host is not the web host of the
+// connection (LAUN-243): the URL comes from host text, so a payload written by
+// whoever holds the webhook secret must not put a link to another site on the
+// change request. The change request is then stored with no web URL and no link
+// attachment. It logs a fixed word, never the URL. The caller has already
+// checked the URL syntax; an empty URL stays empty.
+func (s *Service) vetEventURL(ctx context.Context, q *dbq.Queries, hook GitHook, ev *scm.Event) error {
+	if ev.URL == "" {
+		return nil
+	}
+	base, err := q.GetGitIntegrationBaseURL(ctx, dbq.GetGitIntegrationBaseURLParams{OrgID: hook.OrgID, ID: hook.IntegrationID})
+	if err != nil {
+		return fmt.Errorf("integration base url: %w", err)
+	}
+	if !scm.WebHostMatches(base, ev.URL) {
+		slog.Warn("git change request url refused", "code", "url_host_mismatch", "provider", ev.Provider)
+		ev.URL = ""
 	}
 	return nil
 }

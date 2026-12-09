@@ -409,6 +409,15 @@ func (s *Service) DeleteCycle(ctx context.Context, org *auth.Org, p *auth.Princi
 			return httpx.Errorf(http.StatusConflict, httpx.CodeCycleInUse,
 				"cycle %d still has %d issue(s), including archived issues (the cycle page hides them); move them to another cycle first", cur.Number, n)
 		}
+		// LAUN-302 (decisions-T100 #2): a document on the cycle keeps it.
+		docs, err := q.CountCycleDocuments(ctx, dbq.CountCycleDocumentsParams{OrgID: org.ID, CycleID: &id})
+		if err != nil {
+			return fmt.Errorf("count cycle documents: %w", err)
+		}
+		if docs > 0 {
+			return httpx.Errorf(http.StatusConflict, httpx.CodeCycleInUse,
+				"cycle %d still has %d document(s); move them to another parent first (PATCH the document)", cur.Number, docs)
+		}
 		next, err := q.NextCycleAfter(ctx, dbq.NextCycleAfterParams{OrgID: org.ID, TeamID: cur.TeamID, After: cur.EndsAt})
 		hasNext := true
 		switch {

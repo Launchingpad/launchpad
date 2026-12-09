@@ -77,6 +77,15 @@ The public `master` already has history, so an export is never pushed as it
 is (its commit has no parent). Copy the exact audited commit into a clone of
 the public repository and publish it as ONE pull request.
 
+Before every release, run the export dry run (`scripts/export-public.sh`
+with a placeholder identity and `--gitleaks`, as in the first
+release). Fix every hit in the source repository by changing the text. Where
+a fixture must look like a secret or an address on purpose, add a narrow allow
+entry (one path and one value) with a reason and a case in
+`scripts/test-audit.sh`. Never split a string to dodge the scan (only the planted fixtures inside
+`scripts/test-audit.sh` are built in pieces, so that the audit does not hit its
+own test) and never widen the audit.
+
 1. Set `GH_LOGIN` and `GH_NOREPLY` (step 2 above). Merge the release work
    into `develop` and export it as in steps 1 to 5 above, into a NEW folder,
    with `--name "$GH_LOGIN" --email "$GH_NOREPLY"`. The audit, gitleaks and

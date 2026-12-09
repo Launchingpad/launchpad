@@ -13,34 +13,179 @@ import (
 
 const getUserPreferences = `-- name: GetUserPreferences :one
 
-SELECT theme FROM user_preferences WHERE user_id = $1
+SELECT theme, whats_new_seen, home_view, first_day_of_week, name_display, submit_key,
+       auto_assign_new, auto_assign_start, font_size, underline_links, pointer_cursor, date_format,
+       convert_emoticons, density, time_format, time_zone, inbox_prefs
+FROM user_preferences WHERE user_id = $1
 `
+
+type GetUserPreferencesRow struct {
+	Theme            string
+	WhatsNewSeen     *string
+	HomeView         string
+	FirstDayOfWeek   int16
+	NameDisplay      string
+	SubmitKey        string
+	AutoAssignNew    bool
+	AutoAssignStart  bool
+	FontSize         string
+	UnderlineLinks   bool
+	PointerCursor    bool
+	DateFormat       string
+	ConvertEmoticons bool
+	Density          string
+	TimeFormat       string
+	TimeZone         string
+	InboxPrefs       []byte
+}
 
 // LAUN-235: a person's own display preferences (docs/internal/decisions-T42-themes.md).
 // user_preferences has no org_id (install-wide, per user), so these name no tenant table.
 // scope: none
-func (q *Queries) GetUserPreferences(ctx context.Context, userID uuid.UUID) (string, error) {
+func (q *Queries) GetUserPreferences(ctx context.Context, userID uuid.UUID) (GetUserPreferencesRow, error) {
 	row := q.db.QueryRow(ctx, getUserPreferences, userID)
-	var theme string
-	err := row.Scan(&theme)
-	return theme, err
+	var i GetUserPreferencesRow
+	err := row.Scan(
+		&i.Theme,
+		&i.WhatsNewSeen,
+		&i.HomeView,
+		&i.FirstDayOfWeek,
+		&i.NameDisplay,
+		&i.SubmitKey,
+		&i.AutoAssignNew,
+		&i.AutoAssignStart,
+		&i.FontSize,
+		&i.UnderlineLinks,
+		&i.PointerCursor,
+		&i.DateFormat,
+		&i.ConvertEmoticons,
+		&i.Density,
+		&i.TimeFormat,
+		&i.TimeZone,
+		&i.InboxPrefs,
+	)
+	return i, err
 }
 
-const upsertUserTheme = `-- name: UpsertUserTheme :one
-INSERT INTO user_preferences (user_id, theme) VALUES ($1, $2)
-ON CONFLICT (user_id) DO UPDATE SET theme = EXCLUDED.theme, updated_at = now()
-RETURNING theme
+const patchUserPreferences = `-- name: PatchUserPreferences :one
+INSERT INTO user_preferences AS p (user_id, theme, whats_new_seen, home_view, first_day_of_week, name_display,
+                                   submit_key, auto_assign_new, auto_assign_start, font_size, underline_links, pointer_cursor, date_format,
+                                   convert_emoticons, density, time_format, time_zone, inbox_prefs)
+VALUES ($1, COALESCE($2::text, 'linear'), $3::text,
+        COALESCE($4::text, 'issues'), COALESCE($5::smallint, 0),
+        COALESCE($6::text, 'full'), COALESCE($7::text, 'mod-enter'),
+        COALESCE($8::boolean, false), COALESCE($9::boolean, false),
+        COALESCE($10::text, 'default'), COALESCE($11::boolean, false),
+        COALESCE($12::boolean, false), COALESCE($13::text, 'iso'),
+        COALESCE($14::boolean, false), COALESCE($15::text, 'default'),
+        COALESCE($16::text, 'auto'), COALESCE($17::text, 'auto'), $18::jsonb)
+ON CONFLICT (user_id) DO UPDATE SET
+    theme = COALESCE($2::text, p.theme),
+    whats_new_seen = COALESCE($3::text, p.whats_new_seen),
+    home_view = COALESCE($4::text, p.home_view),
+    first_day_of_week = COALESCE($5::smallint, p.first_day_of_week),
+    name_display = COALESCE($6::text, p.name_display),
+    submit_key = COALESCE($7::text, p.submit_key),
+    auto_assign_new = COALESCE($8::boolean, p.auto_assign_new),
+    auto_assign_start = COALESCE($9::boolean, p.auto_assign_start),
+    font_size = COALESCE($10::text, p.font_size),
+    underline_links = COALESCE($11::boolean, p.underline_links),
+    pointer_cursor = COALESCE($12::boolean, p.pointer_cursor),
+    date_format = COALESCE($13::text, p.date_format),
+    convert_emoticons = COALESCE($14::boolean, p.convert_emoticons),
+    density = COALESCE($15::text, p.density),
+    time_format = COALESCE($16::text, p.time_format),
+    time_zone = COALESCE($17::text, p.time_zone),
+    inbox_prefs = COALESCE($18::jsonb, p.inbox_prefs),
+    updated_at = now()
+RETURNING theme, whats_new_seen, home_view, first_day_of_week, name_display, submit_key,
+          auto_assign_new, auto_assign_start, font_size, underline_links, pointer_cursor, date_format,
+          convert_emoticons, density, time_format, time_zone, inbox_prefs
 `
 
-type UpsertUserThemeParams struct {
-	UserID uuid.UUID
-	Theme  string
+type PatchUserPreferencesParams struct {
+	UserID           uuid.UUID
+	Theme            *string
+	WhatsNewSeen     *string
+	HomeView         *string
+	FirstDayOfWeek   *int16
+	NameDisplay      *string
+	SubmitKey        *string
+	AutoAssignNew    *bool
+	AutoAssignStart  *bool
+	FontSize         *string
+	UnderlineLinks   *bool
+	PointerCursor    *bool
+	DateFormat       *string
+	ConvertEmoticons *bool
+	Density          *string
+	TimeFormat       *string
+	TimeZone         *string
+	InboxPrefs       []byte
 }
 
+type PatchUserPreferencesRow struct {
+	Theme            string
+	WhatsNewSeen     *string
+	HomeView         string
+	FirstDayOfWeek   int16
+	NameDisplay      string
+	SubmitKey        string
+	AutoAssignNew    bool
+	AutoAssignStart  bool
+	FontSize         string
+	UnderlineLinks   bool
+	PointerCursor    bool
+	DateFormat       string
+	ConvertEmoticons bool
+	Density          string
+	TimeFormat       string
+	TimeZone         string
+	InboxPrefs       []byte
+}
+
+// A partial write (decisions-T52 #4, decisions-T65): a NULL argument leaves the column alone.
 // scope: none
-func (q *Queries) UpsertUserTheme(ctx context.Context, arg UpsertUserThemeParams) (string, error) {
-	row := q.db.QueryRow(ctx, upsertUserTheme, arg.UserID, arg.Theme)
-	var theme string
-	err := row.Scan(&theme)
-	return theme, err
+func (q *Queries) PatchUserPreferences(ctx context.Context, arg PatchUserPreferencesParams) (PatchUserPreferencesRow, error) {
+	row := q.db.QueryRow(ctx, patchUserPreferences,
+		arg.UserID,
+		arg.Theme,
+		arg.WhatsNewSeen,
+		arg.HomeView,
+		arg.FirstDayOfWeek,
+		arg.NameDisplay,
+		arg.SubmitKey,
+		arg.AutoAssignNew,
+		arg.AutoAssignStart,
+		arg.FontSize,
+		arg.UnderlineLinks,
+		arg.PointerCursor,
+		arg.DateFormat,
+		arg.ConvertEmoticons,
+		arg.Density,
+		arg.TimeFormat,
+		arg.TimeZone,
+		arg.InboxPrefs,
+	)
+	var i PatchUserPreferencesRow
+	err := row.Scan(
+		&i.Theme,
+		&i.WhatsNewSeen,
+		&i.HomeView,
+		&i.FirstDayOfWeek,
+		&i.NameDisplay,
+		&i.SubmitKey,
+		&i.AutoAssignNew,
+		&i.AutoAssignStart,
+		&i.FontSize,
+		&i.UnderlineLinks,
+		&i.PointerCursor,
+		&i.DateFormat,
+		&i.ConvertEmoticons,
+		&i.Density,
+		&i.TimeFormat,
+		&i.TimeZone,
+		&i.InboxPrefs,
+	)
+	return i, err
 }

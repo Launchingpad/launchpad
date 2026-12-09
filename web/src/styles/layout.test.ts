@@ -49,15 +49,15 @@ describe('issue list on a phone (LAUN-16)', () => {
   });
   it('base display:none rules beat .btn by specificity, not by file order', () => {
     expect(css).toMatch(/\.filterBar \.filterToggle,[^{]*\{[^}]*display:\s*none/);
-    expect(css).toMatch(/\.card \.cardDate\s*(,|\{)/);
     expect(phone).toMatch(/\.filterBar \.filterToggle\s*\{[^}]*display:\s*inline-flex/);
   });
   it('select mode keeps the count visible on a phone', () => {
     expect(phone).toMatch(/\.selecting \.pageHead\s*\{[^}]*display:\s*flex/);
   });
-  it('shows the card date only on a phone', () => {
-    expect(css.slice(0, start)).toMatch(/\.cardDate\s*\{[^}]*display:\s*none/);
-    expect(phone).toMatch(/\.cardDate\s*\{[^}]*display:\s*block/);
+  it('LAUN-289: the card Created and Updated lines are a choice, shown at every width', () => {
+    expect(css).not.toMatch(/cardDate/);
+    expect(css).toMatch(/\.card \.cardStamp\s*\{[^}]*display:\s*block/);
+    expect(phone).not.toMatch(/cardStamp[^{]*\{[^}]*display:\s*none/);
   });
 });
 

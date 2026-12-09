@@ -70,6 +70,12 @@ const bar = () => within(screen.getByRole('toolbar', { name: 'Filters' }));
 
 beforeEach(() => localStorage.clear());
 
+/** The Display menu row of a column: the Sort select also has an <option> of the same name (LAUN-275). */
+async function displayOption(name: string) {
+  const all = await screen.findAllByRole('option', { name });
+  return all.find((el) => el.tagName !== 'OPTION')!;
+}
+
 describe('Projects table (LAUN-165)', () => {
   it('has a header row with the columns and real table semantics', async () => {
     server();
@@ -78,7 +84,7 @@ describe('Projects table (LAUN-165)', () => {
     const heads = within(table)
       .getAllByRole('columnheader')
       .map((h) => h.textContent?.replace(/[↑↓]/g, ''));
-    expect(heads).toEqual(['Name', 'Labels', 'Health', 'Lead', 'Target date', 'Status', 'Progress']);
+    expect(heads).toEqual(['', 'Name', 'Labels', 'Health', 'Lead', 'Target date', 'Status', 'Progress']);
     expect(
       within(table)
         .getAllByRole('rowheader')
@@ -169,7 +175,7 @@ describe('Projects table (LAUN-165)', () => {
     await screen.findByRole('table', { name: 'Projects' });
     expect(screen.queryByRole('columnheader', { name: 'Priority' })).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: 'Display' }));
-    await userEvent.click(await screen.findByRole('option', { name: 'Priority' }));
+    await userEvent.click(await displayOption('Priority'));
     expect(screen.getByRole('columnheader', { name: 'Priority' })).toBeInTheDocument();
     await userEvent.click(
       within(screen.getByRole('listbox', { name: 'Display columns' })).getByRole('option', { name: 'Lead' }),
@@ -177,6 +183,7 @@ describe('Projects table (LAUN-165)', () => {
     expect(screen.queryByRole('columnheader', { name: 'Lead' })).toBeNull();
     // Priority sits between Health and Target date whatever order it was switched on in.
     expect(screen.getAllByRole('columnheader').map((h) => h.textContent?.replace(/[↑↓]/g, ''))).toEqual([
+      '',
       'Name',
       'Labels',
       'Health',
@@ -284,7 +291,7 @@ describe('Projects table (LAUN-165)', () => {
     renderApp('/orbit/projects');
     await screen.findByRole('table', { name: 'Projects' });
     await userEvent.click(screen.getByRole('button', { name: 'Display' }));
-    await userEvent.click(await screen.findByRole('option', { name: 'Priority' }));
+    await userEvent.click(await displayOption('Priority'));
     expect(within(screen.getAllByRole('row')[1]!).getByText('No priority')).toBeInTheDocument();
   });
 
@@ -311,5 +318,20 @@ describe('Projects table (LAUN-165)', () => {
     await userEvent.click(bar().getByRole('button', { name: 'Team' }));
     await userEvent.click(await screen.findByRole('option', { name: /Orbit/ }));
     expect(rowNames().sort()).toEqual(['Alpha', 'Beta', 'Both']);
+  });
+
+  it('collapses the filter bar with a remembered toggle (LAUN-396)', async () => {
+    server();
+    renderApp('/orbit/projects');
+    const hide = await screen.findByRole('button', { name: 'Hide controls' });
+    expect(hide).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('toolbar', { name: 'Filters' })).toBeVisible();
+    await userEvent.click(hide);
+    const show = screen.getByRole('button', { name: 'Show controls' });
+    expect(show).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('toolbar', { name: 'Filters' })).toBeNull();
+    expect(JSON.parse(localStorage.getItem(VIEW_KEY)!).collapsed).toBe(true);
+    await userEvent.click(show);
+    expect(screen.getByRole('toolbar', { name: 'Filters' })).toBeVisible();
   });
 });

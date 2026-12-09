@@ -1,4 +1,4 @@
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -17,6 +17,7 @@ const org = (over: Partial<Org> = {}): Org => ({
   timeZone: 'UTC',
   defaultTeam: null,
   avatarUrl: null,
+  initiativesEnabled: false,
   ...over,
 });
 
@@ -52,7 +53,9 @@ describe('Organisation page (LAUN-98)', () => {
     expect(screen.getByLabelText('Time zone')).toHaveValue('UTC');
     expect(screen.getByLabelText('Default team')).toHaveValue('');
     expect(screen.getByRole('group', { name: 'Europe' })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: /ORB/ })).toBeInTheDocument();
+    expect(
+      within(screen.getByLabelText('Default team')).getByRole('option', { name: /ORB/ }),
+    ).toBeInTheDocument();
   });
 
   it('saves only what changed with PATCH /orgs/{org}', async () => {
@@ -303,5 +306,19 @@ describe('Organisation logo (LAUN-22)', () => {
     expect(
       api.calls.some((c) => c.method === 'DELETE' && c.url.pathname === '/api/v1/orgs/orbit/avatar'),
     ).toBe(true);
+  });
+});
+
+describe('Export data (LAUN-324)', () => {
+  it('links to the export with the chosen format and team', async () => {
+    server();
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/organisation');
+    const link = await screen.findByRole('link', { name: 'Download export' });
+    expect(link.getAttribute('href')).toMatch(/\/api\/v1\/orgs\/orbit\/export\?format=json$/);
+    expect(link).toHaveAttribute('download');
+    await user.selectOptions(screen.getByLabelText('Format'), 'csv');
+    await user.selectOptions(screen.getByLabelText('Team'), 'ORB');
+    expect(link.getAttribute('href')).toMatch(/export\?format=csv&team=ORB$/);
   });
 });

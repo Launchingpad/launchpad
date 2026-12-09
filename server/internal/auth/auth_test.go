@@ -96,6 +96,7 @@ type fakeStore struct {
 	teamAccess map[[2]uuid.UUID]string // flag; absent is 'all'
 	teamIDs    map[[2]uuid.UUID][]uuid.UUID
 	teamReads  int
+	tokenTeams map[uuid.UUID][]uuid.UUID // token id -> its team list
 	fail       bool
 }
 
@@ -132,6 +133,10 @@ func (f *fakeStore) GetMembership(_ context.Context, a dbq.GetMembershipParams) 
 func (f *fakeStore) ListMemberTeamIDs(_ context.Context, a dbq.ListMemberTeamIDsParams) ([]uuid.UUID, error) {
 	f.teamReads++
 	return f.teamIDs[[2]uuid.UUID{a.OrgID, a.UserID}], nil
+}
+
+func (f *fakeStore) ListTokenTeamIDs(_ context.Context, a dbq.ListTokenTeamIDsParams) ([]uuid.UUID, error) {
+	return f.tokenTeams[a.TokenID], nil
 }
 
 func TestAuthenticate(t *testing.T) {
@@ -427,5 +432,76 @@ func TestRequireOrgMemberFillsAccess(t *testing.T) {
 	o := call(sel)
 	if o.Access.All || len(o.Access.IDs) != 2 || o.Access.IDs[0] != t2 || o.Access.IDs[1] != t1 || store.teamReads != 1 {
 		t.Fatalf("selected: %+v reads %d", o.Access, store.teamReads)
+	}
+}
+
+// TestRequireOrgMemberTeamLimitedToken: a token with a team list sees the
+// intersection of its owner's access and its list, acts as a member, and an
+// unlimited token is unchanged (LAUN-300, T67).
+func TestRequireOrgMemberTeamLimitedToken(t *testing.T) {
+	orbit := uuid.New()
+	a1, a2, a3 := uuid.New(), uuid.New(), uuid.New()
+	admin, sel := uuid.New(), uuid.New()
+	k := func(u uuid.UUID) [2]uuid.UUID { return [2]uuid.UUID{orbit, u} }
+	tok := uuid.New()
+	store := &fakeStore{
+		orgs:       map[string]dbq.Org{"orbit": {ID: orbit, Slug: "orbit"}},
+		members:    map[[2]uuid.UUID]string{k(admin): "admin", k(sel): "member"},
+		teamAccess: map[[2]uuid.UUID]string{k(sel): "selected"},
+		teamIDs:    map[[2]uuid.UUID][]uuid.UUID{k(sel): {a1, a2}},
+		tokenTeams: map[uuid.UUID][]uuid.UUID{tok: {a2, a3}},
+	}
+	a := NewAuthenticator(store, slog.New(slog.DiscardHandler))
+	var got *Org
+	h := chi.NewRouter()
+	h.Route("/orgs/{org}", func(r chi.Router) {
+		r.Use(a.RequireOrgMember)
+		r.Get("/x", func(w http.ResponseWriter, r *http.Request) { got, _ = OrgFrom(r.Context()); w.WriteHeader(204) })
+	})
+	call := func(u uuid.UUID, limited bool) *Org {
+		got = nil
+		req := httptest.NewRequest("GET", "/orgs/orbit/x", nil)
+		req = req.WithContext(WithPrincipal(req.Context(), &Principal{UserID: u, TokenID: tok, TeamLimited: limited, Scopes: []Scope{ScopeRead}}))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 204 || got == nil {
+			t.Fatalf("status %d", rec.Code)
+		}
+		return got
+	}
+	// An admin owner: All becomes the token's list, and the role drops to member.
+	o := call(admin, true)
+	if o.Access.All || len(o.Access.IDs) != 2 || o.Role != LimitedRole {
+		t.Fatalf("limited admin: %+v role %s", o.Access, o.Role)
+	}
+	// A selected owner: only the team both have (a2). a3 is not the owner's: never added.
+	o = call(sel, true)
+	if o.Access.All || len(o.Access.IDs) != 1 || o.Access.IDs[0] != a2 || o.Access.Can(a3) || o.Access.Can(a1) {
+		t.Fatalf("limited selected: %+v", o.Access)
+	}
+	// The same owner without the limit keeps both of its teams.
+	if o = call(sel, false); len(o.Access.IDs) != 2 {
+		t.Fatalf("unlimited selected: %+v", o.Access)
+	}
+	if o = call(admin, false); !o.Access.All || o.Role != "admin" {
+		t.Fatalf("unlimited admin: %+v role %s", o.Access, o.Role)
+	}
+	// A limited token whose teams are gone sees nothing; it never widens.
+	store.tokenTeams[tok] = nil
+	if o = call(admin, true); !o.Access.Empty() {
+		t.Fatalf("limited with no team rows: %+v", o.Access)
+	}
+}
+
+func TestTeamAccessNarrow(t *testing.T) {
+	a, b, c := uuid.New(), uuid.New(), uuid.New()
+	if got := (TeamAccess{All: true}).Narrow([]uuid.UUID{b, a, a}); got.All || len(got.IDs) != 2 {
+		t.Fatalf("All narrowed: %+v", got)
+	}
+	if got := NewTeamAccess("member", "selected", []uuid.UUID{a}).Narrow([]uuid.UUID{b, c}); !got.Empty() {
+		t.Fatalf("disjoint: %+v", got)
+	}
+	if got := NewTeamAccess("member", "selected", []uuid.UUID{a, b}).Narrow(nil); !got.Empty() {
+		t.Fatalf("nil list: %+v", got)
 	}
 }

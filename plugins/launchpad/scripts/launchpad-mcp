@@ -13,7 +13,7 @@
 # mv -f). The binary is kept in the plugin data folder under v<version>, so the
 # next run starts it at once with no network. A new plugin version fetches the
 # matching binary. Then it execs the binary; arguments (for example
-# --profile reviewer) go through.
+# --profile readonly or --profile reviewer) go through.
 #
 # stdout belongs to the MCP protocol: everything this script says goes to stderr.
 # It never reads or prints the token, and it removes it from the environment of

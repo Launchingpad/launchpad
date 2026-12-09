@@ -103,7 +103,7 @@ func (q *Queries) GetProjectAvatar(ctx context.Context, arg GetProjectAvatarPara
 }
 
 const lockOrgAvatar = `-- name: LockOrgAvatar :one
-SELECT avatar_key, avatar_content_type, avatar_version FROM orgs WHERE id = $1 FOR UPDATE
+SELECT avatar_key, avatar_content_type, avatar_version FROM orgs WHERE id = $1 FOR NO KEY UPDATE
 `
 
 type LockOrgAvatarRow struct {
@@ -113,6 +113,7 @@ type LockOrgAvatarRow struct {
 }
 
 // scope: none
+// FOR NO KEY UPDATE for the same reason as LockOrg (LAUN-193).
 func (q *Queries) LockOrgAvatar(ctx context.Context, id uuid.UUID) (LockOrgAvatarRow, error) {
 	row := q.db.QueryRow(ctx, lockOrgAvatar, id)
 	var i LockOrgAvatarRow

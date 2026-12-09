@@ -127,6 +127,13 @@ func WithIdempotencyClaim(ctx context.Context, id uuid.UUID) context.Context {
 	return context.WithValue(ctx, claimKey{}, id)
 }
 
+// WithoutIdempotencyClaim hides the claim from the transactions that follow. A request that makes more than one
+// transaction (an issue and its template sub-issues, LAUN-360) lets the first one mark the claim committed; the
+// later ones must not try again (they would roll back as a lost claim).
+func WithoutIdempotencyClaim(ctx context.Context) context.Context {
+	return context.WithValue(ctx, claimKey{}, nil)
+}
+
 func idempotencyClaim(ctx context.Context) (uuid.UUID, bool) {
 	id, ok := ctx.Value(claimKey{}).(uuid.UUID)
 	return id, ok
@@ -189,7 +196,7 @@ func Retryable(err error) error {
 }
 
 // goneFKs: foreign key name suffix -> what the key points at. Every writer
-// that names a team or a project can lose a race with its delete.
+// that names a team, a project or a label can lose a race with its delete.
 var goneFKs = map[string]string{
 	"_team_fk":            "team",
 	"_project_fk":         "project",
@@ -200,6 +207,12 @@ var goneFKs = map[string]string{
 	"_issue_fk":                  "issue",
 	"issues_parent_fk":           "issue",
 	"issue_relations_related_fk": "issue",
+	// LAUN-406: an issue, template, schedule or rule write that loses to a label delete
+	// (issue_labels, issue_template_labels, recurring_issue_labels, project_template_issue_labels,
+	// triage_rule_labels).
+	"_label_fk": "label",
+	// LAUN-382: a document create or move that loses to an initiative delete.
+	"documents_initiative_fk": "initiative",
 }
 
 // GoneError is a write that lost a race with a delete of a team, a project or

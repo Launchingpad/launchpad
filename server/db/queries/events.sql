@@ -65,11 +65,17 @@ LIMIT $3;
 -- runs in the writing transaction, after the caller resolved the issues.
 SELECT DISTINCT team_id FROM issues WHERE org_id = $1 AND id = ANY(sqlc.arg(ids)::uuid[]);
 
--- name: GetDocumentProjectIDSystem :one
+-- name: GetDocumentParentSystem :one
 -- scope: system
--- The project of a document (NULL: an org-level document), for the scope of
--- an event about the document or its comments (T20 #54).
-SELECT project_id FROM documents WHERE org_id = $1 AND id = $2;
+-- The project of a document, and the resolved team of a team, issue or cycle
+-- parent; both NULL: an org-level document. For the scope of an event about
+-- the document or its comments (T20 #54, T100 #7).
+SELECT d.project_id, d.team_id, di.team_id AS issue_team_id, dc.team_id AS cycle_team_id, dini.team_id AS initiative_team_id
+FROM documents d
+LEFT JOIN issues di ON di.org_id = d.org_id AND di.id = d.issue_id
+LEFT JOIN cycles dc ON dc.org_id = d.org_id AND dc.id = d.cycle_id
+LEFT JOIN initiatives dini ON dini.org_id = d.org_id AND dini.id = d.initiative_id
+WHERE d.org_id = $1 AND d.id = $2;
 
 -- name: LatestEventSeq :one
 -- scope: org
@@ -141,8 +147,14 @@ SELECT id, project_id FROM milestones WHERE org_id = $1 AND id = ANY(sqlc.arg(id
 
 -- name: BackfillDocumentProjects :many
 -- scope: system
--- project_id NULL: an org-level document (#38).
-SELECT id, project_id FROM documents WHERE org_id = $1 AND id = ANY(sqlc.arg(ids)::uuid[]);
+-- project_id NULL and team_id NULL: an org-level document (#38). team_id is the
+-- resolved team of a team, issue or cycle parent (T100 #5, #7).
+SELECT d.id, d.project_id, d.team_id, di.team_id AS issue_team_id, dc.team_id AS cycle_team_id, dini.team_id AS initiative_team_id
+FROM documents d
+LEFT JOIN issues di ON di.org_id = d.org_id AND di.id = d.issue_id
+LEFT JOIN cycles dc ON dc.org_id = d.org_id AND dc.id = d.cycle_id
+LEFT JOIN initiatives dini ON dini.org_id = d.org_id AND dini.id = d.initiative_id
+WHERE d.org_id = $1 AND d.id = ANY(sqlc.arg(ids)::uuid[]);
 
 -- name: BackfillProjectUpdateProjects :many
 -- scope: system

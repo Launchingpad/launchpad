@@ -1,4 +1,4 @@
-import { createContext, memo, useContext } from 'react';
+import { createContext, memo, useContext, useMemo, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import remarkParse from 'remark-parse';
@@ -170,14 +170,104 @@ function TaskBox(props: { checked?: boolean; type?: string; 'aria-label'?: strin
 
 const mdComponents: Components = { ...components, input: TaskBox };
 
-function MarkdownImpl({ text, onToggleTask }: { text: string; onToggleTask?: (next: string) => void }) {
+/** The anchor of a heading (LAUN-383): lower case, words joined by "-", at most 60 characters; empty text gives "section". */
+export function headingSlug(text: string): string {
+  const base = text
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .trim()
+    .replace(/\s+/g, '-')
+    .slice(0, 60)
+    .replace(/-+$/, '');
+  return base || 'section';
+}
+
+interface MNode {
+  type: string;
+  depth?: number;
+  value?: string;
+  children?: MNode[];
+  position?: { start: { offset?: number } };
+}
+
+function mdText(n: MNode): string {
+  if (typeof n.value === 'string' && (n.type === 'text' || n.type === 'inlineCode')) return n.value;
+  return (n.children ?? []).map(mdText).join('');
+}
+
+const headingParser = unified().use(remarkParse);
+
+/**
+ * The anchor of every heading, keyed by the heading's start offset in the source (LAUN-383). Computed from the
+ * source and not while rendering, so a repeated render (React strict mode) gives the same anchors. A repeated
+ * heading text gets -2, -3 in document order.
+ */
+export function headingAnchors(text: string): Map<number, string> {
+  const out = new Map<number, string>();
+  if (!text.includes('#') && !text.includes('\n=') && !text.includes('\n-')) return out;
+  const seen = new Map<string, number>();
+  const walk = (n: MNode) => {
+    if (n.type === 'heading' && n.position?.start.offset !== undefined) {
+      const base = headingSlug(mdText(n));
+      const k = (seen.get(base) ?? 0) + 1;
+      seen.set(base, k);
+      out.set(n.position.start.offset, k === 1 ? base : `${base}-${k}`);
+    }
+    for (const c of n.children ?? []) walk(c);
+  };
+  walk(headingParser.parse(text) as unknown as MNode);
+  return out;
+}
+
+/** Heading elements with an id and a "Copy link to heading" button (LAUN-383). */
+function headingComponents(anchors: Map<number, string>, onCopy: (slug: string) => void): Components {
+  const make = (Tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6') =>
+    function Heading({ children, node }: { children?: ReactNode; node?: HNode }) {
+      const slug = anchors.get(node?.position?.start.offset ?? -1);
+      if (!slug) return <Tag>{children}</Tag>;
+      return (
+        <Tag id={slug} className={styles.mdHeading}>
+          {children}
+          <button
+            type="button"
+            className={styles.mdHeadingLink}
+            aria-label={`Copy link to heading ${slug}`}
+            title="Copy link to heading"
+            onClick={() => onCopy(slug)}
+          >
+            #
+          </button>
+        </Tag>
+      );
+    };
+  return { h1: make('h1'), h2: make('h2'), h3: make('h3'), h4: make('h4'), h5: make('h5'), h6: make('h6') };
+}
+
+function MarkdownImpl({
+  text,
+  onToggleTask,
+  onCopyHeading,
+}: {
+  text: string;
+  onToggleTask?: (next: string) => void;
+  /** Gives every heading an anchor and a button that calls this with the anchor (LAUN-383). */
+  onCopyHeading?: (slug: string) => void;
+}) {
+  const comps = useMemo(
+    () =>
+      onCopyHeading
+        ? { ...mdComponents, ...headingComponents(headingAnchors(text), onCopyHeading) }
+        : mdComponents,
+    [onCopyHeading, text],
+  );
   return (
     <div className={styles.md}>
       <TaskContext.Provider value={{ text, onToggle: onToggleTask }}>
         <ReactMarkdown
           rehypePlugins={[[rehypeSanitize, schema], rehypeTaskList]}
           urlTransform={safeUrl}
-          components={mdComponents}
+          components={comps}
         >
           {text}
         </ReactMarkdown>

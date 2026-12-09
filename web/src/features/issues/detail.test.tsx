@@ -405,6 +405,19 @@ describe('issue detail layout (LAUN-21)', () => {
     expect(screen.queryByRole('region', { name: 'Properties' })).not.toBeInTheDocument();
   });
 
+  it('delegates an issue to an agent and clears it (LAUN-265)', async () => {
+    const api = setup(makeIssue(1));
+    const user = userEvent.setup();
+    renderApp('/orbit/issue/ORB-1');
+    await user.click(await screen.findByRole('button', { name: 'Delegate: Delegate' }));
+    // Only agents are offered, not people.
+    expect(await screen.findByRole('option', { name: /Claude/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /Chen/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('option', { name: /Claude/ }));
+    await waitFor(() => expect(api.calls.some((c) => c.method === 'PATCH')).toBe(true));
+    expect(api.calls.filter((c) => c.method === 'PATCH')[0]!.body).toMatchObject({ delegate: 'claude' });
+  });
+
   it('changing the project of an issue with a milestone clears the milestone; "No project" and "No cycle" clear', async () => {
     const api = setup(makeIssue(1, { projectId: 'p1', milestoneId: 'm1', cycleId: 'c8' }), {
       cyclesOn: true,

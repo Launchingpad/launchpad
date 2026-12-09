@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useOrgSlug } from '../../../api/org';
 import type { BackupStatus } from '../../../api/types';
-import { fullDate, relativeTime } from '../../../lib/time';
+import { fullDate, relativeTime, useDisplayFormats } from '../../../lib/time';
 import { SettingsCard, SettingsSection } from '../SettingsParts';
+import { DOWNLOAD_ANCHOR } from './BackupDownload';
 import { BANNERS, codeText, safeCode, sizeText } from './backupText';
 import styles from './backups.module.css';
 import ui from '../../../styles/ui.module.css';
@@ -30,6 +31,12 @@ export function BackupBanners({ status }: { status: BackupStatus }) {
                 <>
                   {' '}
                   <Link to={`/${org}/settings/platform`}>Open the Platform page</Link>.
+                </>
+              )}
+              {b === 'no_recent_dump' && (
+                <>
+                  {' '}
+                  <a href={`#${DOWNLOAD_ANCHOR}`}>Download a backup by hand</a>.
                 </>
               )}
               {b === 'backup_stale' && status.staleDestinations.length > 0 && (
@@ -96,6 +103,7 @@ export function BackupStatusSection({
   keysSaved: boolean;
   onKeysSaved: (v: boolean) => void;
 }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const [copied, setCopied] = useState<'ok' | 'fail' | null>(null);
   const dump = status.newestDump;
 

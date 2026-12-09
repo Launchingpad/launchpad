@@ -1,15 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { pickableStates } from './pickableStates';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PersonAvatar, PersonName } from '../../ui/PersonName';
 import { useQueryClient } from '@tanstack/react-query';
-import { Link, useLocation, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useOrgSlug } from '../../api/org';
 import {
   useCreateLabel,
   useCycles,
   useIssue,
+  useIssueActivity,
   useLabels,
   useMembers,
+  useMyPrefs,
   useProject,
   useProjects,
+  useSetIssueArchived,
   useSubIssues,
   useTeams,
   useTeamStates,
@@ -19,11 +24,17 @@ import { ApiError, errorMessage, isConflict } from '../../api/errors';
 import type { Issue, UpdateIssueInput } from '../../api/types';
 import { clip, usePageTitle } from '../../lib/documentTitle';
 import { useGoBack } from '../../lib/backNav';
+import { isSubmitKey, personHint, personName } from '../../lib/prefs';
+import { useEmoticons } from '../../lib/emoticons';
+import { useMarkdownTools } from '../../ui/MarkdownTools';
 import { useHotkeys } from '../../lib/hotkeys';
 import { Markdown } from '../../lib/markdown';
 import { PRIORITIES, priorityLabel } from '../../lib/priority';
-import { Avatar } from '../../ui/Avatar';
 import { Logo } from '../../ui/Logo';
+import { ReactionBar } from '../../ui/ReactionBar';
+import { DocumentList } from '../documents/DocumentList';
+import { RemindMe } from '../reminders/RemindMe';
+import { CustomerRequestsBlock } from '../customers/CustomerRequestsBlock';
 import { Breadcrumbs } from '../../ui/Breadcrumbs';
 import { PriorityIcon, StatusIcon } from '../../ui/Icons';
 import { PickerPopover } from '../../ui/Picker';
@@ -33,16 +44,25 @@ import { useUi } from '../shell/ui-context';
 import { useIssueActions } from './actions';
 import { ActivityStream } from './Activity';
 import { cycleName, sectionCycles } from '../cycles/cycles';
+import { useMilestones } from '../projects/queries';
+import { sortMilestones } from '../projects/milestones';
 import { IssueSearchPicker } from './IssueSearchPicker';
 import { AttachmentsArea } from './AttachmentPreview';
+import { DeleteAttachmentButton } from './DeleteAttachmentButton';
 import { useIssueFileDrop } from './useIssueFileDrop';
 import { DropOverlay } from '../../ui/useFileDrop';
 import { LabelsField } from './LabelsField';
 import { QuickPicker, type QuickKind } from './QuickPicker';
 import { RelationsSection } from './Relations';
+import { TriageSuggestions } from '../triage/TriageSuggestions';
 import { ChangeRequests } from './ChangeRequests';
+import { openBulkCreate } from './bulkCreateStore';
+import { checklistLines } from '../../lib/bulkList';
 import { DeleteIssueDialog } from './DeleteIssueDialog';
+import { MoveIssueDialog } from './MoveIssueDialog';
+import { DescriptionHistoryDialog } from './DescriptionHistoryDialog';
 import { useIsOrgAdmin } from '../settings/access';
+import { MakeRecurringDialog } from '../settings/TeamRecurring';
 import ui from '../../styles/ui.module.css';
 import styles from './issues.module.css';
 import detail from './detail.module.css';
@@ -65,7 +85,7 @@ function SubIssues({ issue }: { issue: Issue }) {
                 <Link to={`/${org}/issue/${s.identifier}`} state={{ issue: s }} className={styles.relLink}>
                   <span className={styles.ident}>{s.identifier}</span> {s.title}
                 </Link>
-                {s.assignee && <Avatar name={s.assignee.name} username={s.assignee.username} />}
+                {s.assignee && <PersonAvatar person={s.assignee} />}
               </li>
             ))}
           </ul>
@@ -77,6 +97,21 @@ function SubIssues({ issue }: { issue: Issue }) {
         onClick={() => openCreate({ team: issue.team.key, parent: issue.identifier })}
       >
         + Add sub-issues
+      </button>
+      <button
+        type="button"
+        className={`${ui.btn} ${ui.ghost} ${detail.addSub}`}
+        onClick={() =>
+          openBulkCreate({
+            team: issue.team.key,
+            parent: issue.identifier,
+            text: checklistLines(issue.description).join('\n'),
+          })
+        }
+      >
+        {checklistLines(issue.description).length > 0
+          ? 'Sub-issues from checklist'
+          : 'Paste a list of sub-issues'}
       </button>
     </section>
   );
@@ -101,6 +136,30 @@ function ParentLine({ issue }: { issue: Issue }) {
         </span>
       )}
     </p>
+  );
+}
+
+/**
+ * The attachments area. A sibling of ActivityStream, so both mount together and share one activity request.
+ * Change requests also leave a link attachment with the same URL (decisions-T107 #6): the cards skip those URLs.
+ */
+function IssueAttachments({ issue }: { issue: Issue }) {
+  const activityQ = useIssueActivity(issue.identifier);
+  const hiddenUrls = useMemo(() => {
+    const urls = (issue.changeRequests ?? []).map((c) => c.url);
+    for (const a of activityQ.data?.items ?? []) {
+      const to = a.to as { url?: unknown } | null | undefined;
+      if (a.kind === 'mrLinked' && typeof to?.url === 'string') urls.push(to.url);
+    }
+    return urls;
+  }, [issue.changeRequests, activityQ.data]);
+  return (
+    <AttachmentsArea
+      items={issue.attachments}
+      description={issue.description}
+      actions={(a) => <DeleteAttachmentButton a={a} />}
+      hiddenUrls={hiddenUrls}
+    />
   );
 }
 
@@ -133,6 +192,7 @@ export function IssueDetailPage() {
   const onConflict = useCallback(() => setConflict(true), []);
   const actions = useIssueActions(onConflict);
   const members = useMembers();
+  const prefs = useMyPrefs();
   const createLabel = useCreateLabel();
   const issue = q.data;
   // The issue's team scopes the picker: org labels plus the team's own, with the team's counts.
@@ -166,17 +226,41 @@ export function IssueDetailPage() {
   // An archived project is not in the list: ask for it by id so the row still shows its name.
   const lone = useProject(issue?.projectId, projects.isSuccess && !listedProject);
   const qc = useQueryClient();
+  // LAUN-279: the milestones of the issue's project, for the Milestone picker and the milestone's name.
+  const milestones = useMilestones(issue?.projectId ?? '', !!issue?.projectId);
   const descRef = useRef<HTMLDivElement>(null);
   const wasEditing = useRef(false);
   const toggling = useRef(false);
   const [titleDraft, setTitleDraft] = useState<string | null>(null);
   const [descDraft, setDescDraft] = useState<string | null>(null);
+  const emoDesc = useEmoticons(prefs.convertEmoticons, setDescDraft);
+  const descInput = useRef<HTMLTextAreaElement>(null);
+  const mdDesc = useMarkdownTools({
+    value: descDraft ?? '',
+    setValue: setDescDraft,
+    inputRef: descInput,
+    isSubmit: (e) => isSubmitKey(e.nativeEvent, prefs.submitKey),
+  });
   const [saveError, setSaveError] = useState<string | null>(null);
   const [quick, setQuick] = useState<QuickKind | null>(null);
   const [labelReq, setLabelReq] = useState(0);
   const loading = q.isPlaceholderData;
   const isAdmin = useIsOrgAdmin();
   const [deleting, setDeleting] = useState(false);
+  const [recurringOpen, setRecurringOpen] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const navigate = useNavigate();
+  const [history, setHistory] = useState(false);
+  const setArchived = useSetIssueArchived();
+
+  // LAUN-256 (decisions-T93 #34): the address held an old identifier of a moved issue. The server answered with the
+  // issue under its current one: show that one, with no history entry. An id in the address stays as it is.
+  useEffect(() => {
+    if (!issue || q.isPlaceholderData || /^[0-9a-f-]{32,36}$/i.test(identifier)) return;
+    if (issue.identifier.toUpperCase() !== identifier.toUpperCase()) {
+      navigate(`/${org}/issue/${issue.identifier}`, { replace: true });
+    }
+  }, [issue, identifier, q.isPlaceholderData, navigate, org]);
 
   // A different issue: forget drafts and any conflict.
   useEffect(() => {
@@ -263,11 +347,12 @@ export function IssueDetailPage() {
   if (!issue) return <Spinner label="Loading issue" />;
 
   const title = titleDraft ?? issue.title;
-  const statesData = states.data ?? [];
+  const statesData = pickableStates(states.data ?? [], teamRow, issue.state.id);
   const sections = sectionCycles(cycles.data ?? []);
   const cycleChoices = [...sections.current, ...sections.next, ...sections.past.slice(0, 10)];
   const issueCycle = (cycles.data ?? []).find((c) => c.id === issue.cycleId);
   const project = listedProject ?? lone.data;
+  const milestone = (milestones.data ?? []).find((m) => m.id === issue.milestoneId);
 
   function copy(text: string, done: string) {
     if (!navigator.clipboard) {
@@ -329,6 +414,12 @@ export function IssueDetailPage() {
             >
               Copy link
             </button>
+            <RemindMe
+              type="issue"
+              id={issue.id}
+              reference={issue.identifier}
+              className={`${ui.btn} ${ui.ghost} ${detail.toolBtn}`}
+            />
             <button
               type="button"
               className={`${ui.btn} ${ui.ghost} ${detail.toolBtn}`}
@@ -344,6 +435,57 @@ export function IssueDetailPage() {
             >
               Copy branch name
             </button>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.ghost} ${detail.toolBtn}`}
+              disabled={loading}
+              onClick={() => setHistory(true)}
+            >
+              Description history
+            </button>
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.ghost} ${detail.toolBtn}`}
+              disabled={loading}
+              onClick={() => setRecurringOpen(true)}
+            >
+              Make recurring
+            </button>
+            {(issue.archivedAt || issue.state.type === 'completed' || issue.state.type === 'canceled') && (
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.ghost} ${detail.toolBtn}`}
+                disabled={loading || setArchived.isPending}
+                onClick={() => {
+                  const archive = !issue.archivedAt;
+                  setSaveError(null);
+                  setArchived.mutate(
+                    { issue: issue.identifier, archive },
+                    {
+                      onSuccess: () => toast.show(archive ? 'Issue archived' : 'Issue restored'),
+                      onError: (e) =>
+                        setSaveError(
+                          e instanceof ApiError && e.status === 403
+                            ? 'Write access is needed to archive or restore an issue.'
+                            : `Could not ${archive ? 'archive' : 'restore'} the issue. Check that it has no open sub-issue and try again.`,
+                        ),
+                    },
+                  );
+                }}
+              >
+                {issue.archivedAt ? 'Restore issue' : 'Archive issue'}
+              </button>
+            )}
+            {!issue.archivedAt && (teams.data?.length ?? 0) > 1 && (
+              <button
+                type="button"
+                className={`${ui.btn} ${ui.ghost} ${detail.toolBtn}`}
+                disabled={loading}
+                onClick={() => setMoving(true)}
+              >
+                Move to team
+              </button>
+            )}
             {isAdmin && (
               <button
                 type="button"
@@ -428,15 +570,21 @@ export function IssueDetailPage() {
               <label className="sr-only" htmlFor="issue-desc">
                 Description (markdown)
               </label>
+              {mdDesc.toolbar}
               <textarea
                 id="issue-desc"
+                ref={descInput}
                 className={ui.textarea}
                 style={{ minHeight: 180 }}
                 value={descDraft}
                 autoFocus
-                onChange={(e) => setDescDraft(e.target.value)}
+                onChange={emoDesc.onChange}
+                onSelect={mdDesc.onSelect}
+                {...mdDesc.inputProps}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                  if (mdDesc.onKeyDown(e)) return;
+                  if (emoDesc.onKeyDown(e)) return;
+                  if (isSubmitKey(e.nativeEvent, prefs.submitKey)) {
                     e.preventDefault();
                     e.currentTarget.form?.requestSubmit();
                   }
@@ -446,6 +594,7 @@ export function IssueDetailPage() {
                   }
                 }}
               />
+              {mdDesc.menu}
               <div className={styles.composeBtns}>
                 <button type="button" className={ui.btn} onClick={() => setDescDraft(null)}>
                   Cancel
@@ -501,9 +650,19 @@ export function IssueDetailPage() {
             </div>
           )}
 
+          {!loading && (
+            <ReactionBar
+              target={{ kind: 'issue', identifier: issue.identifier }}
+              groups={issue.reactions}
+              label="Issue reactions"
+            />
+          )}
+
+          {!loading && issue.state.type === 'triage' && <TriageSuggestions identifier={issue.identifier} />}
           <SubIssues issue={issue} />
-          <ChangeRequests items={issue.changeRequests} />
-          <AttachmentsArea items={issue.attachments} description={issue.description} />
+          <ChangeRequests items={issue.changeRequests} issue={issue.identifier} />
+          <IssueAttachments issue={issue} />
+          <IssueDocuments issueId={issue.id} />
           <ActivityStream issue={issue} />
         </div>
 
@@ -553,8 +712,7 @@ export function IssueDetailPage() {
               display={
                 issue.assignee ? (
                   <>
-                    <Avatar name={issue.assignee.name} username={issue.assignee.username} />{' '}
-                    {issue.assignee.name}
+                    <PersonAvatar person={issue.assignee} /> <PersonName person={issue.assignee} />
                   </>
                 ) : (
                   'Assign'
@@ -564,9 +722,9 @@ export function IssueDetailPage() {
                 { id: '', label: 'Unassigned' },
                 ...(members.data ?? []).map((m) => ({
                   id: m.username,
-                  label: m.name,
-                  hint: m.username,
-                  icon: <Avatar name={m.name} username={m.username} />,
+                  label: personName(m, prefs.nameDisplay),
+                  hint: personHint(m, prefs.nameDisplay),
+                  icon: <PersonAvatar person={m} />,
                 })),
               ]}
               selected={[issue.assignee?.username ?? '']}
@@ -574,6 +732,39 @@ export function IssueDetailPage() {
                 void actions.setAssignee(issue, members.data?.find((m) => m.username === o.id) ?? null)
               }
             />
+            {/* LAUN-265: an agent works on the issue while the assignee stays a person. Shown when the org has
+                an agent or the issue has a delegate (so it can be cleared). */}
+            {((members.data ?? []).some((m) => m.isAgent) || issue.delegate) && (
+              <PickerPopover
+                ariaLabel="Delegate"
+                triggerLabel="Delegate"
+                triggerClassName={detail.ghostBtn}
+                display={
+                  issue.delegate ? (
+                    <>
+                      <PersonAvatar person={issue.delegate} /> <PersonName person={issue.delegate} />
+                    </>
+                  ) : (
+                    'Delegate'
+                  )
+                }
+                options={[
+                  { id: '', label: 'No delegate' },
+                  ...(members.data ?? [])
+                    .filter((m) => m.isAgent)
+                    .map((m) => ({
+                      id: m.username,
+                      label: personName(m, prefs.nameDisplay),
+                      hint: personHint(m, prefs.nameDisplay),
+                      icon: <PersonAvatar person={m} />,
+                    })),
+                ]}
+                selected={[issue.delegate?.username ?? '']}
+                onSelect={(o) =>
+                  void actions.setDelegate(issue, members.data?.find((m) => m.username === o.id) ?? null)
+                }
+              />
+            )}
             {cyclesOn && (
               <PickerPopover
                 ariaLabel="Cycle"
@@ -668,6 +859,36 @@ export function IssueDetailPage() {
             )}
           </section>
 
+          {issue.projectId && (
+            <section aria-labelledby="milestone-h" className={detail.propSection}>
+              <h2 id="milestone-h" className={detail.sectionTitle}>
+                Milestone
+              </h2>
+              <PickerPopover
+                ariaLabel="Milestone"
+                triggerLabel="Milestone"
+                triggerClassName={detail.ghostBtn}
+                display={milestone ? milestone.name : issue.milestoneId ? 'Milestone' : 'Add to milestone'}
+                options={[
+                  { id: '', label: 'No milestone' },
+                  ...sortMilestones(milestones.data ?? []).map((m) => ({ id: m.id, label: m.name })),
+                ]}
+                selected={[issue.milestoneId ?? '']}
+                onSelect={(o) =>
+                  void actions.run(issue, { milestoneId: o.id || null }, { milestoneId: o.id || null })
+                }
+              />
+              {issue.milestoneId && (
+                <Link
+                  to={`/${org}/projects/${issue.projectId}?milestone=${issue.milestoneId}`}
+                  className={detail.projectLink}
+                >
+                  Open project filtered by this milestone
+                </Link>
+              )}
+            </section>
+          )}
+
           <section aria-labelledby="parent-h" className={detail.propSection}>
             <h2 id="parent-h" className={detail.sectionTitle}>
               Parent
@@ -685,12 +906,38 @@ export function IssueDetailPage() {
           </section>
 
           <RelationsSection issue={issue} />
+
+          <CustomerRequestsBlock scope={{ kind: 'issue', identifier: issue.identifier }} />
         </aside>
+        {history && <DescriptionHistoryDialog issue={issue} onClose={() => setHistory(false)} />}
         {deleting && <DeleteIssueDialog issue={issue} onClose={() => setDeleting(false)} />}
+        {moving && <MoveIssueDialog issues={[issue]} onClose={() => setMoving(false)} />}
+        {recurringOpen && (
+          <MakeRecurringDialog
+            teamKey={issue.team.key}
+            identifier={issue.identifier}
+            title={issue.title}
+            labelIds={issue.labels.map((l) => l.id)}
+            onClose={() => setRecurringOpen(false)}
+            onDone={() => {
+              setRecurringOpen(false);
+              toast.show('Recurring issue added');
+            }}
+          />
+        )}
         {quick && (
           <QuickPicker kind={quick} targets={[issue]} actions={actions} onClose={() => setQuick(null)} />
         )}
       </div>
+    </div>
+  );
+}
+
+/** LAUN-381: the documents attached to this issue (visible to those who see its team). */
+function IssueDocuments({ issueId }: { issueId: string }) {
+  return (
+    <div className={detail.docs}>
+      <DocumentList parent={{ kind: 'issue', id: issueId }} parentLabel="this issue" quietError />
     </div>
   );
 }

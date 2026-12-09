@@ -17,6 +17,7 @@ import (
 	"devops/internal/auth"
 	"devops/internal/httpx"
 	"devops/internal/login"
+	"devops/internal/scm"
 	"devops/internal/setup"
 	"devops/internal/tracker"
 )
@@ -150,7 +151,14 @@ func TestOpenAPISchemasMatchModels(t *testing.T) {
 		"SetupStatus": setup.Status{}, "SetupResponse": setup.Response{},
 		// T3
 		"Project": tracker.Project{}, "Milestone": tracker.Milestone{}, "Cycle": tracker.Cycle{},
-		"CycleSnapshot": tracker.CycleSnapshot{}, "Document": tracker.Document{},
+		"CycleSnapshot": tracker.CycleSnapshot{}, "CycleCapacity": tracker.CycleCapacity{},
+		"ProjectGraph": tracker.ProjectGraph{}, "GraphPoint": tracker.GraphPoint{}, "GraphWeek": tracker.GraphWeek{},
+		"BreakdownRow": tracker.BreakdownRow{}, "GraphBreakdown": tracker.GraphBreakdown{}, "Prediction": tracker.Prediction{}, "Document": tracker.Document{},
+		// LAUN-314 (T118)
+		"TriageSuggestions": tracker.Suggestions{}, "SuggestedDuplicate": tracker.SuggestedDuplicate{},
+		"SuggestedLabel": tracker.SuggestedLabel{}, "SuggestedAssignee": tracker.SuggestedAssignee{},
+		// LAUN-291, LAUN-371
+		"SearchHit": tracker.SearchHit{}, "SearchPage": tracker.SearchPage{}, "SearchSegment": tracker.SearchSegment{}, "Recents": tracker.Recents{}, "RecentQuery": tracker.RecentQuery{}, "RecentIssue": tracker.RecentIssue{}, "RecentInput": tracker.RecentInput{},
 		// T3b
 		"PreparedUpload": tracker.PreparedUpload{},
 		// T5
@@ -164,7 +172,7 @@ func TestOpenAPISchemasMatchModels(t *testing.T) {
 		// T18 (LAUN-62)
 		"Product": tracker.Product{}, "ProductDetail": tracker.ProductDetail{},
 		// T17 (LAUN-83)
-		"ChangeRequest": tracker.ChangeRequest{}, "HookRefreshResult": tracker.HookRefreshResult{},
+		"ChangeRequest": tracker.ChangeRequest{}, "ChangeRequestDiff": tracker.ChangeRequestDiff{}, "DiffFile": scm.DiffFile{}, "HookRefreshResult": tracker.HookRefreshResult{},
 		"BackfillResult": tracker.BackfillResult{},
 		// LAUN-56
 		"OnboardingStep": tracker.OnboardingStep{}, "Onboarding": tracker.Onboarding{},
@@ -177,10 +185,42 @@ func TestOpenAPISchemasMatchModels(t *testing.T) {
 		// LAUN-194
 		"ProjectLabelRef": tracker.ProjectLabelRef{}, "ProjectLabel": tracker.ProjectLabel{},
 		// LAUN-225 (decisions-T20 #48)
+		"MemberRoleResult": tracker.MemberRoleResult{},
 		"TeamAccessResult": tracker.TeamAccessResult{}, "TeamIssueCount": tracker.TeamIssueCount{},
 		"RemovedNotifyRows": tracker.RemovedNotifyRows{},
+		// LAUN-359
+		"PurgeDescriptionHistoryResult": tracker.PurgeDescriptionHistoryResult{},
+		// LAUN-345
+		"InboundHook": tracker.InboundHook{}, "InboundHookSecret": tracker.InboundHookSecret{},
+		"InboundHookList": tracker.InboundHookList{}, "InboundResult": tracker.InboundResult{},
+		"IssueTemplate":         tracker.IssueTemplate{},
+		"DocumentTemplate":      tracker.DocumentTemplate{},
+		"BulkUpdateIssueResult": tracker.BatchIssueResult{}, "BulkUpdateIssuesResult": tracker.BatchUpdateResult{},
+		// LAUN-308
+		"Release": tracker.Release{}, "ReleaseIssue": tracker.ReleaseIssue{}, "ReleaseStage": tracker.ReleaseStage{},
+		"ReleasePipeline": tracker.ReleasePipeline{}, "SyncReleaseResult": tracker.SyncReleaseResult{},
+		// LAUN-304
+		"Insights": tracker.Insights{}, "InsightStats": tracker.InsightStats{}, "InsightSlice": tracker.InsightSlice{},
+		"InsightSegment": tracker.InsightSegment{}, "InsightSegmentStats": tracker.InsightSegmentStats{}, "InsightPoint": tracker.InsightPoint{},
+		// LAUN-305
+		"Dashboard": tracker.Dashboard{}, "DashboardList": tracker.DashboardList{}, "DashboardWidget": tracker.DashboardWidget{},
+		// LAUN-278
+		"ProjectTemplate": tracker.ProjectTemplate{}, "ProjectTemplateMilestone": tracker.ProjectTemplateMilestone{},
+		"ProjectTemplateIssue": tracker.ProjectTemplateIssue{}, "ProjectTemplateSubIssue": tracker.ProjectTemplateSubIssue{},
+		// LAUN-281
+		"TriageSnooze": tracker.TriageSnooze{}, "TriageCount": tracker.TriageCount{},
+		// LAUN-287
+		"Customer": tracker.Customer{}, "CustomerRequest": tracker.CustomerRequest{}, "CustomerProjectRef": tracker.CustomerProjectRef{},
+		// LAUN-252
+		"Favorite": tracker.Favorite{}, "FavoriteList": tracker.FavoriteList{},
+		// LAUN-256
+		"MoveIssueResult": tracker.MoveResult{}, "MoveDropped": tracker.MoveDropped{}, "MoveDroppedLabel": tracker.MoveDroppedLabel{},
+		"MoveDroppedCycle": tracker.MoveDroppedCycle{}, "MovePrevious": tracker.MovePrevious{},
+		"BulkMoveIssueResult": tracker.BulkMoveItem{}, "BulkMoveIssuesResult": tracker.BulkMoveResult{},
 	}
 	inputs := map[string]any{
+		"DashboardInput": tracker.DashboardInput{}, "DashboardPatch": tracker.DashboardPatch{},
+		"DashboardWidgetInput": tracker.WidgetInput{}, "DashboardWidgetPatch": tracker.WidgetPatch{},
 		"CreateIssueInput": tracker.CreateIssueInput{}, "UpdateIssueInput": tracker.UpdateIssueInput{},
 		"TeamInput": tracker.TeamInput{}, "LabelInput": tracker.LabelInput{}, "CommentInput": tracker.CommentInput{},
 		"RelationInput": tracker.RelationInput{}, "TokenInput": tracker.TokenInput{},
@@ -204,6 +244,7 @@ func TestOpenAPISchemasMatchModels(t *testing.T) {
 		"CommitGitSecretInput":      commitGitSecretBody{},
 		//
 		"AgentInput": tracker.AgentInput{},
+		"AgentPatch": tracker.AgentPatch{},
 		// T18 (LAUN-62)
 		"CreateProductInput": tracker.CreateProductInput{}, "UpdateProductInput": tracker.UpdateProductInput{},
 		"SetProductTeamsInput": SetProductTeamsInput{},
@@ -212,7 +253,30 @@ func TestOpenAPISchemasMatchModels(t *testing.T) {
 		// LAUN-200
 		"AgentGuidanceInput": tracker.GuidanceInput{}, "GitAccountInput": tracker.GitAccountInput{},
 		// LAUN-225
-		"TeamAccessInput": tracker.TeamAccessInput{},
+		"TeamAccessInput":              tracker.TeamAccessInput{},
+		"MemberRoleInput":              tracker.MemberRoleInput{},
+		"PurgeDescriptionHistoryInput": tracker.PurgeDescriptionHistoryInput{},
+		// LAUN-345
+		"InboundHookInput": tracker.InboundHookCreateInput{}, "InboundHookPatch": tracker.InboundHookPatchInput{},
+		"DocumentTemplateInput": tracker.DocumentTemplateInput{}, "UpdateDocumentTemplateInput": tracker.UpdateDocumentTemplateInput{},
+		"IssueTemplateInput": tracker.IssueTemplateInput{}, "UpdateIssueTemplateInput": tracker.UpdateIssueTemplateInput{},
+		"BulkUpdateIssuesInput": tracker.BatchUpdateInput{}, "BulkUpdateIssuesChanges": tracker.BatchChanges{},
+		// LAUN-308
+		"ReleasePipelineInput": tracker.ReleasePipelineInput{}, "ReleaseStageInput": tracker.ReleaseStageInput{},
+		"CreateReleaseInput": tracker.CreateReleaseInput{}, "UpdateReleaseInput": tracker.UpdateReleaseInput{},
+		"ReleaseIssuesInput": tracker.ReleaseIssuesInput{}, "SyncReleaseInput": tracker.SyncReleaseInput{},
+		// LAUN-278
+		"ProjectTemplateInput": tracker.ProjectTemplateInput{}, "UpdateProjectTemplateInput": tracker.UpdateProjectTemplateInput{},
+		// LAUN-281
+		"TriageInput": tracker.TriageInput{}, "TriageSnoozeInput": tracker.TriageSnoozeInput{},
+		// LAUN-287
+		"CustomerInput": tracker.CustomerInput{}, "UpdateCustomerInput": tracker.UpdateCustomerInput{},
+		"CustomerRequestInput": tracker.CustomerRequestInput{}, "UpdateCustomerRequestInput": tracker.UpdateCustomerRequestInput{},
+		"CustomerMergeInput": mergeInput{},
+		// LAUN-252
+		"FavoriteInput": tracker.FavoriteInput{}, "FavoriteOrderInput": tracker.FavoriteOrderInput{},
+		// LAUN-256
+		"MoveIssueInput": tracker.MoveIssueInput{}, "BulkMoveIssuesInput": tracker.BulkMoveInput{},
 	}
 	check := func(name string, v any, isResponse bool) {
 		sc, ok := s.Components.Schemas[name]
@@ -290,5 +354,29 @@ func TestOpenAPIFlowMapsHaveNoCutText(t *testing.T) {
 	flowMapNullKeys(&root, &bad)
 	for _, b := range bad {
 		t.Error(b)
+	}
+}
+
+// TestOpenAPISingleRequestBodyType keeps every operation to ONE request body
+// media type. openapi-generator (the apps' Kotlin client) builds the method on
+// one body but imports the other body's model name too, so a second body
+// breaks the generated client (LAUN-346).
+func TestOpenAPISingleRequestBodyType(t *testing.T) {
+	s := loadSpec(t)
+	for path, ops := range s.Paths {
+		for method, op := range ops {
+			m, ok := op.(map[string]any)
+			if !ok {
+				continue
+			}
+			rb, ok := m["requestBody"].(map[string]any)
+			if !ok {
+				continue
+			}
+			content, _ := rb["content"].(map[string]any)
+			if len(content) > 1 {
+				t.Errorf("%s %s has %d request body media types; the apps' client generator needs one", strings.ToUpper(method), path, len(content))
+			}
+		}
 	}
 }

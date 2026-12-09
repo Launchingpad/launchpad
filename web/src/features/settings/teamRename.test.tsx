@@ -6,7 +6,7 @@ import { keys } from '../../api/keys';
 import { useRenameTeam } from '../../api/queries';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import { baseRoutes, mockApi, team } from '../../test/mockApi';
+import { baseRoutes, mockApi, states, team } from '../../test/mockApi';
 import { renderApp } from '../../test/render';
 
 // LAUN-99: rename a team from Settings, Teams. The key is fixed; the sidebar follows.
@@ -67,6 +67,107 @@ describe('rename a team', () => {
       'You need admin access to rename a team.',
     );
     expect(within(dialog).queryByText('RAW')).not.toBeInTheDocument();
+  });
+
+  // LAUN-343: the default status of a team.
+  it('changes the default status and sends only that field', async () => {
+    let sent: unknown = null;
+    mockApi({
+      ...baseRoutes(),
+      'PATCH /api/v1/orgs/:org/teams/:team': (r) => {
+        sent = r.body;
+        return { json: { ...team, defaultStateId: (r.body as { defaultStateId: string }).defaultStateId } };
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/teams');
+    await user.click(await screen.findByRole('button', { name: 'Rename team ORB' }));
+    const dialog = await screen.findByRole('dialog');
+    const select = await within(dialog).findByLabelText('Default status');
+    await waitFor(() => expect(select).toHaveValue(team.defaultStateId));
+    const other = states.find((s) => s.id !== team.defaultStateId)!;
+    await user.selectOptions(select, other.id);
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(sent).toEqual({ defaultStateId: other.id });
+  });
+
+  // LAUN-259: sub-issue automation switches.
+  it('turns the sub-issue switches on and sends only those fields', async () => {
+    let sent: unknown = null;
+    mockApi({
+      ...baseRoutes(),
+      'PATCH /api/v1/orgs/:org/teams/:team': (r) => {
+        sent = r.body;
+        return { json: { ...team, ...(r.body as object) } };
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/teams');
+    await user.click(await screen.findByRole('button', { name: 'Rename team ORB' }));
+    const dialog = await screen.findByRole('dialog');
+    const parent = within(dialog).getByLabelText('Close the parent when all sub-issues are done');
+    const kids = within(dialog).getByLabelText('Close open sub-issues when the parent is done or canceled');
+    expect(parent).not.toBeChecked();
+    expect(kids).not.toBeChecked();
+    await user.click(parent);
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(sent).toEqual({ autoCloseParent: true });
+  });
+
+  it('asks to confirm before turning the sub-issue close on, then sends the field', async () => {
+    let sent: unknown = null;
+    mockApi({
+      ...baseRoutes(),
+      'PATCH /api/v1/orgs/:org/teams/:team': (r) => {
+        sent = r.body;
+        return { json: { ...team, ...(r.body as object) } };
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/teams');
+    await user.click(await screen.findByRole('button', { name: 'Rename team ORB' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByLabelText('Close open sub-issues when the parent is done or canceled'),
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Moving a parent to Done also marks ALL its open sub-issues Done. Use Canceled to drop work you did not do.',
+    );
+    expect(sent).toBeNull();
+    // Back leaves the dialog open and sends nothing.
+    await user.click(within(dialog).getByRole('button', { name: 'Back' }));
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await user.click(await within(dialog).findByRole('button', { name: 'Confirm' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(sent).toEqual({ autoCloseChildren: true });
+  });
+
+  it('turning the sub-issue close off needs no confirm', async () => {
+    let sent: unknown = null;
+    mockApi({
+      ...baseRoutes(),
+      'GET /api/v1/orgs/:org/teams': () => ({
+        json: { items: [{ ...team, autoCloseChildren: true }], nextCursor: null },
+      }),
+      'PATCH /api/v1/orgs/:org/teams/:team': (r) => {
+        sent = r.body;
+        return { json: { ...team, ...(r.body as object) } };
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/teams');
+    await user.click(await screen.findByRole('button', { name: 'Rename team ORB' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByLabelText('Close open sub-issues when the parent is done or canceled'),
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(sent).toEqual({ autoCloseChildren: false });
   });
 
   it('a member gets no Rename button', async () => {

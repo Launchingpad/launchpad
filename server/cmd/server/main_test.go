@@ -56,6 +56,25 @@ func TestParseMintTokenArgs(t *testing.T) {
 	}
 }
 
+// TestParseMintTokenArgs_Teams: --teams is a comma list of keys; not given is nil
+// (no limit), and given but empty is an empty list, which the service refuses.
+func TestParseMintTokenArgs_Teams(t *testing.T) {
+	base := []string{"--org", "orbit", "--user", "claude", "--name", "mcp", "--scopes", "read"}
+	var stderr bytes.Buffer
+	a, ok := parseMintTokenArgs(base, &stderr)
+	if !ok || a.in.Teams != nil {
+		t.Fatalf("no flag: ok %v teams %v", ok, a.in.Teams)
+	}
+	a, ok = parseMintTokenArgs(append(slices.Clone(base), "--teams", "ORB, web"), &stderr)
+	if !ok || !slices.Equal(a.in.Teams, []string{"ORB", "web"}) {
+		t.Fatalf("list: ok %v teams %v", ok, a.in.Teams)
+	}
+	a, ok = parseMintTokenArgs(append(slices.Clone(base), "--teams", ""), &stderr)
+	if !ok || a.in.Teams == nil || len(a.in.Teams) != 0 {
+		t.Fatalf("empty: ok %v teams %#v", ok, a.in.Teams)
+	}
+}
+
 // TestMintTokenCmd_UsageExitCode: bad usage is exit 2 and touches no database.
 func TestMintTokenCmd_UsageExitCode(t *testing.T) {
 	var stdout, stderr bytes.Buffer

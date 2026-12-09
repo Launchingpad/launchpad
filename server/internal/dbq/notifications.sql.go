@@ -28,6 +28,52 @@ func (q *Queries) AdvanceNotificationCursor(ctx context.Context, arg AdvanceNoti
 	return err
 }
 
+const bumpReminderAttempts = `-- name: BumpReminderAttempts :exec
+UPDATE reminders SET attempts = attempts + 1 WHERE id = $1
+`
+
+// scope: system
+func (q *Queries) BumpReminderAttempts(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, bumpReminderAttempts, id)
+	return err
+}
+
+const claimDueReminder = `-- name: ClaimDueReminder :one
+SELECT id, org_id, user_id, issue_id, project_id, document_id, remind_at, attempts, created_at, updated_at FROM reminders
+WHERE remind_at <= $1::timestamptz AND attempts < 5
+  AND id <> ALL($2::uuid[])
+ORDER BY remind_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED
+`
+
+type ClaimDueReminderParams struct {
+	Now  time.Time
+	Skip []uuid.UUID
+}
+
+// scope: system
+// The job: one due reminder, locked for this transaction; another instance
+// skips it. Install-wide, no org_id on purpose. skip holds the ids that failed
+// earlier in this run; a reminder with 5 failed attempts is parked (T86 #11).
+func (q *Queries) ClaimDueReminder(ctx context.Context, arg ClaimDueReminderParams) (Reminder, error) {
+	row := q.db.QueryRow(ctx, claimDueReminder, arg.Now, arg.Skip)
+	var i Reminder
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.UserID,
+		&i.IssueID,
+		&i.ProjectID,
+		&i.DocumentID,
+		&i.RemindAt,
+		&i.Attempts,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const claimNotificationEmails = `-- name: ClaimNotificationEmails :execrows
 UPDATE notification_emails SET state = 'sending', next_attempt_at = $2, batch_id = $3
 WHERE org_id = $1 AND id = ANY($4::uuid[]) AND state = 'pending'
@@ -54,6 +100,22 @@ func (q *Queries) ClaimNotificationEmails(ctx context.Context, arg ClaimNotifica
 	return result.RowsAffected(), nil
 }
 
+const clearDueArchivedSnoozes = `-- name: ClearDueArchivedSnoozes :execrows
+UPDATE notifications SET snoozed_until = NULL
+WHERE snoozed_until IS NOT NULL AND snoozed_until <= $1::timestamptz AND archived_at IS NOT NULL
+`
+
+// scope: system
+// A due snooze on an archived row only loses the snooze (a guard: archive
+// clears it already).
+func (q *Queries) ClearDueArchivedSnoozes(ctx context.Context, now time.Time) (int64, error) {
+	result, err := q.db.Exec(ctx, clearDueArchivedSnoozes, now)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countDeadNotificationEmails = `-- name: CountDeadNotificationEmails :one
 SELECT count(*) FROM notification_emails WHERE state = 'dead'
 `
@@ -61,6 +123,23 @@ SELECT count(*) FROM notification_emails WHERE state = 'dead'
 // scope: system
 func (q *Queries) CountDeadNotificationEmails(ctx context.Context) (int64, error) {
 	row := q.db.QueryRow(ctx, countDeadNotificationEmails)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countMemberReminders = `-- name: CountMemberReminders :one
+SELECT count(*) FROM reminders WHERE org_id = $1 AND user_id = $2
+`
+
+type CountMemberRemindersParams struct {
+	OrgID  uuid.UUID
+	UserID uuid.UUID
+}
+
+// scope: own
+func (q *Queries) CountMemberReminders(ctx context.Context, arg CountMemberRemindersParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countMemberReminders, arg.OrgID, arg.UserID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -88,7 +167,7 @@ func (q *Queries) CountRecentMailBatches(ctx context.Context, arg CountRecentMai
 
 const countUnreadInbox = `-- name: CountUnreadInbox :one
 SELECT count(*) FROM notifications n
-WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AND n.archived_at IS NULL
+WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AND n.archived_at IS NULL AND n.snoozed_until IS NULL
   AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
         AND ($3::bool OR si.team_id = ANY($4::uuid[]))))
   AND (n.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = n.org_id AND sp.id = n.project_id
@@ -96,6 +175,20 @@ WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AN
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY($4::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($3::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($4::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($3::bool OR sd.team_id = ANY($4::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($3::bool OR sdi.team_id = ANY($4::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($3::bool OR sdc.team_id = ANY($4::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $3::bool OR sdn.team_id = ANY($4::uuid[])))))))
 `
 
 type CountUnreadInboxParams struct {
@@ -140,6 +233,22 @@ func (q *Queries) CountUnreportedRateCapped(ctx context.Context, arg CountUnrepo
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const deleteDocumentSubscription = `-- name: DeleteDocumentSubscription :exec
+DELETE FROM document_subscriptions WHERE org_id = $1 AND document_id = $2 AND user_id = $3
+`
+
+type DeleteDocumentSubscriptionParams struct {
+	OrgID      uuid.UUID
+	DocumentID uuid.UUID
+	UserID     uuid.UUID
+}
+
+// scope: own
+func (q *Queries) DeleteDocumentSubscription(ctx context.Context, arg DeleteDocumentSubscriptionParams) error {
+	_, err := q.db.Exec(ctx, deleteDocumentSubscription, arg.OrgID, arg.DocumentID, arg.UserID)
+	return err
 }
 
 const deleteEmptyNotificationSettings = `-- name: DeleteEmptyNotificationSettings :exec
@@ -241,6 +350,109 @@ func (q *Queries) DeleteMemberTeamSettingsInTeams(ctx context.Context, arg Delet
 	return result.RowsAffected(), nil
 }
 
+const deleteProjectFollow = `-- name: DeleteProjectFollow :exec
+DELETE FROM project_follows WHERE org_id = $1 AND user_id = $2 AND project_id = $3
+`
+
+type DeleteProjectFollowParams struct {
+	OrgID     uuid.UUID
+	UserID    uuid.UUID
+	ProjectID uuid.UUID
+}
+
+// scope: resolved
+func (q *Queries) DeleteProjectFollow(ctx context.Context, arg DeleteProjectFollowParams) error {
+	_, err := q.db.Exec(ctx, deleteProjectFollow, arg.OrgID, arg.UserID, arg.ProjectID)
+	return err
+}
+
+const deleteReadInbox = `-- name: DeleteReadInbox :execrows
+DELETE FROM notifications n
+WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NOT NULL AND n.snoozed_until IS NULL
+  AND n.created_at <= $3
+  AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
+        AND ($4::bool OR si.team_id = ANY($5::uuid[]))))
+  AND (n.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = n.org_id AND sp.id = n.project_id
+        AND ($4::bool
+    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
+    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
+               AND pst.team_id = ANY($5::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($4::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($5::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($4::bool OR sd.team_id = ANY($5::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($4::bool OR sdi.team_id = ANY($5::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($4::bool OR sdc.team_id = ANY($5::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $4::bool OR sdn.team_id = ANY($5::uuid[])))))))
+`
+
+type DeleteReadInboxParams struct {
+	OrgID       uuid.UUID
+	RecipientID uuid.UUID
+	CreatedAt   time.Time
+	AllTeams    bool
+	TeamIds     []uuid.UUID
+}
+
+// scope: team
+// Bulk delete of the caller's READ inbox rows (archived or not) made at or
+// before the cut-off. Snoozed rows stay. A hard delete: the outbox rows go by
+// CASCADE.
+func (q *Queries) DeleteReadInbox(ctx context.Context, arg DeleteReadInboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteReadInbox,
+		arg.OrgID,
+		arg.RecipientID,
+		arg.CreatedAt,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteReminder = `-- name: DeleteReminder :execrows
+DELETE FROM reminders WHERE org_id = $1 AND user_id = $2 AND id = $3
+`
+
+type DeleteReminderParams struct {
+	OrgID  uuid.UUID
+	UserID uuid.UUID
+	ID     uuid.UUID
+}
+
+// scope: own
+func (q *Queries) DeleteReminder(ctx context.Context, arg DeleteReminderParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteReminder, arg.OrgID, arg.UserID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteReminderByID = `-- name: DeleteReminderByID :exec
+DELETE FROM reminders WHERE org_id = $1 AND id = $2
+`
+
+type DeleteReminderByIDParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// scope: system
+func (q *Queries) DeleteReminderByID(ctx context.Context, arg DeleteReminderByIDParams) error {
+	_, err := q.db.Exec(ctx, deleteReminderByID, arg.OrgID, arg.ID)
+	return err
+}
+
 const deleteTeamFollow = `-- name: DeleteTeamFollow :exec
 DELETE FROM team_follows WHERE org_id = $1 AND user_id = $2 AND team_id = $3
 `
@@ -259,7 +471,7 @@ func (q *Queries) DeleteTeamFollow(ctx context.Context, arg DeleteTeamFollowPara
 
 const expireNotificationEmails = `-- name: ExpireNotificationEmails :execrows
 UPDATE notification_emails SET state = 'skipped', skip_reason = 'expired', next_attempt_at = $1
-WHERE state = 'pending' AND created_at <= $2
+WHERE state = 'pending' AND GREATEST(created_at, COALESCE(hold_until, created_at)) <= $2
 `
 
 type ExpireNotificationEmailsParams struct {
@@ -270,6 +482,7 @@ type ExpireNotificationEmailsParams struct {
 // scope: system
 // Every row expires 24 hours after creation (#20). next_attempt_at holds the
 // time of the decision for a skipped row.
+// LAUN-295 (T97 #11): a held row counts from the later of its creation and its hold end.
 func (q *Queries) ExpireNotificationEmails(ctx context.Context, arg ExpireNotificationEmailsParams) (int64, error) {
 	result, err := q.db.Exec(ctx, expireNotificationEmails, arg.Now, arg.Cutoff)
 	if err != nil {
@@ -309,19 +522,45 @@ func (q *Queries) FailNotificationEmail(ctx context.Context, arg FailNotificatio
 	return result.RowsAffected(), nil
 }
 
+const getDocumentSubscription = `-- name: GetDocumentSubscription :one
+
+SELECT created_at FROM document_subscriptions WHERE org_id = $1 AND document_id = $2 AND user_id = $3
+`
+
+type GetDocumentSubscriptionParams struct {
+	OrgID      uuid.UUID
+	DocumentID uuid.UUID
+	UserID     uuid.UUID
+}
+
+// Document subscriptions (LAUN-395, decisions-T134): the subscribe bell on a
+// document. A member's own private row; no event.
+// scope: resolved
+func (q *Queries) GetDocumentSubscription(ctx context.Context, arg GetDocumentSubscriptionParams) (time.Time, error) {
+	row := q.db.QueryRow(ctx, getDocumentSubscription, arg.OrgID, arg.DocumentID, arg.UserID)
+	var created_at time.Time
+	err := row.Scan(&created_at)
+	return created_at, err
+}
+
 const getInboxItem = `-- name: GetInboxItem :one
-SELECT n.id, n.kind, n.created_at, n.read_at, n.archived_at, n.data,
+SELECT n.id, n.kind, n.created_at, n.read_at, n.archived_at, n.snoozed_until, n.data,
        i.id AS issue_id, COALESCE(t.key || '-' || i.number, '')::text AS identifier, i.title AS issue_title,
        t.key AS team_key, st.name AS state_name,
        pr.id AS project_id, pr.name AS project_name,
+       dc.id AS document_id, dc.title AS document_title,
        a.id AS actor_id, a.username AS actor_username, a.name AS actor_name,
-       fs.name AS from_state_name, ts.name AS to_state_name
+       fs.name AS from_state_name, ts.name AS to_state_name,
+       i.priority AS issue_priority,
+       asg.id AS assignee_id, asg.username AS assignee_username, asg.name AS assignee_name
 FROM notifications n
 LEFT JOIN issues i ON i.org_id = n.org_id AND i.id = n.issue_id
 LEFT JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
 LEFT JOIN workflow_states st ON st.org_id = i.org_id AND st.id = i.state_id
 LEFT JOIN projects pr ON pr.org_id = n.org_id AND pr.id = n.project_id
+LEFT JOIN documents dc ON dc.org_id = n.org_id AND dc.id = n.document_id
 LEFT JOIN users a ON a.id = n.actor_id
+LEFT JOIN users asg ON asg.id = i.assignee_id
 LEFT JOIN workflow_states fs ON fs.org_id = n.org_id AND fs.id = NULLIF(n.data ->> 'fromStateId', '')::uuid
 LEFT JOIN workflow_states ts ON ts.org_id = n.org_id AND ts.id = NULLIF(n.data ->> 'toStateId', '')::uuid
 WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.id = $3 AND n.inbox
@@ -332,6 +571,20 @@ WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.id = $3 AND n.inbox
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY($5::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($4::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($5::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($4::bool OR sd.team_id = ANY($5::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($4::bool OR sdi.team_id = ANY($5::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($4::bool OR sdc.team_id = ANY($5::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $4::bool OR sdn.team_id = ANY($5::uuid[])))))))
 `
 
 type GetInboxItemParams struct {
@@ -343,24 +596,31 @@ type GetInboxItemParams struct {
 }
 
 type GetInboxItemRow struct {
-	ID            uuid.UUID
-	Kind          string
-	CreatedAt     time.Time
-	ReadAt        *time.Time
-	ArchivedAt    *time.Time
-	Data          json.RawMessage
-	IssueID       *uuid.UUID
-	Identifier    string
-	IssueTitle    *string
-	TeamKey       *string
-	StateName     *string
-	ProjectID     *uuid.UUID
-	ProjectName   *string
-	ActorID       *uuid.UUID
-	ActorUsername *string
-	ActorName     *string
-	FromStateName *string
-	ToStateName   *string
+	ID               uuid.UUID
+	Kind             string
+	CreatedAt        time.Time
+	ReadAt           *time.Time
+	ArchivedAt       *time.Time
+	SnoozedUntil     *time.Time
+	Data             json.RawMessage
+	IssueID          *uuid.UUID
+	Identifier       string
+	IssueTitle       *string
+	TeamKey          *string
+	StateName        *string
+	ProjectID        *uuid.UUID
+	ProjectName      *string
+	DocumentID       *uuid.UUID
+	DocumentTitle    *string
+	ActorID          *uuid.UUID
+	ActorUsername    *string
+	ActorName        *string
+	FromStateName    *string
+	ToStateName      *string
+	IssuePriority    *int16
+	AssigneeID       *uuid.UUID
+	AssigneeUsername *string
+	AssigneeName     *string
 }
 
 // scope: team
@@ -379,6 +639,7 @@ func (q *Queries) GetInboxItem(ctx context.Context, arg GetInboxItemParams) (Get
 		&i.CreatedAt,
 		&i.ReadAt,
 		&i.ArchivedAt,
+		&i.SnoozedUntil,
 		&i.Data,
 		&i.IssueID,
 		&i.Identifier,
@@ -387,11 +648,17 @@ func (q *Queries) GetInboxItem(ctx context.Context, arg GetInboxItemParams) (Get
 		&i.StateName,
 		&i.ProjectID,
 		&i.ProjectName,
+		&i.DocumentID,
+		&i.DocumentTitle,
 		&i.ActorID,
 		&i.ActorUsername,
 		&i.ActorName,
 		&i.FromStateName,
 		&i.ToStateName,
+		&i.IssuePriority,
+		&i.AssigneeID,
+		&i.AssigneeUsername,
+		&i.AssigneeName,
 	)
 	return i, err
 }
@@ -617,7 +884,7 @@ func (q *Queries) GetNotificationMailToken(ctx context.Context, tokenHash []byte
 
 const getNotificationUserSettings = `-- name: GetNotificationUserSettings :one
 
-SELECT org_id, user_id, email_enabled, include_excerpt, delivery, created_at, updated_at FROM notification_user_settings WHERE org_id = $1 AND user_id = $2
+SELECT org_id, user_id, email_enabled, include_excerpt, delivery, created_at, updated_at, digest_hour, time_zone, quiet_start, quiet_end, quiet_days, quiet2_start, quiet2_end, quiet2_days FROM notification_user_settings WHERE org_id = $1 AND user_id = $2
 `
 
 type GetNotificationUserSettingsParams struct {
@@ -639,12 +906,20 @@ func (q *Queries) GetNotificationUserSettings(ctx context.Context, arg GetNotifi
 		&i.Delivery,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DigestHour,
+		&i.TimeZone,
+		&i.QuietStart,
+		&i.QuietEnd,
+		&i.QuietDays,
+		&i.Quiet2Start,
+		&i.Quiet2End,
+		&i.Quiet2Days,
 	)
 	return i, err
 }
 
 const getNotifyIssue = `-- name: GetNotifyIssue :one
-SELECT i.id, i.team_id, i.creator_id, i.assignee_id, i.description,
+SELECT i.id, i.team_id, i.creator_id, i.assignee_id, i.description, i.project_id,
        i.archived_at AS issue_archived_at, t.archived_at AS team_archived_at
 FROM issues i
 JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
@@ -662,6 +937,7 @@ type GetNotifyIssueRow struct {
 	CreatorID       *uuid.UUID
 	AssigneeID      *uuid.UUID
 	Description     string
+	ProjectID       *uuid.UUID
 	IssueArchivedAt *time.Time
 	TeamArchivedAt  *time.Time
 }
@@ -677,6 +953,7 @@ func (q *Queries) GetNotifyIssue(ctx context.Context, arg GetNotifyIssueParams) 
 		&i.CreatorID,
 		&i.AssigneeID,
 		&i.Description,
+		&i.ProjectID,
 		&i.IssueArchivedAt,
 		&i.TeamArchivedAt,
 	)
@@ -706,6 +983,141 @@ func (q *Queries) GetNotifyProject(ctx context.Context, arg GetNotifyProjectPara
 	return i, err
 }
 
+const getNotifyStateType = `-- name: GetNotifyStateType :one
+SELECT type FROM workflow_states WHERE org_id = $1 AND id = $2
+`
+
+type GetNotifyStateTypeParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// scope: system
+// The type of a workflow state named by an event (completed, canceled, ...).
+func (q *Queries) GetNotifyStateType(ctx context.Context, arg GetNotifyStateTypeParams) (string, error) {
+	row := q.db.QueryRow(ctx, getNotifyStateType, arg.OrgID, arg.ID)
+	var type_ string
+	err := row.Scan(&type_)
+	return type_, err
+}
+
+const getPreferredTimeZone = `-- name: GetPreferredTimeZone :one
+SELECT time_zone FROM user_preferences WHERE user_id = $1
+`
+
+// scope: none
+// A person's own time zone preference (user_preferences has no org_id): 'auto'
+// or an IANA name. The digest and quiet hours fall back to it when the
+// notification schedule stores no zone (LAUN-402).
+func (q *Queries) GetPreferredTimeZone(ctx context.Context, userID uuid.UUID) (string, error) {
+	row := q.db.QueryRow(ctx, getPreferredTimeZone, userID)
+	var time_zone string
+	err := row.Scan(&time_zone)
+	return time_zone, err
+}
+
+const hasZonelessSchedule = `-- name: HasZonelessSchedule :one
+SELECT EXISTS (
+  SELECT 1 FROM notification_user_settings
+  WHERE user_id = $1 AND time_zone IS NULL AND (delivery <> 'immediate' OR quiet_start IS NOT NULL)
+)::bool AS zoneless
+`
+
+// scope: own
+// True when any of the person's notification schedules needs a zone (a digest or
+// a quiet window) and stores none, so it relies on the time zone preference
+// (LAUN-402). The preference cannot become 'auto' while this is true.
+func (q *Queries) HasZonelessSchedule(ctx context.Context, userID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasZonelessSchedule, userID)
+	var zoneless bool
+	err := row.Scan(&zoneless)
+	return zoneless, err
+}
+
+const holdNotificationEmails = `-- name: HoldNotificationEmails :execrows
+UPDATE notification_emails SET next_attempt_at = $2, hold_until = $2
+WHERE org_id = $1 AND id = ANY($3::uuid[]) AND state = 'pending'
+  AND hold_until IS NOT DISTINCT FROM $4::timestamptz
+`
+
+type HoldNotificationEmailsParams struct {
+	OrgID   uuid.UUID
+	Until   time.Time
+	Ids     []uuid.UUID
+	OldHold *time.Time
+}
+
+// scope: system
+// Held rows: not read again before the hold ends (next_attempt_at), and the
+// expiry counts from it (hold_until).
+// Guarded by the hold the caller read (old_hold, NULL for none): a row whose
+// hold changed since (a settings change released it) is left alone.
+func (q *Queries) HoldNotificationEmails(ctx context.Context, arg HoldNotificationEmailsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, holdNotificationEmails,
+		arg.OrgID,
+		arg.Until,
+		arg.Ids,
+		arg.OldHold,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const insertDocumentNotification = `-- name: InsertDocumentNotification :one
+INSERT INTO notifications (org_id, recipient_id, kind, document_id, actor_id, data, dedupe_key, event_seq, inbox)
+VALUES ($1, $2, 'document_update', $3, $7, $4, $5, $6, true)
+ON CONFLICT (org_id, recipient_id, dedupe_key) DO NOTHING
+RETURNING id
+`
+
+type InsertDocumentNotificationParams struct {
+	OrgID       uuid.UUID
+	RecipientID uuid.UUID
+	DocumentID  *uuid.UUID
+	Data        json.RawMessage
+	DedupeKey   string
+	EventSeq    *int64
+	ActorID     *uuid.UUID
+}
+
+// scope: system
+// A document_update row (LAUN-395): inbox only, ids and fixed words in data.
+// Exactly once per (recipient, dedupe key): a repeat returns no row.
+func (q *Queries) InsertDocumentNotification(ctx context.Context, arg InsertDocumentNotificationParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, insertDocumentNotification,
+		arg.OrgID,
+		arg.RecipientID,
+		arg.DocumentID,
+		arg.Data,
+		arg.DedupeKey,
+		arg.EventSeq,
+		arg.ActorID,
+	)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const insertDocumentSubscription = `-- name: InsertDocumentSubscription :exec
+INSERT INTO document_subscriptions (org_id, document_id, user_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (org_id, document_id, user_id) DO NOTHING
+`
+
+type InsertDocumentSubscriptionParams struct {
+	OrgID      uuid.UUID
+	DocumentID uuid.UUID
+	UserID     uuid.UUID
+}
+
+// scope: resolved
+func (q *Queries) InsertDocumentSubscription(ctx context.Context, arg InsertDocumentSubscriptionParams) error {
+	_, err := q.db.Exec(ctx, insertDocumentSubscription, arg.OrgID, arg.DocumentID, arg.UserID)
+	return err
+}
+
 const insertMentionSubscription = `-- name: InsertMentionSubscription :exec
 INSERT INTO issue_subscriptions (org_id, issue_id, user_id, state, reason)
 VALUES ($1, $2, $3, 'subscribed', 'mentioned')
@@ -729,7 +1141,7 @@ const insertNotification = `-- name: InsertNotification :one
 INSERT INTO notifications (org_id, recipient_id, kind, issue_id, project_id, actor_id, data, dedupe_key, event_seq, inbox)
 VALUES ($1, $2, $3, $7, $8, $9, $4, $5, $10, $6)
 ON CONFLICT (org_id, recipient_id, dedupe_key) DO NOTHING
-RETURNING id, org_id, recipient_id, kind, issue_id, actor_id, data, dedupe_key, event_seq, inbox_seq, inbox, read_at, archived_at, created_at, project_id
+RETURNING id, org_id, recipient_id, kind, issue_id, actor_id, data, dedupe_key, event_seq, inbox_seq, inbox, read_at, archived_at, created_at, project_id, snoozed_until, document_id
 `
 
 type InsertNotificationParams struct {
@@ -777,6 +1189,8 @@ func (q *Queries) InsertNotification(ctx context.Context, arg InsertNotification
 		&i.ArchivedAt,
 		&i.CreatedAt,
 		&i.ProjectID,
+		&i.SnoozedUntil,
+		&i.DocumentID,
 	)
 	return i, err
 }
@@ -797,7 +1211,7 @@ const insertNotificationEmail = `-- name: InsertNotificationEmail :one
 INSERT INTO notification_emails (org_id, notification_id, recipient_id, issue_id, project_id)
 VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (notification_id) DO NOTHING
-RETURNING id, org_id, notification_id, recipient_id, issue_id, state, skip_reason, attempts, next_attempt_at, batch_id, last_error, created_at, sent_at, project_id
+RETURNING id, org_id, notification_id, recipient_id, issue_id, state, skip_reason, attempts, next_attempt_at, batch_id, last_error, created_at, sent_at, project_id, hold_until
 `
 
 type InsertNotificationEmailParams struct {
@@ -833,6 +1247,7 @@ func (q *Queries) InsertNotificationEmail(ctx context.Context, arg InsertNotific
 		&i.CreatedAt,
 		&i.SentAt,
 		&i.ProjectID,
+		&i.HoldUntil,
 	)
 	return i, err
 }
@@ -860,6 +1275,43 @@ func (q *Queries) InsertNotificationMailToken(ctx context.Context, arg InsertNot
 		arg.ExpiresAt,
 	)
 	return err
+}
+
+const insertReminderNotification = `-- name: InsertReminderNotification :one
+INSERT INTO notifications (org_id, recipient_id, kind, issue_id, project_id, document_id, data, dedupe_key, inbox, created_at)
+VALUES ($1, $2, 'reminder', $5, $6, $7, $3, $4, true, $8::timestamptz)
+ON CONFLICT (org_id, recipient_id, dedupe_key) DO NOTHING
+RETURNING id
+`
+
+type InsertReminderNotificationParams struct {
+	OrgID       uuid.UUID
+	RecipientID uuid.UUID
+	Data        json.RawMessage
+	DedupeKey   string
+	IssueID     *uuid.UUID
+	ProjectID   *uuid.UUID
+	DocumentID  *uuid.UUID
+	CreatedAt   time.Time
+}
+
+// scope: system
+// One reminder row, once per reminder (the dedupe key). created_at is the
+// job's clock, so the row is at the top of the inbox.
+func (q *Queries) InsertReminderNotification(ctx context.Context, arg InsertReminderNotificationParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, insertReminderNotification,
+		arg.OrgID,
+		arg.RecipientID,
+		arg.Data,
+		arg.DedupeKey,
+		arg.IssueID,
+		arg.ProjectID,
+		arg.DocumentID,
+		arg.CreatedAt,
+	)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const insertTeamFollow = `-- name: InsertTeamFollow :exec
@@ -916,7 +1368,7 @@ func (q *Queries) ListActiveHumanMembers(ctx context.Context, arg ListActiveHuma
 }
 
 const listClaimableNotificationEmails = `-- name: ListClaimableNotificationEmails :many
-SELECT id, org_id, notification_id, recipient_id, issue_id, state, skip_reason, attempts, next_attempt_at, batch_id, last_error, created_at, sent_at, project_id FROM notification_emails
+SELECT id, org_id, notification_id, recipient_id, issue_id, state, skip_reason, attempts, next_attempt_at, batch_id, last_error, created_at, sent_at, project_id, hold_until FROM notification_emails
 WHERE state = 'pending' AND next_attempt_at <= now()
 ORDER BY next_attempt_at
 LIMIT $1
@@ -949,6 +1401,7 @@ func (q *Queries) ListClaimableNotificationEmails(ctx context.Context, maxRows i
 			&i.CreatedAt,
 			&i.SentAt,
 			&i.ProjectID,
+			&i.HoldUntil,
 		); err != nil {
 			return nil, err
 		}
@@ -960,8 +1413,40 @@ func (q *Queries) ListClaimableNotificationEmails(ctx context.Context, maxRows i
 	return items, nil
 }
 
+const listDocumentSubscribers = `-- name: ListDocumentSubscribers :many
+SELECT user_id FROM document_subscriptions WHERE org_id = $1 AND document_id = $2
+`
+
+type ListDocumentSubscribersParams struct {
+	OrgID      uuid.UUID
+	DocumentID uuid.UUID
+}
+
+// scope: system
+// The consumer's read: who subscribed to a document. Eligibility (access, an
+// active human) is checked after, on the live rows.
+func (q *Queries) ListDocumentSubscribers(ctx context.Context, arg ListDocumentSubscribersParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listDocumentSubscribers, arg.OrgID, arg.DocumentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var user_id uuid.UUID
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDueNotificationEmails = `-- name: ListDueNotificationEmails :many
-SELECT e.id, e.org_id, e.notification_id, e.recipient_id, e.issue_id, e.project_id, e.attempts, e.batch_id, e.created_at,
+SELECT e.id, e.org_id, e.notification_id, e.recipient_id, e.issue_id, e.project_id, e.attempts, e.batch_id, e.created_at, e.hold_until,
        n.kind, n.actor_id, n.data
 FROM notification_emails e
 JOIN notifications n ON n.org_id = e.org_id AND n.id = e.notification_id
@@ -986,6 +1471,7 @@ type ListDueNotificationEmailsRow struct {
 	Attempts       int32
 	BatchID        *uuid.UUID
 	CreatedAt      time.Time
+	HoldUntil      *time.Time
 	Kind           string
 	ActorID        *uuid.UUID
 	Data           json.RawMessage
@@ -1011,6 +1497,7 @@ func (q *Queries) ListDueNotificationEmails(ctx context.Context, arg ListDueNoti
 			&i.Attempts,
 			&i.BatchID,
 			&i.CreatedAt,
+			&i.HoldUntil,
 			&i.Kind,
 			&i.ActorID,
 			&i.Data,
@@ -1027,18 +1514,23 @@ func (q *Queries) ListDueNotificationEmails(ctx context.Context, arg ListDueNoti
 
 const listInbox = `-- name: ListInbox :many
 
-SELECT n.id, n.kind, n.created_at, n.read_at, n.archived_at, n.data,
+SELECT n.id, n.kind, n.created_at, n.read_at, n.archived_at, n.snoozed_until, n.data,
        i.id AS issue_id, COALESCE(t.key || '-' || i.number, '')::text AS identifier, i.title AS issue_title,
        t.key AS team_key, st.name AS state_name,
        pr.id AS project_id, pr.name AS project_name,
+       dc.id AS document_id, dc.title AS document_title,
        a.id AS actor_id, a.username AS actor_username, a.name AS actor_name,
-       fs.name AS from_state_name, ts.name AS to_state_name
+       fs.name AS from_state_name, ts.name AS to_state_name,
+       i.priority AS issue_priority,
+       asg.id AS assignee_id, asg.username AS assignee_username, asg.name AS assignee_name
 FROM notifications n
 LEFT JOIN issues i ON i.org_id = n.org_id AND i.id = n.issue_id
 LEFT JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
 LEFT JOIN workflow_states st ON st.org_id = i.org_id AND st.id = i.state_id
 LEFT JOIN projects pr ON pr.org_id = n.org_id AND pr.id = n.project_id
+LEFT JOIN documents dc ON dc.org_id = n.org_id AND dc.id = n.document_id
 LEFT JOIN users a ON a.id = n.actor_id
+LEFT JOIN users asg ON asg.id = i.assignee_id
 LEFT JOIN workflow_states fs ON fs.org_id = n.org_id AND fs.id = NULLIF(n.data ->> 'fromStateId', '')::uuid
 LEFT JOIN workflow_states ts ON ts.org_id = n.org_id AND ts.id = NULLIF(n.data ->> 'toStateId', '')::uuid
 WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox
@@ -1049,12 +1541,39 @@ WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY($4::uuid[])))))
-  AND (($5::bool AND n.archived_at IS NOT NULL) OR (NOT $5::bool AND n.archived_at IS NULL))
-  AND (NOT $6::bool OR n.read_at IS NULL)
-  AND ($7::timestamptz IS NULL
-       OR (n.created_at, n.id) < ($7::timestamptz, $8::uuid))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($3::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($4::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($3::bool OR sd.team_id = ANY($4::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($3::bool OR sdi.team_id = ANY($4::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($3::bool OR sdc.team_id = ANY($4::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $3::bool OR sdn.team_id = ANY($4::uuid[])))))))
+  AND (($5::bool AND n.archived_at IS NOT NULL)
+       OR (NOT $5::bool AND n.archived_at IS NULL
+           AND (($6::bool AND n.snoozed_until IS NOT NULL) OR (NOT $6::bool AND n.snoozed_until IS NULL))))
+  AND (NOT $7::bool OR n.read_at IS NULL)
+  AND (cardinality($8::text[]) = 0 OR n.kind = ANY($8::text[]))
+  -- LAUN-362: search. Every word (already LIKE-escaped by the caller) must be found in one of: the issue title,
+  -- identifier, team key, state name, priority word, assignee, the project name, the kind, the actor.
+  AND NOT EXISTS (
+    SELECT 1 FROM unnest($9::text[]) AS w(word)
+    WHERE NOT (
+      concat_ws(E'\n', i.title, t.key || '-' || i.number, t.key, st.name,
+                CASE i.priority WHEN 1 THEN 'urgent' WHEN 2 THEN 'high' WHEN 3 THEN 'medium' WHEN 4 THEN 'low' END,
+                asg.username, asg.name, pr.name, n.kind, replace(n.kind, '_', ' '), a.username, a.name)
+      ILIKE '%' || w.word || '%' ESCAPE '\')
+  )
+  AND ($10::timestamptz IS NULL
+       OR (n.created_at, n.id) < ($10::timestamptz, $11::uuid))
 ORDER BY n.created_at DESC, n.id DESC
-LIMIT $9
+LIMIT $12
 `
 
 type ListInboxParams struct {
@@ -1063,31 +1582,41 @@ type ListInboxParams struct {
 	AllTeams   bool
 	TeamIds    []uuid.UUID
 	Archived   bool
+	Snoozed    bool
 	UnreadOnly bool
+	Kinds      []string
+	Words      []string
 	CursorAt   *time.Time
 	CursorID   *uuid.UUID
 	RowLimit   int32
 }
 
 type ListInboxRow struct {
-	ID            uuid.UUID
-	Kind          string
-	CreatedAt     time.Time
-	ReadAt        *time.Time
-	ArchivedAt    *time.Time
-	Data          json.RawMessage
-	IssueID       *uuid.UUID
-	Identifier    string
-	IssueTitle    *string
-	TeamKey       *string
-	StateName     *string
-	ProjectID     *uuid.UUID
-	ProjectName   *string
-	ActorID       *uuid.UUID
-	ActorUsername *string
-	ActorName     *string
-	FromStateName *string
-	ToStateName   *string
+	ID               uuid.UUID
+	Kind             string
+	CreatedAt        time.Time
+	ReadAt           *time.Time
+	ArchivedAt       *time.Time
+	SnoozedUntil     *time.Time
+	Data             json.RawMessage
+	IssueID          *uuid.UUID
+	Identifier       string
+	IssueTitle       *string
+	TeamKey          *string
+	StateName        *string
+	ProjectID        *uuid.UUID
+	ProjectName      *string
+	DocumentID       *uuid.UUID
+	DocumentTitle    *string
+	ActorID          *uuid.UUID
+	ActorUsername    *string
+	ActorName        *string
+	FromStateName    *string
+	ToStateName      *string
+	IssuePriority    *int16
+	AssigneeID       *uuid.UUID
+	AssigneeUsername *string
+	AssigneeName     *string
 }
 
 // Inbox API (LAUN-35, decisions-T13 #27-#31). Every query takes the caller's
@@ -1103,7 +1632,10 @@ func (q *Queries) ListInbox(ctx context.Context, arg ListInboxParams) ([]ListInb
 		arg.AllTeams,
 		arg.TeamIds,
 		arg.Archived,
+		arg.Snoozed,
 		arg.UnreadOnly,
+		arg.Kinds,
+		arg.Words,
 		arg.CursorAt,
 		arg.CursorID,
 		arg.RowLimit,
@@ -1121,6 +1653,7 @@ func (q *Queries) ListInbox(ctx context.Context, arg ListInboxParams) ([]ListInb
 			&i.CreatedAt,
 			&i.ReadAt,
 			&i.ArchivedAt,
+			&i.SnoozedUntil,
 			&i.Data,
 			&i.IssueID,
 			&i.Identifier,
@@ -1129,11 +1662,17 @@ func (q *Queries) ListInbox(ctx context.Context, arg ListInboxParams) ([]ListInb
 			&i.StateName,
 			&i.ProjectID,
 			&i.ProjectName,
+			&i.DocumentID,
+			&i.DocumentTitle,
 			&i.ActorID,
 			&i.ActorUsername,
 			&i.ActorName,
 			&i.FromStateName,
 			&i.ToStateName,
+			&i.IssuePriority,
+			&i.AssigneeID,
+			&i.AssigneeUsername,
+			&i.AssigneeName,
 		); err != nil {
 			return nil, err
 		}
@@ -1147,7 +1686,7 @@ func (q *Queries) ListInbox(ctx context.Context, arg ListInboxParams) ([]ListInb
 
 const listInboxStreamRows = `-- name: ListInboxStreamRows :many
 SELECT n.id, n.kind, n.inbox_seq::bigint AS inbox_seq FROM notifications n
-WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.archived_at IS NULL AND n.inbox_seq > $3::bigint
+WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.archived_at IS NULL AND n.snoozed_until IS NULL AND n.inbox_seq > $3::bigint
   AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
         AND ($4::bool OR si.team_id = ANY($5::uuid[]))))
   AND (n.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = n.org_id AND sp.id = n.project_id
@@ -1155,6 +1694,20 @@ WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.archived_at IS NUL
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY($5::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($4::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($5::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($4::bool OR sd.team_id = ANY($5::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($4::bool OR sdi.team_id = ANY($5::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($4::bool OR sdc.team_id = ANY($5::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $4::bool OR sdn.team_id = ANY($5::uuid[])))))))
 ORDER BY n.inbox_seq
 LIMIT $6
 `
@@ -1264,6 +1817,133 @@ func (q *Queries) ListIssueSubscriptions(ctx context.Context, arg ListIssueSubsc
 			&i.Reason,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMailRowStates = `-- name: ListMailRowStates :many
+SELECT e.id, n.inbox, n.read_at, n.archived_at, n.snoozed_until
+FROM notification_emails e
+JOIN notifications n ON n.org_id = e.org_id AND n.id = e.notification_id
+WHERE e.org_id = $1 AND e.id = ANY($2::uuid[])
+`
+
+type ListMailRowStatesParams struct {
+	OrgID uuid.UUID
+	Ids   []uuid.UUID
+}
+
+type ListMailRowStatesRow struct {
+	ID           uuid.UUID
+	Inbox        bool
+	ReadAt       *time.Time
+	ArchivedAt   *time.Time
+	SnoozedUntil *time.Time
+}
+
+// scope: system
+// The inbox state of the notification behind each outbox row (an email-only
+// row has inbox = false and is never "read").
+func (q *Queries) ListMailRowStates(ctx context.Context, arg ListMailRowStatesParams) ([]ListMailRowStatesRow, error) {
+	rows, err := q.db.Query(ctx, listMailRowStates, arg.OrgID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMailRowStatesRow{}
+	for rows.Next() {
+		var i ListMailRowStatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Inbox,
+			&i.ReadAt,
+			&i.ArchivedAt,
+			&i.SnoozedUntil,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMemberReminders = `-- name: ListMemberReminders :many
+SELECT r.id, r.issue_id, r.project_id, r.document_id, r.remind_at, r.created_at
+FROM reminders r
+WHERE r.org_id = $1 AND r.user_id = $2
+  AND (r.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = r.org_id AND si.id = r.issue_id
+        AND ($3::bool OR si.team_id = ANY($4::uuid[]))))
+  AND (r.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = r.org_id AND sp.id = r.project_id
+        AND ($3::bool
+    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
+    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
+               AND pst.team_id = ANY($4::uuid[])))))
+  AND (r.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = r.org_id AND sd.id = r.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($3::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($4::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($3::bool OR sd.team_id = ANY($4::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($3::bool OR sdi.team_id = ANY($4::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($3::bool OR sdc.team_id = ANY($4::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $3::bool OR sdn.team_id = ANY($4::uuid[])))))))
+ORDER BY r.remind_at, r.id
+`
+
+type ListMemberRemindersParams struct {
+	OrgID    uuid.UUID
+	UserID   uuid.UUID
+	AllTeams bool
+	TeamIds  []uuid.UUID
+}
+
+type ListMemberRemindersRow struct {
+	ID         uuid.UUID
+	IssueID    *uuid.UUID
+	ProjectID  *uuid.UUID
+	DocumentID *uuid.UUID
+	RemindAt   time.Time
+	CreatedAt  time.Time
+}
+
+// scope: team
+// The caller's pending reminders for items the caller can see, soonest first.
+func (q *Queries) ListMemberReminders(ctx context.Context, arg ListMemberRemindersParams) ([]ListMemberRemindersRow, error) {
+	rows, err := q.db.Query(ctx, listMemberReminders,
+		arg.OrgID,
+		arg.UserID,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMemberRemindersRow{}
+	for rows.Next() {
+		var i ListMemberRemindersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.IssueID,
+			&i.ProjectID,
+			&i.DocumentID,
+			&i.RemindAt,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1461,7 +2141,7 @@ func (q *Queries) ListNotificationSettingsSystem(ctx context.Context, arg ListNo
 }
 
 const listNotificationUserSettingsForUsers = `-- name: ListNotificationUserSettingsForUsers :many
-SELECT org_id, user_id, email_enabled, include_excerpt, delivery, created_at, updated_at FROM notification_user_settings
+SELECT org_id, user_id, email_enabled, include_excerpt, delivery, created_at, updated_at, digest_hour, time_zone, quiet_start, quiet_end, quiet_days, quiet2_start, quiet2_end, quiet2_days FROM notification_user_settings
 WHERE org_id = $1 AND user_id = ANY($2::uuid[])
 `
 
@@ -1488,10 +2168,49 @@ func (q *Queries) ListNotificationUserSettingsForUsers(ctx context.Context, arg 
 			&i.Delivery,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.DigestHour,
+			&i.TimeZone,
+			&i.QuietStart,
+			&i.QuietEnd,
+			&i.QuietDays,
+			&i.Quiet2Start,
+			&i.Quiet2End,
+			&i.Quiet2Days,
 		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listNotifiedUsersForEvent = `-- name: ListNotifiedUsersForEvent :many
+SELECT recipient_id FROM notifications WHERE org_id = $1 AND event_seq = $2
+`
+
+type ListNotifiedUsersForEventParams struct {
+	OrgID    uuid.UUID
+	EventSeq *int64
+}
+
+// scope: system
+// Who already has a notification from this event: a person gets one notification per event.
+func (q *Queries) ListNotifiedUsersForEvent(ctx context.Context, arg ListNotifiedUsersForEventParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listNotifiedUsersForEvent, arg.OrgID, arg.EventSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var recipient_id uuid.UUID
+		if err := rows.Scan(&recipient_id); err != nil {
+			return nil, err
+		}
+		items = append(items, recipient_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1609,6 +2328,118 @@ func (q *Queries) ListOrgIDs(ctx context.Context) ([]uuid.UUID, error) {
 	return items, nil
 }
 
+const listProjectFollowers = `-- name: ListProjectFollowers :many
+SELECT user_id, new_issues, closed_issues, description_changes, updates
+FROM project_follows WHERE org_id = $1 AND project_id = $2
+`
+
+type ListProjectFollowersParams struct {
+	OrgID     uuid.UUID
+	ProjectID uuid.UUID
+}
+
+type ListProjectFollowersRow struct {
+	UserID             uuid.UUID
+	NewIssues          bool
+	ClosedIssues       bool
+	DescriptionChanges bool
+	Updates            bool
+}
+
+// scope: system
+// The consumer: every follow of one project, with its four choices.
+func (q *Queries) ListProjectFollowers(ctx context.Context, arg ListProjectFollowersParams) ([]ListProjectFollowersRow, error) {
+	rows, err := q.db.Query(ctx, listProjectFollowers, arg.OrgID, arg.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListProjectFollowersRow{}
+	for rows.Next() {
+		var i ListProjectFollowersRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.NewIssues,
+			&i.ClosedIssues,
+			&i.DescriptionChanges,
+			&i.Updates,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listProjectFollows = `-- name: ListProjectFollows :many
+
+SELECT f.project_id, p.name AS project_name, f.new_issues, f.closed_issues, f.description_changes, f.updates, f.created_at
+FROM project_follows f
+JOIN projects p ON p.org_id = f.org_id AND p.id = f.project_id
+WHERE f.org_id = $1 AND f.user_id = $2 AND p.archived_at IS NULL
+  AND ($3::bool
+    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
+    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
+               AND pst.team_id = ANY($4::uuid[])))
+ORDER BY p.name, f.project_id
+`
+
+type ListProjectFollowsParams struct {
+	OrgID    uuid.UUID
+	UserID   uuid.UUID
+	AllTeams bool
+	TeamIds  []uuid.UUID
+}
+
+type ListProjectFollowsRow struct {
+	ProjectID          uuid.UUID
+	ProjectName        string
+	NewIssues          bool
+	ClosedIssues       bool
+	DescriptionChanges bool
+	Updates            bool
+	CreatedAt          time.Time
+}
+
+// Project follows (LAUN-277, decisions-T73). A private per-user row; no event.
+// scope: project
+// The caller's follows of the projects the caller sees (T20 #36): a hidden project is not listed.
+func (q *Queries) ListProjectFollows(ctx context.Context, arg ListProjectFollowsParams) ([]ListProjectFollowsRow, error) {
+	rows, err := q.db.Query(ctx, listProjectFollows,
+		arg.OrgID,
+		arg.UserID,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListProjectFollowsRow{}
+	for rows.Next() {
+		var i ListProjectFollowsRow
+		if err := rows.Scan(
+			&i.ProjectID,
+			&i.ProjectName,
+			&i.NewIssues,
+			&i.ClosedIssues,
+			&i.DescriptionChanges,
+			&i.Updates,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStateNamesByIDs = `-- name: ListStateNamesByIDs :many
 SELECT id, name FROM workflow_states WHERE org_id = $1 AND id = ANY($2::uuid[])
 `
@@ -1715,16 +2546,18 @@ func (q *Queries) ListTeamFollows(ctx context.Context, arg ListTeamFollowsParams
 }
 
 const listUserNamesByIDs = `-- name: ListUserNamesByIDs :many
-SELECT id, name FROM users WHERE id = ANY($1::uuid[])
+SELECT id, name, username FROM users WHERE id = ANY($1::uuid[])
 `
 
 type ListUserNamesByIDsRow struct {
-	ID   uuid.UUID
-	Name string
+	ID       uuid.UUID
+	Name     string
+	Username string
 }
 
 // scope: none
-// Actor names. The ids come from notification rows of one org.
+// Actor names. The ids come from notification rows of one org. The username too (LAUN-375): a mail names the
+// actor as the recipient's names setting says.
 func (q *Queries) ListUserNamesByIDs(ctx context.Context, ids []uuid.UUID) ([]ListUserNamesByIDsRow, error) {
 	rows, err := q.db.Query(ctx, listUserNamesByIDs, ids)
 	if err != nil {
@@ -1734,7 +2567,7 @@ func (q *Queries) ListUserNamesByIDs(ctx context.Context, ids []uuid.UUID) ([]Li
 	items := []ListUserNamesByIDsRow{}
 	for rows.Next() {
 		var i ListUserNamesByIDsRow
-		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+		if err := rows.Scan(&i.ID, &i.Name, &i.Username); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1811,7 +2644,7 @@ func (q *Queries) MailRecipientSeesTeam(ctx context.Context, arg MailRecipientSe
 
 const markInboxReadBefore = `-- name: MarkInboxReadBefore :execrows
 UPDATE notifications n SET read_at = now()
-WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AND n.archived_at IS NULL
+WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AND n.archived_at IS NULL AND n.snoozed_until IS NULL
   AND n.created_at <= $3
   AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
         AND ($4::bool OR si.team_id = ANY($5::uuid[]))))
@@ -1820,6 +2653,20 @@ WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AN
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY($5::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($4::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($5::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($4::bool OR sd.team_id = ANY($5::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($4::bool OR sdi.team_id = ANY($5::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($4::bool OR sdc.team_id = ANY($5::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $4::bool OR sdn.team_id = ANY($5::uuid[])))))))
 `
 
 type MarkInboxReadBeforeParams struct {
@@ -1963,7 +2810,7 @@ const pruneNotifications = `-- name: PruneNotifications :execrows
 DELETE FROM notifications
 WHERE id IN (
   SELECT n.id FROM notifications n
-  WHERE n.created_at < $1
+  WHERE n.created_at < $1 AND n.snoozed_until IS NULL
     AND (n.created_at < $2 OR n.read_at IS NOT NULL OR n.archived_at IS NOT NULL)
   ORDER BY n.created_at
   LIMIT $3
@@ -2006,6 +2853,30 @@ func (q *Queries) RecoverStuckNotificationEmails(ctx context.Context, cutoff tim
 	return result.RowsAffected(), nil
 }
 
+const releaseHeldNotificationEmails = `-- name: ReleaseHeldNotificationEmails :execrows
+UPDATE notification_emails SET next_attempt_at = $3
+WHERE org_id = $1 AND recipient_id = $2 AND state = 'pending' AND hold_until IS NOT NULL AND attempts = 0
+  AND next_attempt_at > $3
+`
+
+type ReleaseHeldNotificationEmailsParams struct {
+	OrgID       uuid.UUID
+	RecipientID uuid.UUID
+	Now         time.Time
+}
+
+// scope: own
+// A change of the person's delivery or quiet setting: their held rows are due
+// again. hold_until STAYS: it marks the row as held, so in immediate mode the
+// released rows go out as one digest, not one mail per issue (T97 #6, #10).
+func (q *Queries) ReleaseHeldNotificationEmails(ctx context.Context, arg ReleaseHeldNotificationEmailsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseHeldNotificationEmails, arg.OrgID, arg.RecipientID, arg.Now)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const releaseNotificationEmails = `-- name: ReleaseNotificationEmails :execrows
 UPDATE notification_emails SET state = 'pending', next_attempt_at = $2
 WHERE org_id = $1 AND id = ANY($3::uuid[]) AND state = 'sending'
@@ -2027,6 +2898,36 @@ func (q *Queries) ReleaseNotificationEmails(ctx context.Context, arg ReleaseNoti
 	return result.RowsAffected(), nil
 }
 
+const returnDueSnoozes = `-- name: ReturnDueSnoozes :many
+UPDATE notifications SET snoozed_until = NULL, read_at = NULL, created_at = $1::timestamptz, inbox_seq = DEFAULT
+WHERE snoozed_until IS NOT NULL AND snoozed_until <= $1::timestamptz AND archived_at IS NULL
+RETURNING org_id
+`
+
+// scope: system
+// The job (install-wide): a due snoozed row that is not archived comes back
+// as news: unread, at the top (created_at = now), with a new inbox_seq so the
+// stream sends it. Returns the org of each row (to wake the streams).
+func (q *Queries) ReturnDueSnoozes(ctx context.Context, now time.Time) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, returnDueSnoozes, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var org_id uuid.UUID
+		if err := rows.Scan(&org_id); err != nil {
+			return nil, err
+		}
+		items = append(items, org_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setInboxItemState = `-- name: SetInboxItemState :one
 UPDATE notifications n SET
   read_at = CASE WHEN $1::bool
@@ -2034,7 +2935,8 @@ UPDATE notifications n SET
                  ELSE read_at END,
   archived_at = CASE WHEN $3::bool
                      THEN (CASE WHEN $4::bool THEN COALESCE(archived_at, now()) ELSE NULL END)
-                     ELSE archived_at END
+                     ELSE archived_at END,
+  snoozed_until = CASE WHEN $3::bool AND $4::bool THEN NULL ELSE snoozed_until END
 WHERE n.org_id = $5 AND n.recipient_id = $6 AND n.id = $7 AND n.inbox
   AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
         AND ($8::bool OR si.team_id = ANY($9::uuid[]))))
@@ -2043,6 +2945,20 @@ WHERE n.org_id = $5 AND n.recipient_id = $6 AND n.id = $7 AND n.inbox
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY($9::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($8::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($9::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($8::bool OR sd.team_id = ANY($9::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($8::bool OR sdi.team_id = ANY($9::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($8::bool OR sdc.team_id = ANY($9::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $8::bool OR sdn.team_id = ANY($9::uuid[])))))))
 RETURNING n.id
 `
 
@@ -2105,6 +3021,64 @@ func (q *Queries) SkipNotificationEmails(ctx context.Context, arg SkipNotificati
 	return result.RowsAffected(), nil
 }
 
+const snoozeInboxItem = `-- name: SnoozeInboxItem :one
+
+UPDATE notifications n SET snoozed_until = $1::timestamptz
+WHERE n.org_id = $2 AND n.recipient_id = $3 AND n.id = $4 AND n.inbox
+  AND (n.archived_at IS NULL OR $1::timestamptz IS NULL)
+  AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
+        AND ($5::bool OR si.team_id = ANY($6::uuid[]))))
+  AND (n.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = n.org_id AND sp.id = n.project_id
+        AND ($5::bool
+    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
+    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
+               AND pst.team_id = ANY($6::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND ($5::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY($6::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND ($5::bool OR sd.team_id = ANY($6::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND ($5::bool OR sdi.team_id = ANY($6::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND ($5::bool OR sdc.team_id = ANY($6::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR $5::bool OR sdn.team_id = ANY($6::uuid[])))))))
+RETURNING n.id
+`
+
+type SnoozeInboxItemParams struct {
+	SnoozedUntil *time.Time
+	OrgID        uuid.UUID
+	UserID       uuid.UUID
+	ID           uuid.UUID
+	AllTeams     bool
+	TeamIds      []uuid.UUID
+}
+
+// Snooze, reminders and delete-read (LAUN-293, decisions-T86). Per-user private
+// rows: no event.
+// scope: team
+// Sets or clears snoozed_until on one live inbox row of the caller. Returns the
+// id, or no row when the caller has no such row (or it is archived: an
+// archived row is not snoozed).
+func (q *Queries) SnoozeInboxItem(ctx context.Context, arg SnoozeInboxItemParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, snoozeInboxItem,
+		arg.SnoozedUntil,
+		arg.OrgID,
+		arg.UserID,
+		arg.ID,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const tryLockNotifyOrg = `-- name: TryLockNotifyOrg :one
 SELECT pg_try_advisory_xact_lock(hashtextextended('devops:notify:' || $1::text, 0)) AS locked
 `
@@ -2146,6 +3120,45 @@ func (q *Queries) UnlockNotifySender(ctx context.Context) (bool, error) {
 	var unlocked bool
 	err := row.Scan(&unlocked)
 	return unlocked, err
+}
+
+const upsertDocumentReminder = `-- name: UpsertDocumentReminder :one
+INSERT INTO reminders (org_id, user_id, document_id, remind_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, user_id, document_id) WHERE document_id IS NOT NULL
+  DO UPDATE SET remind_at = EXCLUDED.remind_at, updated_at = now()
+RETURNING id, org_id, user_id, issue_id, project_id, document_id, remind_at, attempts, created_at, updated_at
+`
+
+type UpsertDocumentReminderParams struct {
+	OrgID      uuid.UUID
+	UserID     uuid.UUID
+	DocumentID *uuid.UUID
+	RemindAt   time.Time
+}
+
+// scope: resolved
+func (q *Queries) UpsertDocumentReminder(ctx context.Context, arg UpsertDocumentReminderParams) (Reminder, error) {
+	row := q.db.QueryRow(ctx, upsertDocumentReminder,
+		arg.OrgID,
+		arg.UserID,
+		arg.DocumentID,
+		arg.RemindAt,
+	)
+	var i Reminder
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.UserID,
+		&i.IssueID,
+		&i.ProjectID,
+		&i.DocumentID,
+		&i.RemindAt,
+		&i.Attempts,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const upsertGlobalNotificationSetting = `-- name: UpsertGlobalNotificationSetting :one
@@ -2192,6 +3205,47 @@ func (q *Queries) UpsertGlobalNotificationSetting(ctx context.Context, arg Upser
 	return i, err
 }
 
+const upsertIssueReminder = `-- name: UpsertIssueReminder :one
+INSERT INTO reminders (org_id, user_id, issue_id, remind_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, user_id, issue_id) WHERE issue_id IS NOT NULL
+  DO UPDATE SET remind_at = EXCLUDED.remind_at, updated_at = now()
+RETURNING id, org_id, user_id, issue_id, project_id, document_id, remind_at, attempts, created_at, updated_at
+`
+
+type UpsertIssueReminderParams struct {
+	OrgID    uuid.UUID
+	UserID   uuid.UUID
+	IssueID  *uuid.UUID
+	RemindAt time.Time
+}
+
+// scope: resolved
+// The handler resolved the item with the caller's access. One reminder per
+// member and item: a second call changes remind_at.
+func (q *Queries) UpsertIssueReminder(ctx context.Context, arg UpsertIssueReminderParams) (Reminder, error) {
+	row := q.db.QueryRow(ctx, upsertIssueReminder,
+		arg.OrgID,
+		arg.UserID,
+		arg.IssueID,
+		arg.RemindAt,
+	)
+	var i Reminder
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.UserID,
+		&i.IssueID,
+		&i.ProjectID,
+		&i.DocumentID,
+		&i.RemindAt,
+		&i.Attempts,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const upsertIssueSubscription = `-- name: UpsertIssueSubscription :one
 INSERT INTO issue_subscriptions (org_id, issue_id, user_id, state, reason)
 VALUES ($1, $2, $3, $4, $5)
@@ -2230,12 +3284,78 @@ func (q *Queries) UpsertIssueSubscription(ctx context.Context, arg UpsertIssueSu
 	return i, err
 }
 
+const upsertNotificationSchedule = `-- name: UpsertNotificationSchedule :one
+
+INSERT INTO notification_user_settings (org_id, user_id, delivery, digest_hour, time_zone, quiet_start, quiet_end, quiet_days, quiet2_start, quiet2_end, quiet2_days)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $10, $11)
+ON CONFLICT (org_id, user_id) DO UPDATE
+SET delivery = EXCLUDED.delivery, digest_hour = EXCLUDED.digest_hour, time_zone = EXCLUDED.time_zone,
+    quiet_start = EXCLUDED.quiet_start, quiet_end = EXCLUDED.quiet_end, quiet_days = EXCLUDED.quiet_days,
+    quiet2_start = EXCLUDED.quiet2_start, quiet2_end = EXCLUDED.quiet2_end, quiet2_days = EXCLUDED.quiet2_days,
+    updated_at = now()
+RETURNING org_id, user_id, email_enabled, include_excerpt, delivery, created_at, updated_at, digest_hour, time_zone, quiet_start, quiet_end, quiet_days, quiet2_start, quiet2_end, quiet2_days
+`
+
+type UpsertNotificationScheduleParams struct {
+	OrgID       uuid.UUID
+	UserID      uuid.UUID
+	Delivery    string
+	DigestHour  *int16
+	TimeZone    *string
+	QuietStart  *int16
+	QuietEnd    *int16
+	QuietDays   int16
+	Quiet2Start *int16
+	Quiet2End   *int16
+	Quiet2Days  int16
+}
+
+// LAUN-295 (T97): email digest and quiet hours.
+// scope: own
+// The delivery mode, digest hour, time zone and quiet window of one person and
+// org. The other columns of the row keep their value (a new row takes the defaults).
+func (q *Queries) UpsertNotificationSchedule(ctx context.Context, arg UpsertNotificationScheduleParams) (NotificationUserSetting, error) {
+	row := q.db.QueryRow(ctx, upsertNotificationSchedule,
+		arg.OrgID,
+		arg.UserID,
+		arg.Delivery,
+		arg.DigestHour,
+		arg.TimeZone,
+		arg.QuietStart,
+		arg.QuietEnd,
+		arg.QuietDays,
+		arg.Quiet2Start,
+		arg.Quiet2End,
+		arg.Quiet2Days,
+	)
+	var i NotificationUserSetting
+	err := row.Scan(
+		&i.OrgID,
+		&i.UserID,
+		&i.EmailEnabled,
+		&i.IncludeExcerpt,
+		&i.Delivery,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DigestHour,
+		&i.TimeZone,
+		&i.QuietStart,
+		&i.QuietEnd,
+		&i.QuietDays,
+		&i.Quiet2Start,
+		&i.Quiet2End,
+		&i.Quiet2Days,
+	)
+	return i, err
+}
+
 const upsertNotificationUserSettings = `-- name: UpsertNotificationUserSettings :one
 INSERT INTO notification_user_settings (org_id, user_id, email_enabled, include_excerpt)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (org_id, user_id) DO UPDATE
 SET email_enabled = EXCLUDED.email_enabled, include_excerpt = EXCLUDED.include_excerpt, updated_at = now()
-RETURNING org_id, user_id, email_enabled, include_excerpt, delivery, created_at, updated_at
+RETURNING org_id, user_id, email_enabled, include_excerpt, delivery, created_at, updated_at, digest_hour, time_zone, quiet_start, quiet_end, quiet_days, quiet2_start, quiet2_end, quiet2_days
 `
 
 type UpsertNotificationUserSettingsParams struct {
@@ -2260,6 +3380,108 @@ func (q *Queries) UpsertNotificationUserSettings(ctx context.Context, arg Upsert
 		&i.EmailEnabled,
 		&i.IncludeExcerpt,
 		&i.Delivery,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DigestHour,
+		&i.TimeZone,
+		&i.QuietStart,
+		&i.QuietEnd,
+		&i.QuietDays,
+		&i.Quiet2Start,
+		&i.Quiet2End,
+		&i.Quiet2Days,
+	)
+	return i, err
+}
+
+const upsertProjectFollow = `-- name: UpsertProjectFollow :one
+INSERT INTO project_follows (org_id, user_id, project_id, new_issues, closed_issues, description_changes, updates)
+VALUES ($1, $2, $3, COALESCE($4::bool, true), COALESCE($5::bool, true),
+        COALESCE($6::bool, false), COALESCE($7::bool, true))
+ON CONFLICT (org_id, user_id, project_id) DO UPDATE SET
+    new_issues = COALESCE($4::bool, project_follows.new_issues),
+    closed_issues = COALESCE($5::bool, project_follows.closed_issues),
+    description_changes = COALESCE($6::bool, project_follows.description_changes),
+    updates = COALESCE($7::bool, project_follows.updates),
+    from_membership = false, -- the member's own choice now (LAUN-357): removing the membership keeps it
+    updated_at = now()
+RETURNING new_issues, closed_issues, description_changes, updates, created_at
+`
+
+type UpsertProjectFollowParams struct {
+	OrgID              uuid.UUID
+	UserID             uuid.UUID
+	ProjectID          uuid.UUID
+	NewIssues          *bool
+	ClosedIssues       *bool
+	DescriptionChanges *bool
+	Updates            *bool
+}
+
+type UpsertProjectFollowRow struct {
+	NewIssues          bool
+	ClosedIssues       bool
+	DescriptionChanges bool
+	Updates            bool
+	CreatedAt          time.Time
+}
+
+// scope: resolved
+// A new row takes the defaults for a choice not named; a repeat changes only the choices named.
+func (q *Queries) UpsertProjectFollow(ctx context.Context, arg UpsertProjectFollowParams) (UpsertProjectFollowRow, error) {
+	row := q.db.QueryRow(ctx, upsertProjectFollow,
+		arg.OrgID,
+		arg.UserID,
+		arg.ProjectID,
+		arg.NewIssues,
+		arg.ClosedIssues,
+		arg.DescriptionChanges,
+		arg.Updates,
+	)
+	var i UpsertProjectFollowRow
+	err := row.Scan(
+		&i.NewIssues,
+		&i.ClosedIssues,
+		&i.DescriptionChanges,
+		&i.Updates,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const upsertProjectReminder = `-- name: UpsertProjectReminder :one
+INSERT INTO reminders (org_id, user_id, project_id, remind_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, user_id, project_id) WHERE project_id IS NOT NULL
+  DO UPDATE SET remind_at = EXCLUDED.remind_at, updated_at = now()
+RETURNING id, org_id, user_id, issue_id, project_id, document_id, remind_at, attempts, created_at, updated_at
+`
+
+type UpsertProjectReminderParams struct {
+	OrgID     uuid.UUID
+	UserID    uuid.UUID
+	ProjectID *uuid.UUID
+	RemindAt  time.Time
+}
+
+// scope: resolved
+func (q *Queries) UpsertProjectReminder(ctx context.Context, arg UpsertProjectReminderParams) (Reminder, error) {
+	row := q.db.QueryRow(ctx, upsertProjectReminder,
+		arg.OrgID,
+		arg.UserID,
+		arg.ProjectID,
+		arg.RemindAt,
+	)
+	var i Reminder
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.UserID,
+		&i.IssueID,
+		&i.ProjectID,
+		&i.DocumentID,
+		&i.RemindAt,
+		&i.Attempts,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)

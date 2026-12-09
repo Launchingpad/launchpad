@@ -107,3 +107,12 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* LAUN-295: the days of the quiet window, one row of checkboxes that wraps. */
+.days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}

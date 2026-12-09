@@ -10,7 +10,8 @@
 #                                       link (24h, single use; older links
 #                                       stop working). Needs a terminal.
 #   deploy/deploy.sh --mint-token --org SLUG --user NAME --name N --scopes read,write
-#                    [--expires-days N] an org-pinned token for a member (an
+#                    [--expires-days N] [--teams KEY,KEY]
+#                                       an org-pinned token for a member (an
 #                                       agent such as claude, or the rescue
 #                                       admin token); every argument after
 #                                       --mint-token goes to `server
@@ -110,7 +111,7 @@ while [[ $# -gt 0 ]]; do
 		shift
 		mint_args=("$@")
 		((${#mint_args[@]} > 0)) ||
-			die "--mint-token needs the mint-token flags after it: --org <slug> --user <username> --name <token name> --scopes read,write[,admin] [--expires-days N] (docs/deploy.md 'Agent users and their tokens'); nothing was done"
+			die "--mint-token needs the mint-token flags after it: --org <slug> --user <username> --name <token name> --scopes read,write[,admin] [--expires-days N] [--teams KEY,KEY] (docs/deploy.md 'Agent users and their tokens'); nothing was done"
 		break
 		;;
 	--seed-tokens)

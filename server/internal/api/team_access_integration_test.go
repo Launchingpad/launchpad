@@ -438,6 +438,8 @@ func TestTeamAccess_CrossOrg(t *testing.T) {
 	same("?project=<id>", "GET", "/issues?project="+ptID.String(), "/issues?project="+made, nil, nil, ptID.String(), made)
 	same("?project=<name>", "GET", "/issues?project=Far%20plan", "/issues?project=No%20plan", nil, nil, "Far%20plan", "No%20plan")
 	same("?team=ELS", "GET", "/issues?team=ELS", "/issues?team=ZZZ", nil, nil, "ELS", "ZZZ")
+	same("insights ?team=ELS", "GET", "/insights?team=ELS", "/insights?team=ZZZ", nil, nil, "ELS", "ZZZ")
+	same("insights ?project=<id>", "GET", "/insights?project="+ptID.String(), "/insights?project="+made, nil, nil, ptID.String(), made)
 	same("/teams/ELS/states", "GET", "/teams/ELS/states", "/teams/ZZZ/states", nil, nil, "ELS", "ZZZ")
 	same("/agent-guidance?team=ELS", "GET", "/agent-guidance?team=ELS", "/agent-guidance?team=ZZZ", nil, nil, "ELS", "ZZZ")
 	same("/labels?team=ELS", "GET", "/labels?team=ELS", "/labels?team=ZZZ", nil, nil, "ELS", "ZZZ")

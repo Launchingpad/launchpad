@@ -299,7 +299,9 @@ in the text):
       must read it with the phone locked; "this device only" keeps it out of
       iCloud Keychain and backups), `kSecAttrSynchronizable` false. On macOS use
       the data protection keychain (`kSecUseDataProtectionKeychain`), not the
-      legacy file keychain. No access group is shared with another app.
+      legacy file keychain. No access group is shared with another app. (#63 narrows
+      this: the app and its own share extension share ONE access group, and no OTHER
+      app does.)
     - **Android:** a key in Android Keystore (AES-GCM, non-exportable, hardware
       backed where the device has it, no user-auth requirement so background work
       can use it) encrypts the token; the ciphertext is in app-private storage.
@@ -375,7 +377,30 @@ in the text):
     the path, the request bytes, the key (POST), the object id, the base `version` and
     the BASE field values (PATCH), and its state (#28), so it stays valid
     when the cache is empty (the BASE values are in the row; the conflict rule #29
-    refetches the object). The SQLite library is SQLDelight, in the shared core (#57); SQLiteData is not
+    refetches the object). **Apple backup rule (iOS and macOS; LAUN-205, from the
+    LAUNAPP-16 design).** The cache file and the downloaded attachment folder (#43)
+    are EXCLUDED from backup: iCloud and device backup on iOS, Time Machine on
+    macOS (the app sets `URLResourceKey.isExcludedFromBackupKey` on both; on macOS
+    the key governs Time Machine, not iCloud), because a resync rebuilds
+    them from the server. The exclusion covers the cache database's `-wal` and
+    `-shm` files too. SQLite creates those files, so the app cannot flag them at
+    creation: put the cache database and the downloaded attachments in ONE
+    dedicated folder that holds nothing else, and set the flag on that folder.
+    `outbox.sqlite` and the draft files live in a different folder, never in the
+    excluded one. `outbox.sqlite` is NOT excluded: it holds unsent edits that
+    exist nowhere else, so it stays in the backup. The local attachment draft files
+    (#41) belong to the outbox (#35) and stay in the backup too (default, open to
+    change). The exclusion flag is set when the file or folder is created, and
+    proposed: again at each launch, because the flag can be lost when the file is
+    replaced (unverified), for example a cache rebuild on a schema change (default,
+    open to change). A restored `outbox.sqlite` is used only after
+    the person signs in again to the same (origin, user, org); the token is not in
+    the backup (#18) (default, open to change). A restored outbox may hold rows the
+    server already accepted before the backup was taken or the device was lost, so
+    #28 (idempotency keys, `needs_check`) and #29 (stale base `version`) are the safety
+    net. A restore for a non-matching (origin, user, org) leaves the file unused
+    until sign-out clears it per #35 (whether to delete it sooner is open). This rule is for Apple only. Android keeps its own rule (#18, `noBackupFilesDir`,
+    no cloud backup). Linux has no backup rule (proposed, default, open to change). The SQLite library is SQLDelight, in the shared core (#57); SQLiteData is not
     used. **The cache file is not encrypted by the app in v1**: it holds ticket text,
     and the OS protects the file (iOS file protection class "until first user
     authentication", which background refresh needs). The risk that an unlocked
@@ -1252,9 +1277,93 @@ The ticket texts below are as they read on 2026-10-27 (not re-checked later).
     renamed folder) is written back into this note by an MR in the server repo; a
     build ticket's results note (for example LAUN-134's `shared/README.md`) lives in
     the apps repo and this note points to it.
+63. **The Apple share extension may read the token and send (chosen; reverses "the extension
+    stages only").** Decided by the project owner on 2026-11-17 (apps ticket LAUNAPP-177). The
+    old wording, "The extension stays staging-only" (2026-11-13), is the LAUNAPP-98 note in the
+    apps repo, not text in this file. It said the share extension only writes a file into the
+    App Group inbox and the app sends it later. The new rule: an issue shared from the share
+    sheet is saved from the sheet, without opening the app. #18 said "No access group is shared
+    with another app"; #63 narrows that to "no OTHER app shares the group".
+    - **Token access, for the share send only.** The share extension may read the sign-in token
+      from the Keychain through ONE shared access group (a default, open to change at LAUNAPP-177; the app and its extension only; the
+      item keeps the class, accessibility and `kSecAttrSynchronizable` false of #18). It reads
+      the token to make that one request, for the instance origin that #18 and #19 name (the
+      saved origin and the account the person chose; a default, open to change at LAUNAPP-177). #19 and #20 still apply (the token goes only to the
+      saved instance origin; none in a log, a URL, the pasteboard or the App Group container).
+      Default, open to change at LAUNAPP-177: the extension only reads the token, it never
+      writes or deletes it.
+    - **What it sends.** The create-issue request of #28: the exact body bytes and a random
+      `Idempotency-Key`. The core does the send as one call (LAUNAPP-177). The send has a short
+      timeout, chosen at LAUNAPP-177 (unmeasured). Defaults, open to change at LAUNAPP-177: the
+      send does not start the sync engine, the streams or the cache; a share that has a file is
+      staged for the app and not uploaded from the extension (#41 to #43), and the create-issue request
+      is not sent from the extension for that share either.
+    - **Staging stays as the fallback.** When the extension is signed out (no token in the group),
+      offline, or the send times out, the share stays in the App Group inbox, as in the LAUNAPP-98
+      design, and the app sends it. The inbox row holds the share, its key and `firstSentAt`,
+      never the token.
+    - **Write the row BEFORE the request leaves (default, open to change at LAUNAPP-177).** The
+      OS may end the extension at any time (its time and memory budget, or the person swipes it
+      away), so a "stage after a failure" step can be lost with the share. The extension
+      therefore writes the App Group inbox row FIRST: the body bytes, the key (made when the row
+      is made, as #28 says for every create row), state `sending`, a `lease` time and
+      `firstSentAt`, all in ONE durable write that completes BEFORE the request starts. If this
+      write fails (disk full, App Group unavailable), the extension does not send, shows an
+      error and keeps the typed text on the sheet. A row with a `firstSentAt` is
+      **attempted** (#28), so if the extension is killed at any later point the app finds an
+      attempted row: it keeps the key and the bytes, makes no new body, and the 23-hour
+      `needs_check` clock of #28 runs from `firstSentAt`. On a `2xx` the extension deletes the
+      row (safe: a replay is also a `2xx`). On any other end (killed, timeout, the answers below)
+      the row stays and the app sends it.
+    - **The app leaves a row that is in the extension's hands (default).** The `lease` of
+      the write above is a few minutes past the send timeout. The
+      app does not pick up, edit or send a `sending` row whose lease has not passed. After the
+      lease it treats the row as a #28 row found in `sending` after a crash: it returns to
+      `waiting`, `firstSentAt` stays, and it counts as attempted with no answer. On a normal end the
+      extension itself sets `waiting` (or `failed`, below). These end-of-send writes are
+      compare-and-set on the extension's OWN `sending` row: if the row is gone or its state has
+      changed (the app took it after the lease), the extension does nothing. It never recreates a
+      row and never overwrites `failed` or `needs_check`.
+    - **No clearing of `firstSentAt` after a send was tried.** The extension cannot prove that no
+      bytes reached the server (a connection lost in mid-request may have committed the write),
+      so after the write above it never clears `firstSentAt`, also on "no network" (default, open to
+      change at LAUNAPP-177). An attempted
+      row that never really left is harmless: same key, same bytes, the app sends it. #28 clears
+      `firstSentAt` only when it makes a new key (an edit of a zero-attempt row, an edit of a
+      `failed` row, or the `429` rule below). The only row without `firstSentAt` is one the extension never tried to send: signed
+      out, so no request was built. That is a zero-attempt row with a key; per #28 an edit of it
+      changes its body and makes a NEW key.
+    - **Answers follow the #28 answer table (default, open to change at LAUNAPP-177).** The
+      extension leaves the row in the inbox and the app handles it exactly as #28 says; this note
+      does not restate the table, only what the extension shows and what it writes:
+      - `2xx` (also a replay): delete the row.
+      - `5xx`, timeout, killed: the first send may have committed, so the row keeps the SAME key,
+        bytes and `firstSentAt` (#28: `5xx`, timeout).
+      - `408` and `429`: as the #28 `408` and `429` rule (a NEW key and no `firstSentAt` only for a
+        `429` with the server's JSON error body after earlier definite answers; otherwise the
+        same key, bytes and `firstSentAt`; a replayed `408` or `429` after an unanswered send is
+        `needs_check`). The extension takes the first send only; the app applies the rule. The row does not record that
+        an answer was definite, so the app cannot tell a first-send `429` from an unanswered send:
+        it treats the first-send `429` as an attempted row with the same key and `firstSentAt`
+        (default, open to change at LAUNAPP-177; accepted: an over-careful `needs_check` after 23 hours, never a duplicate).
+      - `409 idempotency_in_progress` and `409 idempotency_outcome_unknown`: as #28 (wait and
+        retry; `needs_check`, never re-run on the old key). The row stays.
+      - `401`: the row has `firstSentAt` and is attempted. The sheet says "Sign in again in the
+        app" (a default string, open to change at LAUNAPP-177). The row stays (#28: on `401` the
+        row stays; #17). A `401` is a definite answer, but the row keeps `firstSentAt` and the
+        row does not record "definite". Accepted: if the person signs in after more than 23 hours,
+        the row becomes `needs_check` although the write never ran. That is over-careful, never
+        a duplicate.
+      - `403 insufficient_scope` or `forbidden`, and every other `4xx`: the extension sets its own row
+        to `failed` with the server's message (#28), so the typed text is never lost; the person can edit or
+        discard it in the app. The sheet shows the message.
+    - **Android** (default, open to change at LAUNAPP-177) follows the same shape: a share
+      target that sends once with a kept key, and the outbox as the fallback. The Android
+      token stays in app-private storage (#18).
 
 ## Not measured (honest list)
 
+- The timeout of the share extension's one-shot send, how often the OS ends an extension before the row is written or the request ends, and whether the extension's time and memory budget allows the send at all (#63). The write-before-send rule of #63 is the guard for the lost-share case.
 - Whether the first automated review run in the apps repo works (#48).
 - Whether the `kotlin` job's Docker image runs the Android build tools on an arm64
   macOS runner's Docker, and how slow `--platform linux/amd64` is (#48).

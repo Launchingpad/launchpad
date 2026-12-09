@@ -1,5 +1,7 @@
 # Decisions T27: cycle options (LAUN-172)
 
+See T70 #3 and #4: with a team cooldown (LAUN-268) a gap between cycles is allowed, so the neighbour moves below find nobody across it, and Mark complete keeps the next cycle's end.
+
 Status: built. The project owner chose the v1 menu on 2026-10-30: a `...` button on the
 cycle page with Edit name and description, Change dates, Mark complete,
 Delete, Copy link. Not in v1: calendar, notifications, favorite, CSV export.

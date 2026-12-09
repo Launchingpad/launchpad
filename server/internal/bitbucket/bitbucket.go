@@ -60,8 +60,9 @@ const (
 	EventDCApproved    = "pr:reviewer:approved"
 	EventDCUnapproved  = "pr:reviewer:unapproved"
 	EventDCNeedsWork   = "pr:reviewer:needs_work"
-	EventDCBuildStatus = "repo:build_status" // UNVERIFIED name and payload (decisions-T17, LAUN-84)
-	EventDCDiagnostics = "diagnostics:ping"  // Data Center's "Test connection"
+	EventDCReviewers   = "pr:reviewer:updated" // the reviewer list changed (LAUN-309)
+	EventDCBuildStatus = "repo:build_status"   // UNVERIFIED name and payload (decisions-T17, LAUN-84)
+	EventDCDiagnostics = "diagnostics:ping"    // Data Center's "Test connection"
 )
 
 const (
@@ -82,7 +83,7 @@ func Handles(event string) bool {
 	case EventCloudCreated, EventCloudUpdated, EventCloudFulfilled, EventCloudRejected, EventCloudApproved,
 		EventCloudUnapproved, EventCloudStatusNew, EventCloudStatusUpd,
 		EventDCOpened, EventDCFromRef, EventDCModified, EventDCMerged, EventDCDeclined, EventDCApproved,
-		EventDCUnapproved, EventDCNeedsWork, EventDCBuildStatus:
+		EventDCUnapproved, EventDCNeedsWork, EventDCReviewers, EventDCBuildStatus:
 		return true
 	}
 	return false

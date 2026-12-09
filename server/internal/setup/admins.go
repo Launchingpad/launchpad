@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"devops/internal/audit"
 	"devops/internal/auth"
 	"devops/internal/database"
 	"devops/internal/dbq"
@@ -91,7 +92,12 @@ func AddPlatformAdmin(ctx context.Context, pool *pgxpool.Pool, log *slog.Logger,
 			return fmt.Errorf("grant platform admin: %w", err)
 		}
 		created = n == 1
-		return nil
+		if !created {
+			return nil
+		}
+		// The audit row commits with the grant (decisions-T126 #1).
+		return audit.Write(ctx, q, audit.Entry{Action: audit.PlatformAdminAdded, ActorID: &p.UserID, Via: audit.ViaFromKind(p.TokenKind),
+			SubjectType: audit.SubjectUser, SubjectID: &u.ID})
 	})
 	if err != nil {
 		return PlatformAdmin{}, false, err
@@ -138,7 +144,8 @@ func RemovePlatformAdmin(ctx context.Context, pool *pgxpool.Pool, log *slog.Logg
 			return fmt.Errorf("remove platform admin: %w", err)
 		}
 		username = u.Username
-		return nil
+		return audit.Write(ctx, q, audit.Entry{Action: audit.PlatformAdminRemoved, ActorID: &p.UserID, Via: audit.ViaFromKind(p.TokenKind),
+			SubjectType: audit.SubjectUser, SubjectID: &u.ID})
 	})
 	if err != nil {
 		return err

@@ -126,7 +126,15 @@ describe('layout', () => {
     expect(within(dialog).getByRole('textbox', { name: 'Title' })).toHaveFocus();
     expect(within(dialog).getByPlaceholderText('Add description…')).toBeInTheDocument();
     const row = within(dialog).getByRole('group', { name: 'Properties' });
-    for (const n of ['Status: Backlog', 'Priority', 'Assignee', 'Project', 'Labels', 'More options']) {
+    for (const n of [
+      'Status: Backlog',
+      'Priority',
+      'Assignee',
+      'Project',
+      'Labels',
+      'Repeat',
+      'More options',
+    ]) {
       expect(within(row).getByRole('button', { name: n })).toBeInTheDocument();
     }
     // no Cycle chip when the team has no cycles, and no labelled select boxes any more
@@ -711,6 +719,8 @@ describe('create, errors and Create more', () => {
     await user.click(chip(dialog, 'More options'));
     expect(screen.getByLabelText('Due date')).toHaveFocus();
     await user.tab();
+    expect(screen.getByRole('button', { name: 'Calendar for Due date' })).toHaveFocus();
+    await user.tab();
     expect(screen.getByLabelText('Estimate (points)')).toHaveFocus();
     await user.keyboard('4');
     await user.tab();
@@ -788,6 +798,7 @@ describe('create, errors and Create more', () => {
     const { user, dialog } = await openDialogWith();
     await user.click(chip(dialog, 'More options'));
     await user.tab();
+    await user.tab();
     await user.tab(); // Clear both is disabled: Estimate is the last field
     await user.tab();
     expect(screen.queryByLabelText('Estimate (points)')).not.toBeInTheDocument();
@@ -795,16 +806,14 @@ describe('create, errors and Create more', () => {
     expect(document.activeElement).not.toBe(document.body);
   });
 
-  it('Shift+Tab in the Due date field does not close the More panel by itself; leaving the panel does', async () => {
+  it('Shift+Tab in the Due date field (a plain text field now) closes the More panel and stays in the dialog', async () => {
     const { user, dialog } = await openDialogWith();
     await user.click(chip(dialog, 'More options'));
-    const due = screen.getByLabelText('Due date');
-    fireEvent.keyDown(due, { key: 'Tab', shiftKey: true }); // a browser moves between date segments here
     expect(screen.getByLabelText('Due date')).toBeInTheDocument();
-    await user.tab({ shift: true }); // focus now really leaves the panel
+    await user.tab({ shift: true });
     await waitFor(() => expect(screen.queryByLabelText('Due date')).not.toBeInTheDocument());
-    expect(dialog.contains(document.activeElement)).toBe(true);
-    expect(chip(dialog, 'More options')).toHaveFocus(); // back on the chip, not on the button before it
+    // the panel closes, focus goes to the More chip, and the same key moves on to the chip before it
+    expect(chip(dialog, 'Labels')).toHaveFocus(); // the chip before More
   });
 
   it('a press on a label, the padding or the empty-state row keeps the panel open and focus in it', async () => {
@@ -1114,6 +1123,59 @@ describe('LAUN-19: project, cycle default, attach', () => {
     await user.click(submitBtn(dialog));
     await waitFor(() => expect(creates()).toHaveLength(1));
     expect(creates()[0]!.body).toMatchObject({ projectId: 'pr1' });
+  });
+
+  // LAUN-279: the milestone of the chosen project is suggested (the first one that is not complete).
+  const milestonesRoute = {
+    ...projectsRoute,
+    'GET /api/v1/orgs/:org/milestones': () => ({
+      json: {
+        items: [
+          {
+            id: 'ms1',
+            projectId: 'pr1',
+            name: 'Done one',
+            sortOrder: 1,
+            createdAt: '2026-10-01T00:00:00Z',
+            issueCounts: { total: 1, scope: 1, done: 1, started: 0, canceled: 0 },
+          },
+          {
+            id: 'ms2',
+            projectId: 'pr1',
+            name: 'Next one',
+            sortOrder: 2,
+            createdAt: '2026-10-02T00:00:00Z',
+            issueCounts: { total: 0, scope: 0, done: 0, started: 0, canceled: 0 },
+          },
+        ],
+        nextCursor: null,
+      },
+    }),
+  } as Record<string, Handler>;
+
+  it('suggests the current milestone of the chosen project and sends milestoneId (LAUN-279)', async () => {
+    const { user, dialog, creates } = await openDialogWith({ extra: milestonesRoute });
+    await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'M');
+    expect(within(dialog).queryByRole('button', { name: /Milestone/ })).toBeNull();
+    await user.click(chip(dialog, 'Project'));
+    await user.click(await screen.findByRole('option', { name: 'Alpha' }));
+    expect(await within(dialog).findByRole('button', { name: /Milestone: Next one/ })).toBeInTheDocument();
+    await user.click(submitBtn(dialog));
+    await waitFor(() => expect(creates()).toHaveLength(1));
+    expect(creates()[0]!.body).toMatchObject({ projectId: 'pr1', milestoneId: 'ms2' });
+  });
+
+  it('keeps a milestone the person chose, and "No milestone" sends none (LAUN-279)', async () => {
+    const { user, dialog, creates } = await openDialogWith({ extra: milestonesRoute });
+    await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'M');
+    await user.click(chip(dialog, 'Project'));
+    await user.click(await screen.findByRole('option', { name: 'Alpha' }));
+    await user.click(await within(dialog).findByRole('button', { name: /Milestone: Next one/ }));
+    await user.click(await screen.findByRole('option', { name: 'No milestone' }));
+    await user.click(submitBtn(dialog));
+    await waitFor(() => expect(creates()).toHaveLength(1));
+    expect(creates()[0]!.body).toMatchObject({ projectId: 'pr1' });
+    expect(creates()[0]!.body).not.toHaveProperty('milestoneId');
   });
 
   it('Project chip shows the project icon until one is chosen, then its logo; picker rows carry logos (LAUN-162)', async () => {
@@ -1737,6 +1799,180 @@ describe('LAUN-58: drop files on the create dialog', () => {
     await user.click(submitBtn(dialog));
     expect(
       await within(dialog).findByText(/Attachments are turned off on this server\./),
+    ).toBeInTheDocument();
+  });
+
+  // LAUN-266: local drafts.
+  describe('drafts', () => {
+    const stored = () => {
+      const k = Object.keys(localStorage).find((x) => x.startsWith('lp.draft.issue.'));
+      return k ? (JSON.parse(localStorage.getItem(k)!).v as { title: string; description: string }) : null;
+    };
+
+    it('keeps the text on close and restores it on the next open, then Create clears it', async () => {
+      setup();
+      const { user, dialog } = await openDialog();
+      await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'Half done');
+      await user.type(within(dialog).getByRole('textbox', { name: 'Description' }), 'Some notes');
+      expect(stored()).toMatchObject({ title: 'Half done', description: 'Some notes' });
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: 'New issue' })).not.toBeInTheDocument(),
+      );
+      await user.keyboard('c');
+      const again = await screen.findByRole('dialog', { name: 'New issue' });
+      expect(within(again).getByRole('textbox', { name: 'Title' })).toHaveValue('Half done');
+      expect(within(again).getByRole('textbox', { name: 'Description' })).toHaveValue('Some notes');
+      expect(within(again).getByText(/Draft restored/)).toBeInTheDocument();
+      await within(again).findByRole('button', { name: 'Status: Backlog' });
+      await user.click(submitBtn(again));
+      await screen.findByText('ORB-91 created');
+      expect(stored()).toBeNull();
+    });
+
+    it('Discard draft empties the form and the storage', async () => {
+      setup();
+      const { user, dialog } = await openDialog();
+      await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'Gone');
+      await user.keyboard('{Escape}');
+      await user.keyboard('c');
+      const again = await screen.findByRole('dialog', { name: 'New issue' });
+      await user.click(within(again).getByRole('button', { name: 'Discard draft' }));
+      expect(within(again).getByRole('textbox', { name: 'Title' })).toHaveValue('');
+      expect(stored()).toBeNull();
+      expect(within(again).queryByText(/Draft restored/)).not.toBeInTheDocument();
+    });
+
+    it('an empty form keeps no draft', async () => {
+      setup();
+      const { user, dialog } = await openDialog();
+      const title = within(dialog).getByRole('textbox', { name: 'Title' });
+      await user.type(title, 'x');
+      await user.clear(title);
+      expect(stored()).toBeNull();
+    });
+  });
+});
+
+// LAUN-392: the Repeat field makes a recurring issue from the new issue.
+describe('repeat', () => {
+  const sched = (over: Record<string, unknown> = {}) => ({ id: 'r1', ...over });
+  const postedSchedules = (api: ReturnType<typeof setup>['api']) =>
+    api.calls.filter((c) => c.method === 'POST' && c.url.pathname.endsWith('/teams/ORB/recurring-issues'));
+
+  it('makes the issue and then a schedule that copies it', async () => {
+    const { creates, api } = setup({
+      extra: {
+        'POST /api/v1/orgs/:org/teams/:team/recurring-issues': () => ({ status: 201, json: sched() }),
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/issues');
+    await screen.findByText('Issue 1');
+    await user.keyboard('c');
+    const dialog = await screen.findByRole('dialog', { name: 'New issue' });
+    await within(dialog).findByRole('button', { name: 'Status: Backlog' });
+    await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'Pay rent');
+    await user.click(chip(dialog, 'Repeat'));
+    const pop = await screen.findByRole('group', { name: 'Repeat' });
+    expect(within(pop).getByText('The issue is made once.')).toBeInTheDocument();
+    await user.selectOptions(within(pop).getByLabelText('Repeat unit'), 'weekly');
+    await user.click(within(pop).getByRole('checkbox', { name: 'Monday' }));
+    await user.click(within(pop).getByRole('checkbox', { name: 'Wednesday' }));
+    fireEvent.change(within(pop).getByLabelText('Time of day (team time zone)'), {
+      target: { value: '09:30' },
+    });
+    await user.keyboard('{Escape}');
+    expect(chip(dialog, /^Repeat: Every week on Mondays and Wednesdays at 09:30/)).toBeInTheDocument();
+    await user.click(submitBtn(dialog));
+    await waitFor(() => expect(creates()).toHaveLength(1));
+    await waitFor(() => expect(postedSchedules(api)).toHaveLength(1));
+    expect(postedSchedules(api)[0]!.body).toEqual({
+      issue: 'ORB-91',
+      frequency: 'weekly',
+      interval: 1,
+      weekdays: [1, 3],
+      runTime: '09:30',
+    });
+  });
+
+  it('converts a due date to dueInDays, and Create more resets the repeat', async () => {
+    vi.setSystemTime(new Date(2026, 10, 20, 10, 0, 0));
+    const { creates, api } = setup({
+      extra: {
+        'POST /api/v1/orgs/:org/teams/:team/recurring-issues': () => ({ status: 201, json: sched() }),
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/issues');
+    await screen.findByText('Issue 1');
+    await user.keyboard('c');
+    const dialog = await screen.findByRole('dialog', { name: 'New issue' });
+    await within(dialog).findByRole('button', { name: 'Status: Backlog' });
+    await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'Due soon');
+    await user.click(chip(dialog, /^More options/));
+    fireEvent.change(screen.getByLabelText('Due date'), { target: { value: '2026-11-25' } });
+    await user.keyboard('{Escape}');
+    await user.click(chip(dialog, 'Repeat'));
+    const pop = await screen.findByRole('group', { name: 'Repeat' });
+    await user.selectOptions(within(pop).getByLabelText('Repeat unit'), 'daily');
+    await user.keyboard('{Escape}');
+    await user.click(within(dialog).getByRole('switch', { name: 'Create more' }));
+    await user.click(submitBtn(dialog));
+    await waitFor(() => expect(creates()).toHaveLength(1));
+    await waitFor(() => expect(postedSchedules(api)).toHaveLength(1));
+    expect(postedSchedules(api)[0]!.body).toMatchObject({
+      issue: 'ORB-91',
+      frequency: 'daily',
+      dueInDays: 5,
+    });
+    // The dialog stays open for the next issue, with the repeat back to "Repeat".
+    await waitFor(() => expect(within(dialog).getByRole('textbox', { name: 'Title' })).toHaveValue(''));
+    expect(chip(dialog, 'Repeat')).toBeInTheDocument();
+    vi.useRealTimers();
+  });
+
+  it('makes no schedule when the repeat is left off', async () => {
+    const { creates, api } = setup();
+    const user = userEvent.setup();
+    renderApp('/orbit/issues');
+    await screen.findByText('Issue 1');
+    await user.keyboard('c');
+    const dialog = await screen.findByRole('dialog', { name: 'New issue' });
+    await within(dialog).findByRole('button', { name: 'Status: Backlog' });
+    await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'Once');
+    await user.click(submitBtn(dialog));
+    await waitFor(() => expect(creates()).toHaveLength(1));
+    expect(postedSchedules(api)).toHaveLength(0);
+  });
+
+  it('keeps the issue and says so when the schedule is refused', async () => {
+    const { creates, api } = setup({
+      extra: {
+        'POST /api/v1/orgs/:org/teams/:team/recurring-issues': () => ({
+          status: 403,
+          json: { error: 'no', code: 'forbidden' },
+        }),
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/issues');
+    await screen.findByText('Issue 1');
+    await user.keyboard('c');
+    const dialog = await screen.findByRole('dialog', { name: 'New issue' });
+    await within(dialog).findByRole('button', { name: 'Status: Backlog' });
+    await user.type(within(dialog).getByRole('textbox', { name: 'Title' }), 'Daily');
+    await user.click(chip(dialog, 'Repeat'));
+    const pop = await screen.findByRole('group', { name: 'Repeat' });
+    await user.selectOptions(within(pop).getByLabelText('Repeat unit'), 'daily');
+    await user.keyboard('{Escape}');
+    await user.click(submitBtn(dialog));
+    await waitFor(() => expect(creates()).toHaveLength(1));
+    await waitFor(() => expect(postedSchedules(api)).toHaveLength(1));
+    expect(
+      await screen.findByText(
+        /ORB-91 was created, but its repeat may not have been saved. Check Recurring issues in Settings/,
+      ),
     ).toBeInTheDocument();
   });
 });

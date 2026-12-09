@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
+import { PersonAvatar, PersonName } from '../../ui/PersonName';
 import { Link } from 'react-router-dom';
 import { useOrgSlug } from '../../api/org';
 import {
@@ -11,8 +12,7 @@ import {
 } from '../../api/queries';
 import type { Attachment, Issue, WorkflowState } from '../../api/types';
 import { providerLabel, requestNoun, requestRef } from './changeText';
-import { fullDate, relativeTime } from '../../lib/time';
-import { Avatar } from '../../ui/Avatar';
+import { fullDate, relativeTime, useDisplayFormats } from '../../lib/time';
 import { IconAttach, IconEdit, IconLink, IconMerge, IconPlus, StatusIcon } from '../../ui/Icons';
 import { ErrorState, Spinner } from '../../ui/States';
 import { SubscribeControl } from './SubscribeControl';
@@ -29,15 +29,18 @@ const SOURCE_LABEL: Record<string, string> = {
   bitbucket: 'Bitbucket',
   import: 'import',
   system: 'system',
+  triage_rule: 'triage rule',
 };
 
 /** The name for a row with no actor: its source ("GitLab", "System"), else a neutral word. */
-function sourceName(source: string): string {
+function sourceName(source: string, rule?: string): string {
   const src = SOURCE_LABEL[source];
+  if (source === 'triage_rule') return rule ? `Triage rule \u201c${rule}\u201d` : 'Triage rule';
   return src ? src[0]!.toUpperCase() + src.slice(1) : 'Someone';
 }
 
 function When({ at }: { at: string }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   return (
     <time dateTime={at} title={fullDate(at)} className={detail.when}>
       {relativeTime(at)}
@@ -75,7 +78,11 @@ function AttachmentLink({ a }: { a: Attachment }) {
 }
 
 function who(actor: Actor, fallback = 'Someone') {
-  return <strong>{actor?.name ?? fallback}</strong>;
+  return (
+    <strong>
+      <PersonName person={actor} fallback={fallback} />
+    </strong>
+  );
 }
 
 function EventLine({
@@ -89,12 +96,13 @@ function EventLine({
   states: Map<string, WorkflowState>;
   agents: Set<string>;
 }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const org = useOrgSlug();
   let icon: ReactNode;
   let text: ReactNode;
   switch (e.kind) {
     case 'created':
-      icon = e.actor ? <Avatar name={e.actor.name} username={e.actor.username} /> : <IconPlus />;
+      icon = e.actor ? <PersonAvatar person={e.actor} /> : <IconPlus />;
       text = <span title={`Updated ${fullDate(updatedAt)}`}>{who(e.actor)} created the issue</span>;
       break;
     case 'state': {
@@ -148,10 +156,10 @@ function EventLine({
       break;
     }
     case 'edit':
-      icon = e.actor ? <Avatar name={e.actor.name} username={e.actor.username} /> : <IconEdit />;
+      icon = e.actor ? <PersonAvatar person={e.actor} /> : <IconEdit />;
       text = (
         <>
-          {who(e.actor, sourceName(e.source))} {e.text}
+          {who(e.actor, sourceName(e.source, e.rule))} {e.text}
         </>
       );
       break;
@@ -161,7 +169,7 @@ function EventLine({
       const shown = e.names.slice(0, MAX_LISTED);
       text = (
         <>
-          {who(e.actor, sourceName(e.source))} {e.verb} {n === 1 ? 'the label' : `${n} labels:`}{' '}
+          {who(e.actor, sourceName(e.source, e.rule))} {e.verb} {n === 1 ? 'the label' : `${n} labels:`}{' '}
           <span className={detail.stateName}>{shown.join(', ')}</span>
           {n > shown.length && <span> +{n - shown.length} more</span>}
         </>
@@ -318,7 +326,7 @@ export function ActivityStream({ issue }: { issue: Issue }) {
         )}
       </ol>
       {q.isPending && <Spinner />}
-      <Compose identifier={issue.identifier} label="Leave a comment" />
+      <Compose key={issue.identifier} identifier={issue.identifier} label="Leave a comment" />
     </section>
   );
 }

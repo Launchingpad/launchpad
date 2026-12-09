@@ -626,11 +626,16 @@ func (s *session) put(name string, size int64, src io.Reader) (err error) {
 		return driver.Errf(driver.ServerError)
 	}
 	tmp := s.r.path(partPrefix + rnd)
+	// Recorded BEFORE the open: a stall or cancel can close the connection after the server
+	// created the file but before its reply was read, and finish must then remove it too.
+	s.pending = tmp
 	f, ferr := s.c.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if ferr != nil {
+		if ctxEnded(s.ctx) == nil && context.Cause(s.ctx) == nil {
+			s.pending = "" // a plain refusal: nothing was created
+		}
 		return s.fail(ferr)
 	}
-	s.pending = tmp
 	// The file is private to the user (best effort: a server may refuse setstat).
 	_ = s.c.Chmod(tmp, 0o600)
 	renamed, abandoned := false, false

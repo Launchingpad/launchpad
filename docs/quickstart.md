@@ -36,6 +36,29 @@ Paste the link into your browser (it works once, for 24 hours). Make the
 first user, the organisation and the first team. The page shows the first
 admin token once: save it.
 
+## 3. Log in and make a first issue
+
+1. Open your web address (`https://launchpad.example.com`, or
+   http://localhost:5173 for the dev stack).
+2. Enter your email. Enter the code you get by email. On the dev stack, use
+   the `SETUP_EMAIL` you gave at setup and the code `000000`.
+3. Press **Create issue** (or the key `c`). Pick the team, type a title and
+   save. The issue gets an identifier such as `ACME-1`.
+
+You can make the same issue with the API and your admin token. Type the
+token at a hidden prompt, so it stays out of your shell history:
+
+```bash
+read -r -s TOKEN
+printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -sS -H @- \
+  -H 'Content-Type: application/json' \
+  -d '{"team":"ACME","title":"My first issue"}' \
+  https://launchpad.example.com/api/v1/orgs/acme/issues
+unset TOKEN
+```
+
+For the dev stack, use `http://localhost:8090` as the address.
+
 ## Trying it on one computer
 
 `deploy/deploy.sh` is for a server with TLS in front. It does not work out

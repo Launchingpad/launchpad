@@ -109,6 +109,45 @@ func (q *Queries) ColumnTopRank(ctx context.Context, arg ColumnTopRankParams) (f
 	return rank, err
 }
 
+const countIssueAliasesForTeams = `-- name: CountIssueAliasesForTeams :many
+SELECT team_id, count(*)::int AS n FROM issue_aliases
+WHERE org_id = $1 AND team_id = ANY($2::uuid[])
+GROUP BY team_id
+`
+
+type CountIssueAliasesForTeamsParams struct {
+	OrgID   uuid.UUID
+	TeamIds []uuid.UUID
+}
+
+type CountIssueAliasesForTeamsRow struct {
+	TeamID uuid.UUID
+	N      int32
+}
+
+// scope: resolved
+// Old identifiers (LAUN-256) that point at a team's former numbers: the team's
+// delete drops them. The teams come from a scoped list.
+func (q *Queries) CountIssueAliasesForTeams(ctx context.Context, arg CountIssueAliasesForTeamsParams) ([]CountIssueAliasesForTeamsRow, error) {
+	rows, err := q.db.Query(ctx, countIssueAliasesForTeams, arg.OrgID, arg.TeamIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountIssueAliasesForTeamsRow{}
+	for rows.Next() {
+		var i CountIssueAliasesForTeamsRow
+		if err := rows.Scan(&i.TeamID, &i.N); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const cycleExists = `-- name: CycleExists :one
 SELECT c.id FROM cycles c WHERE c.org_id = $1 AND c.id = $2
   AND ($3::bool OR c.team_id = ANY($4::uuid[]))
@@ -174,6 +213,131 @@ func (q *Queries) DeleteIssueImportMapping(ctx context.Context, arg DeleteIssueI
 	return err
 }
 
+const deleteSubscriptionsWithoutTeamAccess = `-- name: DeleteSubscriptionsWithoutTeamAccess :many
+DELETE FROM issue_subscriptions s
+USING org_members m
+WHERE s.org_id = $1 AND s.issue_id = $2
+  AND m.org_id = s.org_id AND m.user_id = s.user_id
+  AND m.role <> 'admin' AND m.team_access = 'selected'
+  AND NOT EXISTS (SELECT 1 FROM team_members tm WHERE tm.org_id = m.org_id AND tm.user_id = m.user_id AND tm.team_id = $3)
+RETURNING s.user_id
+`
+
+type DeleteSubscriptionsWithoutTeamAccessParams struct {
+	OrgID   uuid.UUID
+	IssueID uuid.UUID
+	TeamID  uuid.UUID
+}
+
+// scope: resolved
+// Subscribers of the issue who cannot see team_id: a non-admin member with
+// selected access and no row for the team (decisions-T93 #8).
+func (q *Queries) DeleteSubscriptionsWithoutTeamAccess(ctx context.Context, arg DeleteSubscriptionsWithoutTeamAccessParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, deleteSubscriptionsWithoutTeamAccess, arg.OrgID, arg.IssueID, arg.TeamID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var user_id uuid.UUID
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const findStateByNameAndType = `-- name: FindStateByNameAndType :one
+SELECT id, org_id, team_id, name, type, color, description, position, created_at, archived_at FROM workflow_states
+WHERE org_id = $1 AND team_id = $2 AND type = $3 AND lower(name) = lower($4::text) AND archived_at IS NULL
+ORDER BY position
+LIMIT 1
+`
+
+type FindStateByNameAndTypeParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+	Type   string
+	Name   string
+}
+
+// scope: resolved
+func (q *Queries) FindStateByNameAndType(ctx context.Context, arg FindStateByNameAndTypeParams) (WorkflowState, error) {
+	row := q.db.QueryRow(ctx, findStateByNameAndType,
+		arg.OrgID,
+		arg.TeamID,
+		arg.Type,
+		arg.Name,
+	)
+	var i WorkflowState
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.TeamID,
+		&i.Name,
+		&i.Type,
+		&i.Color,
+		&i.Description,
+		&i.Position,
+		&i.CreatedAt,
+		&i.ArchivedAt,
+	)
+	return i, err
+}
+
+const getIssueByIDSystem = `-- name: GetIssueByIDSystem :one
+SELECT id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, delegate_id, source_comment_id, cycle_added_at, imported_at FROM issues WHERE org_id = $1 AND id = $2
+`
+
+type GetIssueByIDSystemParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// scope: system
+// LAUN-259: an unlocked read of one issue with no caller, to compare its team
+// before the automation locks it. Nothing of it reaches a response.
+func (q *Queries) GetIssueByIDSystem(ctx context.Context, arg GetIssueByIDSystemParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, getIssueByIDSystem, arg.OrgID, arg.ID)
+	var i Issue
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.TeamID,
+		&i.Number,
+		&i.Title,
+		&i.Description,
+		&i.StateID,
+		&i.Priority,
+		&i.Estimate,
+		&i.AssigneeID,
+		&i.CreatorID,
+		&i.ParentID,
+		&i.ProjectID,
+		&i.MilestoneID,
+		&i.CycleID,
+		&i.DueDate,
+		&i.SortOrder,
+		&i.Version,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.StartedAt,
+		&i.CompletedAt,
+		&i.CanceledAt,
+		&i.ArchivedAt,
+		&i.DelegateID,
+		&i.SourceCommentID,
+		&i.CycleAddedAt,
+		&i.ImportedAt,
+	)
+	return i, err
+}
+
 const getIssueRankRow = `-- name: GetIssueRankRow :one
 SELECT id, team_id, state_id, sort_order FROM issues WHERE org_id = $1 AND id = $2
 `
@@ -208,11 +372,11 @@ const insertIssue = `-- name: InsertIssue :one
 INSERT INTO issues (
     org_id, team_id, number, title, description, state_id, priority, estimate,
     assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date,
-    started_at, completed_at, canceled_at, sort_order
+    started_at, completed_at, canceled_at, sort_order, delegate_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20
 )
-RETURNING id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at
+RETURNING id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, delegate_id, source_comment_id, cycle_added_at, imported_at
 `
 
 type InsertIssueParams struct {
@@ -235,6 +399,7 @@ type InsertIssueParams struct {
 	CompletedAt *time.Time
 	CanceledAt  *time.Time
 	SortOrder   float64
+	DelegateID  *uuid.UUID
 }
 
 // Issue READS with joins live in internal/tracker/issue_read.go (hand-written
@@ -262,6 +427,7 @@ func (q *Queries) InsertIssue(ctx context.Context, arg InsertIssueParams) (Issue
 		arg.CompletedAt,
 		arg.CanceledAt,
 		arg.SortOrder,
+		arg.DelegateID,
 	)
 	var i Issue
 	err := row.Scan(
@@ -289,8 +455,34 @@ func (q *Queries) InsertIssue(ctx context.Context, arg InsertIssueParams) (Issue
 		&i.CompletedAt,
 		&i.CanceledAt,
 		&i.ArchivedAt,
+		&i.DelegateID,
+		&i.SourceCommentID,
+		&i.CycleAddedAt,
+		&i.ImportedAt,
 	)
 	return i, err
+}
+
+const insertIssueAlias = `-- name: InsertIssueAlias :exec
+INSERT INTO issue_aliases (org_id, team_id, number, issue_id) VALUES ($1, $2, $3, $4)
+`
+
+type InsertIssueAliasParams struct {
+	OrgID   uuid.UUID
+	TeamID  uuid.UUID
+	Number  int32
+	IssueID uuid.UUID
+}
+
+// scope: resolved
+func (q *Queries) InsertIssueAlias(ctx context.Context, arg InsertIssueAliasParams) error {
+	_, err := q.db.Exec(ctx, insertIssueAlias,
+		arg.OrgID,
+		arg.TeamID,
+		arg.Number,
+		arg.IssueID,
+	)
+	return err
 }
 
 const insertStateChange = `-- name: InsertStateChange :exec
@@ -343,6 +535,45 @@ func (q *Queries) IssueExists(ctx context.Context, arg IssueExistsParams) (uuid.
 	var id uuid.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const listIssueLabelTeams = `-- name: ListIssueLabelTeams :many
+SELECT l.id, l.name, l.team_id FROM labels l
+JOIN issue_labels il ON il.org_id = l.org_id AND il.label_id = l.id
+WHERE il.org_id = $1 AND il.issue_id = $2
+ORDER BY l.name, l.id
+`
+
+type ListIssueLabelTeamsParams struct {
+	OrgID   uuid.UUID
+	IssueID uuid.UUID
+}
+
+type ListIssueLabelTeamsRow struct {
+	ID     uuid.UUID
+	Name   string
+	TeamID *uuid.UUID
+}
+
+// scope: resolved
+func (q *Queries) ListIssueLabelTeams(ctx context.Context, arg ListIssueLabelTeamsParams) ([]ListIssueLabelTeamsRow, error) {
+	rows, err := q.db.Query(ctx, listIssueLabelTeams, arg.OrgID, arg.IssueID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListIssueLabelTeamsRow{}
+	for rows.Next() {
+		var i ListIssueLabelTeamsRow
+		if err := rows.Scan(&i.ID, &i.Name, &i.TeamID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listIssueObjectKeys = `-- name: ListIssueObjectKeys :many
@@ -489,7 +720,8 @@ func (q *Queries) ListIssueRefsSystem(ctx context.Context, arg ListIssueRefsSyst
 }
 
 const listStateChanges = `-- name: ListStateChanges :many
-SELECT sc.id, sc.from_state_id, fs.name AS from_state_name, sc.to_state_id, ts.name AS to_state_name,
+SELECT sc.id, sc.from_state_id, fs.name AS from_state_name, fs.team_id AS from_team_id,
+       sc.to_state_id, ts.name AS to_state_name, ts.team_id AS to_team_id,
        sc.actor_id, u.username AS actor_username, u.name AS actor_name, sc.source, sc.created_at
 FROM issue_state_changes sc
 LEFT JOIN workflow_states fs ON fs.org_id = sc.org_id AND fs.id = sc.from_state_id
@@ -508,8 +740,10 @@ type ListStateChangesRow struct {
 	ID            uuid.UUID
 	FromStateID   *uuid.UUID
 	FromStateName *string
+	FromTeamID    *uuid.UUID
 	ToStateID     uuid.UUID
 	ToStateName   string
+	ToTeamID      uuid.UUID
 	ActorID       *uuid.UUID
 	ActorUsername *string
 	ActorName     *string
@@ -518,6 +752,9 @@ type ListStateChangesRow struct {
 }
 
 // scope: resolved
+// The caller read the issue first; the state names are redacted in Go by team
+// (from_team_id, to_team_id), because a moved issue keeps history from its old
+// team (decisions-T93 #35).
 func (q *Queries) ListStateChanges(ctx context.Context, arg ListStateChangesParams) ([]ListStateChangesRow, error) {
 	rows, err := q.db.Query(ctx, listStateChanges, arg.OrgID, arg.IssueID)
 	if err != nil {
@@ -531,8 +768,10 @@ func (q *Queries) ListStateChanges(ctx context.Context, arg ListStateChangesPara
 			&i.ID,
 			&i.FromStateID,
 			&i.FromStateName,
+			&i.FromTeamID,
 			&i.ToStateID,
 			&i.ToStateName,
+			&i.ToTeamID,
 			&i.ActorID,
 			&i.ActorUsername,
 			&i.ActorName,
@@ -550,7 +789,7 @@ func (q *Queries) ListStateChanges(ctx context.Context, arg ListStateChangesPara
 }
 
 const lockIssue = `-- name: LockIssue :one
-SELECT id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at FROM issues WHERE org_id = $1 AND id = $2 FOR UPDATE
+SELECT id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, delegate_id, source_comment_id, cycle_added_at, imported_at FROM issues WHERE org_id = $1 AND id = $2 FOR UPDATE
 `
 
 type LockIssueParams struct {
@@ -587,8 +826,80 @@ func (q *Queries) LockIssue(ctx context.Context, arg LockIssueParams) (Issue, er
 		&i.CompletedAt,
 		&i.CanceledAt,
 		&i.ArchivedAt,
+		&i.DelegateID,
+		&i.SourceCommentID,
+		&i.CycleAddedAt,
+		&i.ImportedAt,
 	)
 	return i, err
+}
+
+const lockSubIssuesOfTeam = `-- name: LockSubIssuesOfTeam :many
+SELECT id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, delegate_id, source_comment_id, cycle_added_at, imported_at FROM issues
+WHERE org_id = $1 AND parent_id = $2 AND team_id = $3 AND archived_at IS NULL
+ORDER BY number
+FOR UPDATE
+`
+
+type LockSubIssuesOfTeamParams struct {
+	OrgID    uuid.UUID
+	ParentID *uuid.UUID
+	TeamID   uuid.UUID
+}
+
+// scope: resolved
+// LAUN-259 (decisions-T74): the non-archived sub-issues of one issue that are
+// in the SAME team as the issue, locked FOR UPDATE in number order. The caller
+// holds the team's rank lock and already acted on a visible issue of that
+// team, so every row is one the caller sees; a sub-issue of another team is
+// never read.
+func (q *Queries) LockSubIssuesOfTeam(ctx context.Context, arg LockSubIssuesOfTeamParams) ([]Issue, error) {
+	rows, err := q.db.Query(ctx, lockSubIssuesOfTeam, arg.OrgID, arg.ParentID, arg.TeamID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Issue{}
+	for rows.Next() {
+		var i Issue
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrgID,
+			&i.TeamID,
+			&i.Number,
+			&i.Title,
+			&i.Description,
+			&i.StateID,
+			&i.Priority,
+			&i.Estimate,
+			&i.AssigneeID,
+			&i.CreatorID,
+			&i.ParentID,
+			&i.ProjectID,
+			&i.MilestoneID,
+			&i.CycleID,
+			&i.DueDate,
+			&i.SortOrder,
+			&i.Version,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.CanceledAt,
+			&i.ArchivedAt,
+			&i.DelegateID,
+			&i.SourceCommentID,
+			&i.CycleAddedAt,
+			&i.ImportedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const milestoneExists = `-- name: MilestoneExists :one
@@ -620,6 +931,95 @@ func (q *Queries) MilestoneExists(ctx context.Context, arg MilestoneExistsParams
 	var id uuid.UUID
 	err := row.Scan(&id)
 	return id, err
+}
+
+const moveIssue = `-- name: MoveIssue :one
+UPDATE issues i SET
+    team_id = $3, number = $4, state_id = $5, cycle_id = $6,
+    started_at = $7, completed_at = $8, canceled_at = $9, sort_order = $10,
+    -- LAUN-389: a delegate sees its issue's team (T104 #2); an agent that
+    -- cannot see the target team stops being the delegate.
+    delegate_id = (SELECT m.user_id FROM org_members m
+                   WHERE m.org_id = i.org_id AND m.user_id = i.delegate_id
+                     AND (m.role = 'admin' OR m.team_access = 'all'
+                          OR EXISTS (SELECT 1 FROM team_members tm
+                                     WHERE tm.org_id = m.org_id AND tm.user_id = m.user_id AND tm.team_id = $3))),
+    -- LAUN-390: the target team's triage rules (T105 #34): null changes nothing.
+    assignee_id = COALESCE($11::uuid, i.assignee_id),
+    project_id = COALESCE($12::uuid, i.project_id),
+    priority = COALESCE($13::smallint, i.priority),
+    version = version + 1, updated_at = now()
+WHERE i.org_id = $1 AND i.id = $2
+RETURNING id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, delegate_id, source_comment_id, cycle_added_at, imported_at
+`
+
+type MoveIssueParams struct {
+	OrgID          uuid.UUID
+	ID             uuid.UUID
+	TeamID         uuid.UUID
+	Number         int32
+	StateID        uuid.UUID
+	CycleID        *uuid.UUID
+	StartedAt      *time.Time
+	CompletedAt    *time.Time
+	CanceledAt     *time.Time
+	SortOrder      float64
+	TriageAssignee *uuid.UUID
+	TriageProject  *uuid.UUID
+	TriagePriority *int16
+}
+
+// scope: resolved
+// LAUN-256: the row write of a team move. The (team_id, state_id) foreign key
+// is checked at statement end, so the team and the state change together.
+func (q *Queries) MoveIssue(ctx context.Context, arg MoveIssueParams) (Issue, error) {
+	row := q.db.QueryRow(ctx, moveIssue,
+		arg.OrgID,
+		arg.ID,
+		arg.TeamID,
+		arg.Number,
+		arg.StateID,
+		arg.CycleID,
+		arg.StartedAt,
+		arg.CompletedAt,
+		arg.CanceledAt,
+		arg.SortOrder,
+		arg.TriageAssignee,
+		arg.TriageProject,
+		arg.TriagePriority,
+	)
+	var i Issue
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.TeamID,
+		&i.Number,
+		&i.Title,
+		&i.Description,
+		&i.StateID,
+		&i.Priority,
+		&i.Estimate,
+		&i.AssigneeID,
+		&i.CreatorID,
+		&i.ParentID,
+		&i.ProjectID,
+		&i.MilestoneID,
+		&i.CycleID,
+		&i.DueDate,
+		&i.SortOrder,
+		&i.Version,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.StartedAt,
+		&i.CompletedAt,
+		&i.CanceledAt,
+		&i.ArchivedAt,
+		&i.DelegateID,
+		&i.SourceCommentID,
+		&i.CycleAddedAt,
+		&i.ImportedAt,
+	)
+	return i, err
 }
 
 const projectExists = `-- name: ProjectExists :one
@@ -809,6 +1209,38 @@ func (q *Queries) ResolveImportedTeamID(ctx context.Context, arg ResolveImported
 	return target_id, err
 }
 
+const resolveIssueAlias = `-- name: ResolveIssueAlias :one
+SELECT i.id FROM issue_aliases a
+JOIN teams t ON t.org_id = a.org_id AND t.id = a.team_id
+JOIN issues i ON i.org_id = a.org_id AND i.id = a.issue_id
+WHERE a.org_id = $1 AND t.key = $2 AND a.number = $3
+  AND ($4::bool OR i.team_id = ANY($5::uuid[]))
+`
+
+type ResolveIssueAliasParams struct {
+	OrgID    uuid.UUID
+	Key      string
+	Number   int32
+	AllTeams bool
+	TeamIds  []uuid.UUID
+}
+
+// scope: team
+// LAUN-256 (decisions-T93 #13): the old identifier of an issue that moved to
+// another team. Scoped by the issue's CURRENT team, like the live lookup.
+func (q *Queries) ResolveIssueAlias(ctx context.Context, arg ResolveIssueAliasParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, resolveIssueAlias,
+		arg.OrgID,
+		arg.Key,
+		arg.Number,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const resolveIssueByNumber = `-- name: ResolveIssueByNumber :one
 SELECT i.id FROM issues i
 JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
@@ -839,14 +1271,55 @@ func (q *Queries) ResolveIssueByNumber(ctx context.Context, arg ResolveIssueByNu
 	return id, err
 }
 
+const setIssueSourceComment = `-- name: SetIssueSourceComment :exec
+UPDATE issues SET source_comment_id = $3 WHERE org_id = $1 AND id = $2
+`
+
+type SetIssueSourceCommentParams struct {
+	OrgID           uuid.UUID
+	ID              uuid.UUID
+	SourceCommentID *uuid.UUID
+}
+
+// scope: resolved
+// LAUN-261: the comment an issue was made from (POST /comments/{comment}/issues), in the create transaction.
+func (q *Queries) SetIssueSourceComment(ctx context.Context, arg SetIssueSourceCommentParams) error {
+	_, err := q.db.Exec(ctx, setIssueSourceComment, arg.OrgID, arg.ID, arg.SourceCommentID)
+	return err
+}
+
+const takeIssueAliasNumber = `-- name: TakeIssueAliasNumber :one
+DELETE FROM issue_aliases ia
+WHERE ia.org_id = $1 AND ia.team_id = $2 AND ia.issue_id = $3
+  AND ia.number = (SELECT min(a.number) FROM issue_aliases a WHERE a.org_id = ia.org_id AND a.team_id = ia.team_id AND a.issue_id = ia.issue_id)
+RETURNING ia.number
+`
+
+type TakeIssueAliasNumberParams struct {
+	OrgID   uuid.UUID
+	TeamID  uuid.UUID
+	IssueID uuid.UUID
+}
+
+// scope: resolved
+// A move back reuses the lowest number the issue held in the target team and
+// drops that alias (decisions-T93 #15). No row: the issue was never there.
+func (q *Queries) TakeIssueAliasNumber(ctx context.Context, arg TakeIssueAliasNumberParams) (int32, error) {
+	row := q.db.QueryRow(ctx, takeIssueAliasNumber, arg.OrgID, arg.TeamID, arg.IssueID)
+	var number int32
+	err := row.Scan(&number)
+	return number, err
+}
+
 const updateIssue = `-- name: UpdateIssue :one
 UPDATE issues SET
     title = $3, description = $4, state_id = $5, priority = $6, estimate = $7,
     assignee_id = $8, parent_id = $9, project_id = $10, milestone_id = $11, cycle_id = $12,
     due_date = $13, started_at = $14, completed_at = $15, canceled_at = $16, sort_order = $17,
+    delegate_id = $18,
     version = version + 1, updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at
+RETURNING id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, delegate_id, source_comment_id, cycle_added_at, imported_at
 `
 
 type UpdateIssueParams struct {
@@ -867,6 +1340,7 @@ type UpdateIssueParams struct {
 	CompletedAt *time.Time
 	CanceledAt  *time.Time
 	SortOrder   float64
+	DelegateID  *uuid.UUID
 }
 
 // scope: resolved
@@ -889,6 +1363,7 @@ func (q *Queries) UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue
 		arg.CompletedAt,
 		arg.CanceledAt,
 		arg.SortOrder,
+		arg.DelegateID,
 	)
 	var i Issue
 	err := row.Scan(
@@ -916,6 +1391,10 @@ func (q *Queries) UpdateIssue(ctx context.Context, arg UpdateIssueParams) (Issue
 		&i.CompletedAt,
 		&i.CanceledAt,
 		&i.ArchivedAt,
+		&i.DelegateID,
+		&i.SourceCommentID,
+		&i.CycleAddedAt,
+		&i.ImportedAt,
 	)
 	return i, err
 }

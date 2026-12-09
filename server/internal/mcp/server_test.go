@@ -134,7 +134,7 @@ type session struct {
 func newSession(t *testing.T, profile Profile, api *fakeAPI) *session {
 	t.Helper()
 	c, err := NewClient(ClientConfig{BaseURL: api.srv.URL, Token: testToken, Org: "orbit",
-		ReadOnly: profile == ProfileReviewer})
+		ReadOnly: profile == ProfileReviewer || profile == ProfileReadOnly})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,11 +291,13 @@ func TestServer_Serve_Protocol(t *testing.T) {
 			t.Errorf("%s: schema %v", tl.Name, tl.InputSchema)
 		}
 	}
-	want := []string{"get_issue", "list_issues", "save_issue", "list_issue_statuses", "list_teams",
-		"get_guidance", "list_products", "list_issue_labels", "list_users", "list_cycles", "list_milestones", "save_comment", "list_comments",
-		"get_document", "list_documents", "save_document", "list_projects", "get_project", "save_project",
-		"list_project_updates", "save_project_update",
-		"prepare_attachment_upload", "create_attachment_from_upload", "download_attachment"}
+	want := []string{"get_issue", "list_issues", "save_issue", "list_issue_statuses", "list_teams", "update_team_cycle_settings",
+		"get_guidance", "list_products", "list_issue_labels", "list_issue_templates", "save_issue_template", "list_users", "list_cycles", "list_milestones", "save_comment", "list_comments", "search",
+		"get_document", "list_documents", "save_document", "list_projects", "get_project", "list_project_templates", "save_project",
+		"list_initiatives", "get_initiative", "save_initiative", "save_initiative_resource",
+		"delete_project", "list_project_updates", "save_project_update", "list_project_members", "save_project_member", "list_project_resources", "save_project_resource", "list_project_dependencies", "save_project_dependency", "get_project_graph", "get_insights", "list_releases", "get_release", "save_release", "get_triage_settings", "list_triage_rules", "list_recurring_issues", "save_recurring_issue", "delete_recurring_issue", "react", "list_customers", "save_customer_request", "create_issues", "triage_issue", "move_issue", "resolve_comment",
+		"prepare_attachment_upload", "create_attachment_from_upload", "download_attachment",
+		"save_milestone", "save_cycle", "save_issue_label", "list_project_labels"}
 	if !slices.Equal(names, want) {
 		t.Errorf("tools = %v\nwant    %v", names, want)
 	}
@@ -598,31 +600,70 @@ func TestServer_Serve_Concurrent(t *testing.T) {
 // profile. Under the full profile each one reaches the API; under the
 // reviewer profile none may.
 var writeCalls = map[string]map[string]any{
-	"list_issues":                   {},
-	"save_issue":                    {"title": "x", "team": "ORB"},
-	"list_issue_statuses":           {"team": "ORB"},
-	"list_teams":                    {},
-	"get_guidance":                  {},
-	"list_products":                 {},
-	"list_issue_labels":             {},
-	"list_users":                    {},
-	"list_cycles":                   {"teamId": "ORB"},
-	"list_milestones":               {"project": "0190f5f0-0000-7000-8000-000000000001"},
-	"save_comment":                  {"issueId": "ORB-1", "body": "x"},
-	"list_documents":                {},
-	"save_document":                 {"title": "x"},
-	"list_projects":                 {},
-	"get_project":                   {"query": "0190f5f0-0000-7000-8000-000000000001"},
-	"save_project":                  {"name": "x"},
-	"list_project_updates":          {"project": "0190f5f0-0000-7000-8000-000000000001"},
-	"save_project_update":           {"project": "0190f5f0-0000-7000-8000-000000000001", "health": "on_track"},
+	"list_issues":                {},
+	"save_issue":                 {"title": "x", "team": "ORB"},
+	"list_issue_statuses":        {"team": "ORB"},
+	"list_teams":                 {},
+	"update_team_cycle_settings": {"team": "ORB", "cycleLateHours": 6},
+	"get_guidance":               {},
+	"list_products":              {},
+	"list_issue_labels":          {},
+	"list_issue_templates":       {},
+	"save_issue_template":        {"name": "x"},
+	"list_users":                 {},
+	"list_cycles":                {"teamId": "ORB"},
+	"list_milestones":            {"project": "0190f5f0-0000-7000-8000-000000000001"},
+	"save_comment":               {"issueId": "ORB-1", "body": "x"},
+	"list_documents":             {},
+	"save_document":              {"title": "x"},
+	"list_projects":              {},
+	"get_project":                {"query": "0190f5f0-0000-7000-8000-000000000001"},
+	"list_project_templates":     {},
+	"save_project":               {"name": "x"},
+	"list_initiatives":           {},
+	"get_initiative":             {"query": "0190f5f0-0000-7000-8000-000000000001"},
+	"save_initiative":            {"name": "x"},
+	"save_initiative_resource":   {"initiative": "0190f5f0-0000-7000-8000-000000000001", "label": "x", "url": "https://example.com/"},
+	"delete_project":             {"project": "0190f5f0-0000-7000-8000-000000000001"},
+	"list_project_updates":       {"project": "0190f5f0-0000-7000-8000-000000000001"},
+	"list_project_members":       {"project": "0190f5f0-0000-7000-8000-000000000001"},
+	"save_project_member":        {"project": "0190f5f0-0000-7000-8000-000000000001", "user": "me"},
+	"save_project_update":        {"project": "0190f5f0-0000-7000-8000-000000000001", "health": "on_track"},
+	"list_project_dependencies":  {"project": "0190f5f0-0000-7000-8000-000000000001"},
+	"get_project_graph":          {"project": "0190f5f0-0000-7000-8000-000000000001"},
+	"get_insights":               {"measure": "count", "slice": "state"},
+	"list_releases":              {"team": "ORB"},
+	"get_release":                {"team": "ORB", "id": "0190f5f0-0000-7000-8000-000000000001"},
+	"save_release":               {"team": "ORB", "name": "x", "version": "1.0"},
+	"save_project_dependency": {"project": "0190f5f0-0000-7000-8000-000000000001",
+		"blockedBy": "0190f5f0-0000-7000-8000-000000000002"},
+	"list_project_resources":        {"project": "0190f5f0-0000-7000-8000-000000000001"},
+	"save_project_resource":         {"project": "0190f5f0-0000-7000-8000-000000000001", "label": "Design", "url": "https://example.com/d"},
+	"search":                        {"query": "x"},
+	"react":                         {"issueId": "ORB-1", "emoji": "\U0001F44D"},
+	"resolve_comment":               {"commentId": "0190f5f0-0000-7000-8000-0000000000c1"},
+	"list_customers":                {},
+	"save_customer_request":         {"customer": "0190f5f0-0000-7000-8000-0000000000c1", "body": "x"},
+	"get_triage_settings":           {"team": "ORB"},
+	"list_triage_rules":             {"team": "ORB"},
+	"list_recurring_issues":         {"team": "ORB"},
+	"save_recurring_issue":          {"team": "ORB", "title": "x", "frequency": "daily"},
+	"delete_recurring_issue":        {"team": "ORB", "id": "0190f5f0-0000-7000-8000-000000000001"},
+	"triage_issue":                  {"issueId": "ORB-1", "action": "accept"},
+	"move_issue":                    {"issueId": "ORB-1", "team": "WEB"},
+	"create_issues":                 {"team": "ORB", "issues": []map[string]any{{"title": "x"}}},
 	"prepare_attachment_upload":     {"issue": "ORB-1", "filename": "a.png", "contentType": "image/png", "size": 10},
 	"create_attachment_from_upload": {"issue": "ORB-1", "assetUrl": "org/x/2026/y/a.png"},
+	"save_milestone":                {"project": "0190f5f0-0000-7000-8000-000000000001", "name": "x"},
+	"save_cycle":                    {"id": "0190f5f0-0000-7000-8000-0000000000c1", "name": "x"},
+	"save_issue_label":              {"name": "x"},
+	"list_project_labels":           {},
 	"download_attachment":           {"issue": "ORB-1", "attachment": "0190f5f0-0000-7000-8000-0000000000a1"},
 }
 
-var writeTools = []string{"save_issue", "save_comment", "save_document", "save_project", "save_project_update",
-	"prepare_attachment_upload", "create_attachment_from_upload"}
+var writeTools = []string{"save_issue", "save_issue_template", "save_comment", "save_document", "save_project", "save_initiative", "save_initiative_resource", "delete_project", "save_project_update", "save_project_member", "save_project_resource", "save_project_dependency", "react", "resolve_comment", "save_customer_request", "triage_issue", "move_issue", "create_issues",
+	"save_recurring_issue", "delete_recurring_issue",
+	"prepare_attachment_upload", "create_attachment_from_upload", "save_milestone", "save_cycle", "save_issue_label"}
 
 func TestServer_ReviewerProfile_ListsOnlyReaders(t *testing.T) {
 	s := newSession(t, ProfileReviewer, newFakeAPI(t, nil))

@@ -47,6 +47,9 @@ type Store interface {
 	Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error)
 	// Delete removes an object. Deleting an absent object is not an error.
 	Delete(ctx context.Context, key string) error
+	// Put stores size bytes of contentType at key (the importer, the triage
+	// carry-over of a duplicate's files).
+	Put(ctx context.Context, key, contentType string, size int64, body io.Reader) error
 }
 
 // Config is the S3 connection. Endpoint is what THIS server dials;

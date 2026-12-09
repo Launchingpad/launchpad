@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { useBackupRecipients, useRecipientActions } from '../../../api/backups';
 import type { BackupRecipient } from '../../../api/types';
-import { fullDate } from '../../../lib/time';
+import { fullDate, useDisplayFormats } from '../../../lib/time';
 import { Dialog } from '../../../ui/Dialog';
 import { SkeletonRows } from '../../../ui/States';
 import { FixedError } from '../FixedError';
@@ -22,6 +22,7 @@ function stateText(r: BackupRecipient): string {
  * characters and the whole value on demand.
  */
 export function BackupRecipients() {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const q = useBackupRecipients();
   const actions = useRecipientActions();
   const [key, setKey] = useState('');

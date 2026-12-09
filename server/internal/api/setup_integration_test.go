@@ -106,6 +106,10 @@ func TestSetup_CreatesTheOrgAndLogsIn(t *testing.T) {
 	if e.setupRequired() {
 		t.Fatal("setupRequired after setup")
 	}
+	// LAUN-373: the first session is a login, one row (via session, web).
+	if n := e.countRows(`SELECT count(*) FROM audit_log WHERE action = 'login.succeeded' AND via = 'session' AND detail = 'web'`); n != 1 {
+		t.Fatalf("setup login rows %d, want 1", n)
+	}
 
 	// The first token: pinned to the org (the PAT rule), admin there.
 	var me tracker.Me

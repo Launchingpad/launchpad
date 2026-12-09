@@ -3,12 +3,13 @@ import { Link } from 'react-router-dom';
 import { useOrgSlug } from '../../api/org';
 import type { ChangeRequest } from '../../api/types';
 import { useIsOrgAdmin } from '../settings/access';
-import { Avatar } from '../../ui/Avatar';
+import { PersonAvatar, PersonName } from '../../ui/PersonName';
 import { IconMerge } from '../../ui/Icons';
 import { CHECKS_TEXT, providerLabel, repoWebUrl, requestRef, safeHttpUrl, STATE_TEXT } from './changeText';
+import { ChangeRequestDiff } from './ChangeRequestDiff';
 import detail from './detail.module.css';
 
-function Row({ cr, settingsHref }: { cr: ChangeRequest; settingsHref: string | null }) {
+function Row({ cr, issue, settingsHref }: { cr: ChangeRequest; issue: string; settingsHref: string | null }) {
   const ref = requestRef(cr.provider, cr.number);
   // title, author and repoPath come from the git host: plain text nodes, never HTML or Markdown.
   const text = cr.title ? `${ref} ${cr.title}` : ref;
@@ -79,7 +80,7 @@ function Row({ cr, settingsHref }: { cr: ChangeRequest; settingsHref: string | n
                 <span
                   title={`${cr.author ? `${cr.author} on ${providerLabel(cr.provider)}: ` : ''}linked by the member, not verified`}
                 >
-                  <Avatar name={who.name} username={who.username} /> by {who.name}
+                  <PersonAvatar person={who} /> by <PersonName person={who} />
                 </span>{' '}
                 <span>(linked, not verified)</span>
                 <span className="sr-only"> (host login {cr.author || 'unknown'})</span>
@@ -94,6 +95,7 @@ function Row({ cr, settingsHref }: { cr: ChangeRequest; settingsHref: string | n
             ))}
           </span>
         </div>
+        <ChangeRequestDiff issue={issue} link={cr.id} />
       </div>
     </li>
   );
@@ -104,7 +106,7 @@ function Row({ cr, settingsHref }: { cr: ChangeRequest; settingsHref: string | n
  * heading, while the issue loads or when it has none (the key is absent). `checks` is null until the checks
  * ticket (LAUN-85) sets it: then no badge.
  */
-export function ChangeRequests({ items }: { items: ChangeRequest[] | undefined }) {
+export function ChangeRequests({ items, issue }: { items: ChangeRequest[] | undefined; issue: string }) {
   const org = useOrgSlug();
   // Settings > Integrations is admin only (settingsPages): a member gets the host name as text, not a dead link.
   const isAdmin = useIsOrgAdmin();
@@ -119,6 +121,7 @@ export function ChangeRequests({ items }: { items: ChangeRequest[] | undefined }
           <Row
             key={cr.id}
             cr={cr}
+            issue={issue}
             settingsHref={
               isAdmin && cr.integrationId
                 ? `/${org}/settings/integrations/${encodeURIComponent(cr.integrationId)}`

@@ -47,3 +47,18 @@ LIMIT 500;
 SELECT EXISTS (
     SELECT 1 FROM attachments WHERE org_id = $1 AND object_key = sqlc.arg(object_key)::text
 ) AS held;
+
+-- name: LockAttachment :one
+-- scope: team
+-- The delete path (LAUN-331, T49): the row locked, team scoped by its issue
+-- like GetAttachment, so a hidden attachment is not found.
+SELECT a.id, a.issue_id, a.kind, a.object_key, a.creator_id
+FROM attachments a
+JOIN issues i ON i.org_id = a.org_id AND i.id = a.issue_id
+WHERE a.org_id = $1 AND a.id = $2
+  AND (sqlc.arg(all_teams)::bool OR i.team_id = ANY(sqlc.arg(team_ids)::uuid[]))
+FOR UPDATE OF a;
+
+-- name: DeleteAttachment :execrows
+-- scope: resolved
+DELETE FROM attachments WHERE org_id = $1 AND id = $2;

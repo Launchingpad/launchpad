@@ -52,20 +52,26 @@ func projectEventScope(ctx context.Context, q *dbq.Queries, orgID, projectID uui
 	return events.ScopeProject(teams), nil
 }
 
-// documentEventScope: a document follows its project; a document with no
-// project is org-level (#38, #54).
+// documentEventScope: a document follows its parent (decisions-T100 #7): the
+// resolved team of a team, issue or cycle parent; the project's teams for a
+// project parent; org-level with no parent (#38, #54).
 func documentEventScope(ctx context.Context, q *dbq.Queries, orgID, documentID uuid.UUID) (events.Scope, error) {
-	projectID, err := q.GetDocumentProjectIDSystem(ctx, dbq.GetDocumentProjectIDSystemParams{OrgID: orgID, ID: documentID})
+	row, err := q.GetDocumentParentSystem(ctx, dbq.GetDocumentParentSystemParams{OrgID: orgID, ID: documentID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return events.Scope{}, fmt.Errorf("event scope: document %s not found", documentID)
 	}
 	if err != nil {
-		return events.Scope{}, fmt.Errorf("event scope: document project: %w", err)
+		return events.Scope{}, fmt.Errorf("event scope: document parent: %w", err)
 	}
-	if projectID == nil {
+	for _, t := range []*uuid.UUID{row.TeamID, row.IssueTeamID, row.CycleTeamID, row.InitiativeTeamID} {
+		if t != nil {
+			return events.ScopeTeams(*t), nil
+		}
+	}
+	if row.ProjectID == nil {
 		return events.ScopeOrg(), nil
 	}
-	return projectEventScope(ctx, q, orgID, *projectID)
+	return projectEventScope(ctx, q, orgID, *row.ProjectID)
 }
 
 // eitherScope is the scope of a change that may move an object between

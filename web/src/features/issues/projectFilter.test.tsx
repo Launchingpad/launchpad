@@ -15,6 +15,8 @@ const proj = (id: string, name: string): Project =>
   ({
     id,
     name,
+    priority: null,
+    priorityLabel: 'No priority',
     description: '',
     content: '',
     contentTruncated: false,
@@ -33,9 +35,11 @@ const proj = (id: string, name: string): Project =>
     canceledAt: null,
     archivedAt: null,
     updateSchedule: { frequency: 'none', weekday: 5, hour: 9 },
+    updateOverdue: false,
     avatarUrl: null,
     emoji: null,
     issueCounts: { total: 0, scope: 0, done: 0, started: 0, canceled: 0 },
+    dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
   }) as Project;
 
 beforeEach(() => {

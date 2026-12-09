@@ -107,17 +107,30 @@ export function useLook(): Look {
 
 // LAUN-235 review: another tab of this browser changed the theme or the variant (a `storage` event fires in every
 // OTHER tab): follow it. The look is shown without writing storage again; the variant is read from storage.
+const otherTabListeners = new Set<(look: Look) => void>();
+
+/** Called with the look another tab chose (only a `storage` event, never this tab's own choice). */
+export function onOtherTabLook(f: (look: Look) => void): () => void {
+  listenToOtherTabs();
+  otherTabListeners.add(f);
+  return () => otherTabListeners.delete(f);
+}
+
 let listening = false;
 function listenToOtherTabs(): void {
   if (listening || typeof window === 'undefined') return;
   listening = true;
   window.addEventListener('storage', (e) => {
-    if (e.key === LOOK_KEY || e.key === null) {
+    if (e.key === LOOK_KEY) {
       const el = document.documentElement;
       const before = el.getAttribute('data-look');
       if (isLook(e.newValue) && e.newValue !== 'linear') el.setAttribute('data-look', e.newValue);
       else el.removeAttribute('data-look');
       if (before !== el.getAttribute('data-look')) lookListeners.forEach((f) => f());
+      // Only a change of the look key is a choice (applyLook removes the key for Linear). A cleared storage
+      // (key null) is not: the page, the cache and the confirmed value stay (LAUN-242).
+      if (e.newValue === null) otherTabListeners.forEach((f) => f('linear'));
+      else if (isLook(e.newValue)) otherTabListeners.forEach((f) => f(e.newValue as Look));
     }
     if (e.key === KEY || e.key === null) prefListeners.forEach((f) => f());
   });

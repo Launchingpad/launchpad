@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Project } from '../../api/types';
 import { projectOf } from '../../test/mockApi';
 import {
+  activeProjectFilters,
   addDays,
   defaultView,
   filterProjects,
@@ -80,6 +81,15 @@ describe('sortBy', () => {
   });
 });
 
+describe('stale updates filter (LAUN-280)', () => {
+  it('keeps only overdue projects and counts as an active filter', () => {
+    const l = [P('a', { updateOverdue: true }), P('b')];
+    const f = { ...emptyProjectFilters, staleUpdates: true };
+    expect(names(filterProjects(l, f, new Map()))).toEqual(['a']);
+    expect(activeProjectFilters(f)).toBe(1);
+  });
+});
+
 describe('filterProjects', () => {
   const l = [
     P('Alpha', {
@@ -128,6 +138,12 @@ describe('the remembered view', () => {
     const v = parseView(JSON.stringify({ sort: 'name', dir: 'desc' }));
     expect(v.columns).toEqual(defaultView().columns);
     expect(v.sort).toBe('name');
+  });
+  it('reads collapsed as false for an old blob and for a non-boolean value (LAUN-396)', () => {
+    expect(parseView(JSON.stringify({ sort: 'name' })).collapsed).toBe(false);
+    expect(parseView(JSON.stringify({ collapsed: 'yes' })).collapsed).toBe(false);
+    expect(parseView(JSON.stringify({ collapsed: 1 })).collapsed).toBe(false);
+    expect(parseView(JSON.stringify({ collapsed: true })).collapsed).toBe(true);
   });
   it('round-trips but does not keep the search text', () => {
     localStorage.clear();

@@ -38,16 +38,38 @@ WHERE org_id = $1 AND id = $2;
 
 -- Candidate issues for the identifiers an MR names. The pairs are filtered
 -- exactly in Go; both arrays use indexes (teams key, issues team+number).
+-- The second branch is LAUN-256 (decisions-T93 #25): an issue that moved to
+-- another team is named by its OLD identifier. ref_key and ref_number are the
+-- identifier the MR NAMED; team_key and number are the issue's current ones.
 -- name: FindIssuesByKeyNumber :many
 -- scope: system
-SELECT i.id, i.team_id, t.key AS team_key, i.number
+SELECT i.id, i.team_id, t.key AS team_key, i.number, t.key AS ref_key, i.number AS ref_number
 FROM issues i
 JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
 WHERE i.org_id = $1
   AND t.key = ANY(sqlc.arg(keys)::text[])
   AND i.number = ANY(sqlc.arg(numbers)::integer[])
   AND t.archived_at IS NULL
-ORDER BY i.id;
+UNION ALL
+SELECT i.id, i.team_id, ct.key, i.number, ot.key, a.number
+FROM issue_aliases a
+JOIN teams ot ON ot.org_id = a.org_id AND ot.id = a.team_id
+JOIN issues i ON i.org_id = a.org_id AND i.id = a.issue_id
+JOIN teams ct ON ct.org_id = i.org_id AND ct.id = i.team_id
+WHERE a.org_id = $1
+  AND ot.key = ANY(sqlc.arg(keys)::text[])
+  AND a.number = ANY(sqlc.arg(numbers)::integer[])
+  AND ct.archived_at IS NULL
+ORDER BY id;
+
+-- The old identifiers of issues that moved to another team (LAUN-256,
+-- decisions-T93 #25): a close names an issue by one of them.
+-- name: ListIssueAliasRefs :many
+-- scope: system
+SELECT a.issue_id, t.key AS team_key, a.number
+FROM issue_aliases a
+JOIN teams t ON t.org_id = a.org_id AND t.id = a.team_id
+WHERE a.org_id = $1 AND a.issue_id = ANY(sqlc.arg(issue_ids)::uuid[]);
 
 -- mr_links rows are scoped by integration (migration 0004): two GitLab
 -- instances of one org may share a numeric project id and an MR iid.
@@ -55,8 +77,8 @@ ORDER BY i.id;
 -- name: InsertMRLink :one
 -- scope: system
 INSERT INTO mr_links (org_id, issue_id, integration_id, repo_key, number, url, title, state, source_branch,
-                      draft, head_sha, review, author, repo_path, provider_updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                      draft, head_sha, review, author, repo_path, provider_updated_at, requested_reviewers)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 ON CONFLICT (issue_id, integration_id, repo_key, number) DO NOTHING
 RETURNING id;
 
@@ -66,7 +88,8 @@ RETURNING id;
 -- same MR waits and then reads the committed row.
 -- name: LockMRLink :one
 -- scope: system
-SELECT id, state, url, title, source_branch, draft, head_sha, review, checks, author, repo_path, provider_updated_at
+SELECT id, state, url, title, source_branch, draft, head_sha, review, checks, author, repo_path, provider_updated_at,
+       requested_reviewers
 FROM mr_links
 WHERE org_id = $1 AND issue_id = $2 AND integration_id = $3 AND repo_key = $4 AND number = $5
 FOR UPDATE;
@@ -112,7 +135,7 @@ FOR UPDATE OF i;
 -- name: LockMRLinksByMR :many
 -- scope: system
 SELECT l.id, l.issue_id, l.state, l.url, l.title, l.source_branch, l.draft, l.head_sha, l.review, l.checks,
-       l.author, l.repo_path, l.provider_updated_at,
+       l.author, l.repo_path, l.provider_updated_at, l.requested_reviewers,
        i.number AS issue_number, i.team_id, i.assignee_id, t.key AS team_key
 FROM mr_links l
 JOIN issues i ON i.org_id = l.org_id AND i.id = l.issue_id
@@ -130,6 +153,7 @@ UPDATE mr_links SET
     url = sqlc.arg(url), title = sqlc.arg(title), source_branch = sqlc.arg(source_branch), state = sqlc.arg(state),
     draft = sqlc.arg(draft), head_sha = sqlc.arg(head_sha), review = sqlc.arg(review), author = sqlc.arg(author),
     repo_path = sqlc.arg(repo_path), provider_updated_at = sqlc.narg(provider_updated_at),
+    requested_reviewers = sqlc.arg(requested_reviewers)::text[],
     checks = CASE WHEN sqlc.arg(reset_checks)::boolean THEN 'none' ELSE checks END,
     checks_detail = CASE WHEN sqlc.arg(reset_checks)::boolean THEN '{}'::jsonb ELSE checks_detail END,
     checks_updated_at = CASE WHEN sqlc.arg(reset_checks)::boolean THEN NULL ELSE checks_updated_at END,
@@ -190,6 +214,15 @@ LEFT JOIN git_identities gi ON gi.org_id = l.org_id AND gi.integration_id = l.in
 LEFT JOIN users u ON u.id = gi.user_id AND u.deactivated_at IS NULL
 WHERE l.org_id = $1 AND l.issue_id = $2
 ORDER BY l.created_at, l.id;
+
+-- One link of an issue for the diff route (LAUN-333, decisions-T55). The caller
+-- resolved the issue under the team scope first; the link must belong to it.
+-- name: GetIssueMRLink :one
+-- scope: resolved
+SELECT l.id, l.integration_id, g.provider, l.repo_key, l.repo_path, l.number, l.url, l.head_sha
+FROM mr_links l
+JOIN git_integrations g ON g.org_id = l.org_id AND g.id = l.integration_id
+WHERE l.org_id = $1 AND l.issue_id = $2 AND l.id = $3;
 
 -- The dedupe-key store keeps 30 days (decisions-T17 #8). Install-level
 -- housekeeping: not per org, so no org filter and no event.

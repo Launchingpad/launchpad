@@ -157,3 +157,18 @@ func TestLoadZone(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// LAUN-268: the cooldown moves the next start whole local days past the end,
+// at the cadence's time, across a DST change; none leaves the chain contiguous.
+func TestCadence_NextStart(t *testing.T) {
+	c := orbit(t)
+	end := utc("2026-10-24T23:00:00Z") // Sunday 25 Oct 00:00 BST, the day the clocks go back
+	if got := c.NextStart(end); !got.Equal(end) {
+		t.Fatalf("no cooldown: %s, want the end itself", got)
+	}
+	c.CooldownDays = 3
+	// 28 Oct 00:00 GMT is 00:00Z (the clocks changed on the 25th).
+	if got, want := c.NextStart(end), utc("2026-10-28T00:00:00Z"); !got.Equal(want) {
+		t.Fatalf("3 days: %s, want %s", got, want)
+	}
+}

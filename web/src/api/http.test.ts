@@ -60,7 +60,8 @@ describe('secure fetch (CSRF)', () => {
     await a.secure(req('POST', '/api/v1/signups'));
     await a.secure(req('POST', '/api/v1/signups/confirm'));
     await a.secure(req('POST', '/api/v1/invites/accept'));
-    expect(a.fetchImpl).toHaveBeenCalledTimes(3);
+    await a.secure(req('POST', '/api/v1/email-change/old-address')); // LAUN-298: the old-address link
+    expect(a.fetchImpl).toHaveBeenCalledTimes(4);
     for (const path of [
       '/api/v1/orgs/orbit/signups/unconfirmed',
       '/api/v1/orgs/orbit/signups/x/approve',

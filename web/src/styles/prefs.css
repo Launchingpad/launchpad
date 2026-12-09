@@ -1,0 +1,45 @@
+/* LAUN-297 (decisions-T65-account-preferences.md): display preferences. Every rule needs an attribute on <html>
+   that only a changed preference sets, so the default look is byte for byte the old cascade. */
+
+/* Font size: the body text (--body-size is the Paper and Terminal size; Linear is 14px). */
+:root[data-font-size='small'] body {
+  font-size: calc(var(--body-size, 14px) - 1px);
+}
+:root[data-font-size='large'] body {
+  font-size: calc(var(--body-size, 14px) + 2px);
+}
+
+/* Underline links: inline prose links only (the rule of LAUN-60: a row, card or nav link never underlines). */
+:root[data-underline-links] :is(a:not([class]), a.textLink) {
+  text-decoration: underline;
+}
+
+/* Pointer cursor: every clickable control and row. */
+:root[data-pointer]
+  :is(
+    button,
+    summary,
+    select,
+    [role='button'],
+    [role='tab'],
+    [role='menuitem'],
+    [role='option'],
+    [role='row'][tabindex],
+    label[for],
+    input[type='checkbox'],
+    input[type='radio']
+  ):not(:disabled, [aria-disabled='true']) {
+  cursor: pointer;
+}
+
+/* Compact density (LAUN-354, decisions-T115 #5): shorter list rows. Only the height changes: no colour, so every
+   theme variant keeps its contrast. The state/date columns that Terminal widens stay as they are. */
+:root[data-density='compact'] {
+  --row-min: 28px;
+}
+/* A touch screen keeps the 36px row: a finger needs the target. */
+@media (pointer: coarse) {
+  :root[data-density='compact'] {
+    --row-min: 36px;
+  }
+}

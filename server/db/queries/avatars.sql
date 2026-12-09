@@ -4,7 +4,8 @@ SELECT avatar_key, avatar_content_type, avatar_version FROM orgs WHERE id = $1;
 
 -- name: LockOrgAvatar :one
 -- scope: none
-SELECT avatar_key, avatar_content_type, avatar_version FROM orgs WHERE id = $1 FOR UPDATE;
+-- FOR NO KEY UPDATE for the same reason as LockOrg (LAUN-193).
+SELECT avatar_key, avatar_content_type, avatar_version FROM orgs WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: SetOrgAvatar :exec
 -- scope: none

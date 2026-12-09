@@ -15,14 +15,17 @@ import { ColumnGlyph } from './ColumnGlyph';
 import type { GroupKey } from './filters';
 import { priorityLabel as priorityName } from '../../lib/priority';
 import { isCoarsePointer, modKeyName } from '../../lib/platform';
-import { shortDate } from '../../lib/time';
-import { Avatar } from '../../ui/Avatar';
-import { IconPlus, PriorityIcon } from '../../ui/Icons';
+import { relativeTime, shortDate, useDisplayFormats } from '../../lib/time';
+import { PersonAvatar } from '../../ui/PersonName';
+import { IconPlus, PriorityIcon, StatusIcon } from '../../ui/Icons';
 import { LabelPill } from '../../ui/LabelPill';
 import { useBoardDrag, type DropRequest } from './boardDrag';
 import { onCardClick, onCardLinkClick } from './cardLink';
 import { useScrollRestore } from '../../lib/backNav';
+import { CardCopyMenu } from './CardCopyMenu';
 import { ProjectChip } from './ProjectChip';
+import { Points } from './Points';
+import { DEFAULT_CARD_PROPS, cycleLabel, type CycleNames, type DisplayProp } from './displayOptions';
 import styles from './issues.module.css';
 import { useDragScroll } from './useDragScroll';
 
@@ -40,8 +43,12 @@ const BoardCard = memo(function BoardCard({
   onToggle,
   onPress,
   dragOn,
+  show,
+  cycles,
 }: {
   issue: Issue;
+  cycles?: CycleNames;
+  show: readonly DisplayProp[];
   dragOn: boolean;
   org: string;
   focused: boolean;
@@ -51,6 +58,8 @@ const BoardCard = memo(function BoardCard({
   onToggle: (id: string) => void;
   onPress: (e: ReactPointerEvent<HTMLElement>, issue: Issue) => void;
 }) {
+  const on = (p: DisplayProp) => show.includes(p);
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   return (
     <li
       data-issue-id={i.id}
@@ -71,9 +80,15 @@ const BoardCard = memo(function BoardCard({
           onChange={() => onToggle(i.id)}
           aria-label={`Select ${i.identifier}`}
         />
-        <span className={styles.ident}>{i.identifier}</span>
+        {on('id') && <span className={styles.ident}>{i.identifier}</span>}
         <span className={styles.spacer} />
-        {i.assignee && <Avatar name={i.assignee.name} username={i.assignee.username} />}
+        <CardCopyMenu org={org} identifier={i.identifier} />
+        {on('delegate') && i.delegate && (
+          <span title={`Delegate: ${i.delegate.name}`}>
+            <PersonAvatar person={i.delegate} />
+          </span>
+        )}
+        {on('assignee') && i.assignee && <PersonAvatar person={i.assignee} handle />}
       </div>
       <Link
         to={`/${org}/issue/${i.identifier}`}
@@ -84,21 +99,45 @@ const BoardCard = memo(function BoardCard({
         <span className={styles.titleText}>{i.title}</span>
       </Link>
       <div className={styles.cardMeta}>
-        <PriorityIcon priority={i.priority} />
-        <span className="sr-only">{i.priorityLabel}</span>
-        <ProjectChip
-          org={org}
-          projectId={i.projectId}
-          selecting={selecting}
-          onToggle={() => onToggle(i.id)}
-        />
-        {i.labels.slice(0, 2).map((l) => (
-          <LabelPill key={l.id} label={l} />
-        ))}
+        {on('priority') && (
+          <>
+            <PriorityIcon priority={i.priority} />
+            <span className="sr-only">{i.priorityLabel}</span>
+          </>
+        )}
+        {on('status') && (
+          <>
+            <StatusIcon type={i.state.type} color={i.state.color} name={i.state.name} />
+            <span className="sr-only">{i.state.name}</span>
+          </>
+        )}
+        {on('project') && (
+          <ProjectChip
+            org={org}
+            projectId={i.projectId}
+            selecting={selecting}
+            onToggle={() => onToggle(i.id)}
+          />
+        )}
+        {on('labels') && i.labels.slice(0, 2).map((l) => <LabelPill key={l.id} label={l} />)}
+        {on('dueDate') && i.dueDate && <span className={styles.rowExtra}>Due {shortDate(i.dueDate)}</span>}
+        {on('estimate') && i.estimate !== null && <span className={styles.rowExtra}>{i.estimate} pts</span>}
+        {on('cycle') && i.cycleId && (
+          <span className={styles.rowExtra} data-prop="cycle">
+            {cycleLabel(i, cycles)}
+          </span>
+        )}
       </div>
-      <time className={styles.cardDate} dateTime={i.createdAt}>
-        Created {shortDate(i.createdAt)}
-      </time>
+      {on('created') && (
+        <time className={styles.cardStamp} dateTime={i.createdAt}>
+          Created {shortDate(i.createdAt)}
+        </time>
+      )}
+      {on('updated') && (
+        <time className={styles.cardStamp} dateTime={i.updatedAt}>
+          Updated {relativeTime(i.updatedAt)}
+        </time>
+      )}
     </li>
   );
 });
@@ -133,7 +172,7 @@ function ColumnCheck({
 
 /** The scrolling card list of one column. Back puts its inner scroll back (LAUN-90). */
 function ColumnCards({ name, pending, children }: { name: string; pending: boolean; children: ReactNode }) {
-  const ref = useScrollRestore<HTMLUListElement>(`col:${name}`, undefined, true, () => pending);
+  const ref = useScrollRestore<HTMLUListElement>(name, undefined, true, () => pending);
   return (
     <ul ref={ref} className={styles.cards} data-cards="">
       {children}
@@ -160,6 +199,11 @@ export function BoardView({
   sortName,
   priorityDrop = false,
   onDropValue,
+  show = DEFAULT_CARD_PROPS,
+  cycles,
+  lane = false,
+  scrollKey,
+  boardLabel,
 }: {
   columns: Group[];
   org: string;
@@ -207,6 +251,16 @@ export function BoardView({
   priorityDrop?: boolean;
   /** LAUN-171: cards were dropped on a column that is not a state; `priority` is set too with Ctrl or Command. */
   onDropValue?: (issues: Issue[], column: Group, priority?: number) => void;
+  /** LAUN-289: the properties a card shows. */
+  show?: readonly DisplayProp[];
+  /** LAUN-401: the cycle names for the Cycle property. */
+  cycles?: CycleNames;
+  /** LAUN-401: this board is one swimlane: its column heads are h3 and a same-column drop says so. */
+  lane?: boolean;
+  /** LAUN-401: with lanes, a key that tells the lanes apart: each lane saves its own scroll for Back. Absent: the keys are as before. */
+  scrollKey?: string;
+  /** LAUN-401: the name of the board group (a lane says its own name). */
+  boardLabel?: string;
 }) {
   const boardRef = useRef<HTMLDivElement>(null);
   const latest = useRef({ columns, selected });
@@ -214,7 +268,7 @@ export function BoardView({
   const [live, setLive] = useState('');
   const [dragging, setDragging] = useState(false);
   // LAUN-89: Back puts the sideways scroll back. The board loads its own pages (LAUN-90): wait while some are due.
-  useScrollRestore('board', boardRef, true, () => !!loadingMore);
+  useScrollRestore(scrollKey ? `board|${scrollKey}` : 'board', boardRef, true, () => !!loadingMore);
   useDragScroll(boardRef, styles.dragScrolling!); // LAUN-55: drag on empty space scrolls sideways
   const drag = useBoardDrag({
     getBoard: () => boardRef.current,
@@ -290,9 +344,11 @@ export function BoardView({
     isIn: (i, key) => groupKeyOf(kind, i) === key,
     alsoPriority: () => priorityDrop,
     sameColumnSay: (n) =>
-      kind === 'state'
-        ? `Reordering inside ${n} needs the Manual sort`
-        : `Reordering inside ${n} is not saved`,
+      lane
+        ? 'Reordering inside a swimlane is not available'
+        : kind === 'state'
+          ? `Reordering inside ${n} needs the Manual sort`
+          : `Reordering inside ${n} is not saved`,
     onActive: setDragging,
   });
   // Pressing a selected card holds the whole selection (LAUN-61), in board order.
@@ -309,8 +365,15 @@ export function BoardView({
   // New data while a drag is on (an event, a refetch): measure again. The drop's own update: done.
   useLayoutEffect(() => drag.columnsChanged(), [drag, columns]);
 
+  const Head = lane ? 'h3' : 'h2';
   return (
-    <div ref={boardRef} className={styles.board} data-hscroll="" role="group" aria-label="Board">
+    <div
+      ref={boardRef}
+      className={styles.board}
+      data-hscroll=""
+      role="group"
+      aria-label={boardLabel ?? 'Board'}
+    >
       {columns.map((c) => (
         <section
           key={c.key}
@@ -319,7 +382,7 @@ export function BoardView({
           data-column={c.key}
           data-name={c.name}
         >
-          <h2 className={styles.colHead}>
+          <Head className={styles.colHead}>
             {onToggleColumn && c.issues.length > 0 && (
               <ColumnCheck
                 name={c.name}
@@ -329,8 +392,9 @@ export function BoardView({
               />
             )}
             <ColumnGlyph group={c} /> {c.name} <span className={styles.count}>{c.issues.length}</span>
-          </h2>
-          <ColumnCards name={c.key} pending={!!loadingMore}>
+            <Points issues={c.issues} />
+          </Head>
+          <ColumnCards name={`col:${scrollKey ? `${scrollKey}|` : ''}${c.key}`} pending={!!loadingMore}>
             {c.issues.map((i) => (
               <BoardCard
                 key={i.id}
@@ -343,11 +407,13 @@ export function BoardView({
                 onToggle={onToggle}
                 onPress={onPress}
                 dragOn={dragOn}
+                show={show}
+                cycles={cycles}
               />
             ))}
             {/* The gray placeholder: shown by boardDrag.ts in the gap while a card is dragged. */}
             {/* Only a state column saves a place (LAUN-171): the other kinds draw no gap. */}
-            {kind === 'state' && (
+            {kind === 'state' && dragOn && (
               <li className={styles.dropGap} data-gap="" role="presentation" aria-hidden="true" />
             )}
           </ColumnCards>

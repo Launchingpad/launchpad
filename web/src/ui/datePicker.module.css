@@ -1,0 +1,117 @@
+/* The date picker (LAUN-353, decisions-T96). Colour tokens only, so every theme variant is covered. */
+.field {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+}
+.field > input {
+  flex: 1;
+  min-width: 0;
+}
+.toggle {
+  flex: none;
+}
+.inline {
+  margin-top: 6px;
+}
+.grid {
+  display: grid;
+  gap: 4px;
+  padding: 4px;
+  width: 100%;
+  min-width: 224px;
+}
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.title {
+  font-weight: 600;
+  font-size: 13px;
+  text-align: center;
+  flex: 1;
+}
+.nav {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+  line-height: 1;
+}
+.nav:hover {
+  background: var(--surface-hover);
+}
+.row {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+.dow {
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 2px 0;
+}
+.day {
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.day:hover {
+  background: var(--surface-hover);
+}
+.outside {
+  color: var(--muted);
+}
+.today {
+  border-color: var(--border-strong);
+  font-weight: 600;
+}
+.day[aria-selected='true'] {
+  background: var(--accent-solid);
+  color: var(--on-accent);
+}
+.day[aria-disabled='true'] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+}
+.day.marked {
+  position: relative;
+  box-shadow: inset 0 -3px 0 var(--accent-solid);
+}
+.day.marked[aria-selected='true'] {
+  box-shadow: inset 0 -3px 0 var(--on-accent);
+}
+.time {
+  flex: none;
+  width: 7.5rem;
+}
+.dtfield {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+.dtfield > [data-date-field] {
+  flex: 1 1 11rem;
+  min-width: 0;
+}

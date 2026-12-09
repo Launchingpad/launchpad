@@ -470,6 +470,16 @@ deploy/deploy.sh --mint-token --org acme --user claude --name mcp \
   --scopes read,write --expires-days 90
 ```
 
+To limit the token to some teams, add `--teams ORB,WEB` (team keys). The token
+then sees only those teams, and only those its owner sees; it cannot have the
+`admin` scope, and its teams cannot be changed later
+(`docs/internal/decisions-T67-token-teams.md`):
+
+```bash
+deploy/deploy.sh --mint-token --org acme --user claude --name mcp-orb \
+  --scopes read,write --expires-days 90 --teams ORB
+```
+
 The command runs `server mint-token` in the app container. It prints the
 secret ONE time, alone on one line. Copy it into your password manager at
 once. The server keeps only a hash of it and never writes it to a log. The
@@ -982,6 +992,10 @@ checked on a live host: `docs/internal/decisions-T17-git-connections-import.md`,
 
 - **Which host:** `https://bitbucket.org` is Bitbucket Cloud (API `api.bitbucket.org/2.0`).
   Any other base URL is Bitbucket Data Center (REST `/rest/api/1.0` under that URL).
+- **Base URL host (all providers):** a change request URL is kept only when its host equals the host of the
+  connection's base URL (LAUN-243). If the git host sends URLs on another web host (a GitLab `external_url`
+  that differs from an internal base URL, Bitbucket Data Center behind a different public host), the change
+  request is kept without a URL and the log shows `url_host_mismatch`. Set the base URL to the host people use in the browser.
 - **Tokens:** Bearer tokens only: a repository access token (Cloud) or an HTTP access
   token (Data Center). An app password needs a user name, so it is not supported.
   Cloud: `Webhooks: read and write`, `Repositories: read`, `Pull requests: read`. Data
@@ -1054,6 +1068,26 @@ The production compose file (`deploy/docker-compose.yml`) sets it to
 `https://$WEB_HOST`; the dev compose defaults to
 `http://localhost:8090`. The footer and the `List-Unsubscribe` header use
 `PUBLIC_BASE_URL` with a trailing slash trimmed: it must be the address people open in a browser.
+
+### Digest and quiet hours (LAUN-295)
+
+A person can choose an hourly or daily email digest and quiet hours in Settings,
+Notifications (rules: `docs/internal/decisions-T97-email-digest-quiet-hours.md`).
+There is nothing to configure. For the operator:
+
+- A held row stays `pending` with a later `next_attempt_at` and `hold_until`
+  (the digest slot or the end of the quiet window). It is not an error and not
+  a dead letter. A row expires 24 hours after the later of its creation and
+  `hold_until`.
+- A digest is one mail for many rows: all its rows share one `batch_id` and
+  count as ONE mail for the rate cap. It lists at most 50 items. It never holds
+  a comment excerpt.
+- Rows that the person already read or archived in the inbox are `skipped` with
+  `skip_reason = 'read'`. A digest with nothing left is not sent.
+- Quiet hours also defer push and personal webhook rows (`next_attempt_at`
+  moves; no attempt counts). Chat services are not held.
+- The sender log line adds `digests` and `held` counts. It never logs an
+  address, a title or a token.
 
 ### What the sender does to a mail
 
@@ -1181,10 +1215,79 @@ row, a mail or access to the routes (they answer `403`).
 - The consumer does not stop. To stop only the email, use provider `none`.
 
 
-## Chat services (Slack, Discord, Fluxer, custom)
+## Search indexes (the update that adds full-text search)
+
+The update adds four GIN indexes (`issues_search_idx`, `projects_search_idx`,
+`documents_search_idx`, `comments_search_idx`, migration 0178). They hold
+derived data only. The migration builds them with a plain
+`CREATE INDEX IF NOT EXISTS` when the app starts.
+
+- **What waits.** A plain build takes a `SHARE` lock on the table. Writes to
+  `issues`, `comments`, `projects` and `documents` wait until their index is
+  built. Reads go on. The app does not accept requests until the migration
+  ends (migrate on boot), so people see the app as down, not slow.
+- **How long.** The index is about 30 to 60 percent of the size of the indexed
+  text (titles, descriptions, content, comment bodies). Rough numbers: a few
+  seconds for tens of thousands of rows; a few minutes for a million comments.
+- **Healthcheck.** The `app` service has a healthcheck every 5 s with 30
+  retries and no `start_period` (`deploy/docker-compose.yml`), and
+  `deploy.sh` waits 180 s for it (`wait_healthy app 180`). A migration longer
+  than about 2.5 to 3 minutes can make `deploy.sh` stop waiting and report the
+  app unhealthy while the migration still runs. On a big install, build the
+  indexes first (below) so the migration finds them and ends at once.
+- **`statement_timeout`.** A `statement_timeout` in `DATABASE_URL` (or set on
+  the database role) can cancel the build. Remove it for the update, or run the
+  statements below in a session that sets `SET statement_timeout = 0`.
+
+### Build them first, without blocking writes
+
+Run these four statements one at a time, outside a transaction (for example
+`psql` with the app's database URL), BEFORE the update. The names and
+expressions must be exactly these, byte for byte, because the migration skips
+an index of the same name (`IF NOT EXISTS`) and a query only uses an index
+whose expression is the same text:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS issues_search_idx ON issues USING gin ((
+    setweight(to_tsvector('english'::regconfig, left(title, 200000)), 'A') ||
+    setweight(to_tsvector('english'::regconfig, left(coalesce(description, ''), 200000)), 'B')));
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS projects_search_idx ON projects USING gin ((
+    setweight(to_tsvector('english'::regconfig, left(name, 200000)), 'A') ||
+    setweight(to_tsvector('english'::regconfig, left(coalesce(description, '') || ' ' || coalesce(content, ''), 200000)), 'B')));
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS documents_search_idx ON documents USING gin ((
+    setweight(to_tsvector('english'::regconfig, left(title, 200000)), 'A') ||
+    setweight(to_tsvector('english'::regconfig, left(coalesce(content, ''), 200000)), 'B')));
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS comments_search_idx ON comments USING gin (
+    to_tsvector('english'::regconfig, left(body, 200000)));
+```
+
+Two traps:
+
+- A `CONCURRENTLY` build that fails or is cancelled leaves an INVALID index.
+  The migration then skips it (the name exists) and search is slow or wrong.
+  Check, drop and retry:
+
+  ```sql
+  SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;
+  DROP INDEX <name from the list>;   -- then run its CREATE INDEX CONCURRENTLY again
+  ```
+
+- An index with a different expression is silently unused: the search still
+  works, but it scans the table. Copy the text above (or from
+  `server/db/migrations/0178_search_indexes.up.sql`).
+
+Nothing else changes: no new service, no extension, no new setting. The move
+bundle does not carry the indexes. The query text of a search is not logged.
+The CapRover template (`docs/caprover.md`) has no tested update steps yet; the
+same advice applies there: build the indexes first on a big install.
+
+## Chat services (Slack, Discord, Fluxer, Teams, custom)
 
 An org admin can add up to 10 chat services in Settings, Chat services: Slack
-Incoming Webhooks, Discord webhooks, Fluxer webhooks and custom webhooks. Each posts the chosen event kinds (assigned, mentions,
+Incoming Webhooks, Discord webhooks, Fluxer webhooks, Microsoft Teams (Workflows) webhooks and custom webhooks. Each posts the chosen event kinds (assigned, mentions,
 comments, state changes, new issues, project updates due) to one channel. Rules
 and every limit: `docs/internal/decisions-T36-chat-services.md` (and
 `decisions-T33-slack-channel.md` for the post content and the sender). A service
@@ -1200,7 +1303,7 @@ same `SETTINGS_ENCRYPTION_KEY` as before.
   shown again) and **`PUBLIC_BASE_URL`** (every post is a link). Without the key
   the page cannot store a URL; without the base URL no post is sent.
 - **Outbound:** Slack posts go to `hooks.slack.com` and Discord posts to
-  `discord.com` or `discordapp.com`; a Fluxer or custom service posts to the https host the
+  `discord.com` or `discordapp.com`; a Teams service posts to a host that ends in `.logic.azure.com`, `.api.powerplatform.com` or `.webhook.office.com`; a Fluxer or custom service posts to the https host the
   admin typed. All go through the same dial guard as the git hosts (public
   addresses only, no redirect, no proxy). Make sure the server can reach them on
   port 443. No setting opens a private range, so a Fluxer or custom webhook on your own
@@ -1217,6 +1320,27 @@ same `SETTINGS_ENCRYPTION_KEY` as before.
   service as a fixed word (for example the webhook was deleted: replace it).
   `Send test` checks the saved webhook. A changed `SETTINGS_ENCRYPTION_KEY` makes
   the stored URLs unreadable: enter them again.
+
+## Outbound webhooks (signed event delivery)
+
+An org admin can add up to 10 webhooks in Settings, Webhooks (or with `POST /api/v1/orgs/{org}/webhooks`).
+Each sends the change-feed events of ONE team, for the resource types the admin ticks (issues, comments,
+relations, attachments, reactions, projects, project updates, milestones, documents, cycles), as a signed
+`POST` with a JSON body to a public `https` URL. Rules and every limit:
+`docs/internal/decisions-T90-outbound-webhooks.md`. Nothing to deploy: a dispatcher and a sender start in the
+API process. **Needs `SETTINGS_ENCRYPTION_KEY`** (the URL and the signing secret are stored sealed). The
+migration is 0181.
+
+- **Outbound:** the same dial guard as chat and the git hosts (public addresses only, no redirect, no proxy).
+  The server must reach the receiver on its port. A receiver on your own network is refused.
+- **The format** (body, headers, how a receiver verifies the signature, the retry rules and the limits) is
+  in one place: [`features.md`, Webhooks](features.md#webhooks-signed-event-delivery). It is not repeated here.
+- **The secret** is shown once, when the webhook is made and when it is rotated.
+- **If deliveries stop:** Settings, Webhooks shows the last status and the delivery log (state, status code,
+  attempts; never a body). `Send test` posts one signed `ping`. A changed `SETTINGS_ENCRYPTION_KEY` makes the
+  stored URL and secret unreadable: enter the URL again and rotate the secret.
+- **Move to another server:** webhooks travel (re-sealed) but come in switched off, so two servers never deliver
+  the same event; switch them on after the cutover.
 
 ## Web Linear import
 The Linear import runs from the web app (admin only). Its exports (ticket text
@@ -1266,6 +1390,55 @@ matches `^[A-Za-z0-9._-]{1,64}$`; the web wizard does not offer this).
 The same rules hold on both paths: import while cycles are off, then turn
 cycles on; a second run with the same export changes nothing; edits made to
 imported rows are lost by a re-run.
+
+## Audit log
+
+Settings, Audit log (org admins only) lists who did what in an org, newest
+first, with filters for person, action and date. The API is
+`GET /api/v1/orgs/{org}/audit-log`; platform admins read the install-level
+rows (platform admins, platform settings, move, backup changes) at
+`GET /api/v1/platform/audit-log`. Rules: `docs/internal/decisions-T89-audit-log.md`.
+
+- **What is in it.** Sign-ins, session and token changes, agents, invites,
+  sign-ups, member removal, and (from the change feed) team, org, chat, push,
+  guidance, git handle and team access changes. A row has ids and fixed words
+  only: no secret, no name you typed, no IP address and no User-Agent.
+- **What is not.** Failed sign-ins, token use and issue and project work.
+- **Host commands.** `server mint-token` and `server grant-platform-admin`
+  write a row with no person (the operator has host access, no account) and
+  the word `cli`. The purge of unconfirmed sign-ups writes one row with a size
+  word (a few, many), never the count.
+- **CSV.** Settings, Audit log, "Download CSV" gives the rows of the current
+  filters (the newest 10000) as a file. Platform admins read the install rows
+  in Settings, Platform audit log.
+- **Retention.** 365 days by default, 30 to 3650 days per org (Settings, Audit
+  log). A longer time applies at once. A SHORTER time takes effect after 7
+  days, and until then the old value stays in force; a person can set the old
+  value again to cancel it. A job (hourly) deletes the rows past the time in
+  force.
+- **Nobody edits it.** There is no route to change or delete a row, and the
+  database refuses it (a trigger). An operator with database access can still
+  change it: keep the offsite backups (see Backup and restore) and the server
+  log lines (`audit: ...`), which hold the same facts for the time you keep
+  them.
+- **Move.** The org's rows travel with a move export; the install-level rows
+  stay on the old server.
+
+## Cycle calendar feed
+
+A member can subscribe a calendar app to the current and upcoming cycles of
+their teams (**Settings**, **Calendar**). The feed URL
+`{PUBLIC_BASE_URL}/api/v1/calendar/{token}.ics` holds a secret: anyone with the
+URL can read those cycle names and dates until the member makes a new URL or
+turns the feed off. Rules: `docs/internal/decisions-T77-cycle-calendar-feed.md`.
+
+- The app never logs the token (the log shows `/api/v1/calendar/{token}`). The
+  production nginx and the CapRover file have no access log for this path.
+- An outer proxy that you run may log request paths. Turn the access log off
+  for `/api/v1/calendar/`, as you do for `/api/v1/platform/move/export`.
+- `PUBLIC_BASE_URL` must be set, or the Calendar page shows a link with no host.
+- A server move does not carry the feeds. Each member makes a new URL on the
+  new server.
 
 ## Smoke test
 
@@ -1534,8 +1707,30 @@ keep the data), do these steps first, in this order:
 After a roll-forward, the members are `all`: an admin sets the restricted
 members again with the setter (or the members page, once it has the control).
 
+A token can also be limited to teams (migration `0164`, LAUN-300,
+`decisions-T67-token-teams.md`). An image older than that reads such a token as
+a token with no limit, so its reach would grow. The `0164` down migration
+(`cmd/migrate down`) refuses to run while a live limited token exists and
+changes nothing. Before an older image runs on the same database, revoke them
+(the owner of each can be given a new, unlimited token by hand after the
+roll-forward is done):
+
+```bash
+$DC exec -T postgres psql -X -U devops -d devops -v ON_ERROR_STOP=1 -c \
+  "UPDATE api_tokens SET revoked_at = now() WHERE team_limited AND revoked_at IS NULL"
+```
+
 ## Backup and restore
 
+- **Description history is included.** A dump holds the earlier versions of
+  every issue description, including text a person removed later (a pasted
+  secret, for example). A dump made before a purge still holds that text until
+  `BACKUP_KEEP_DAYS` removes it. Purge the history first (an admin can clear
+  one issue in the history dialog, or call `POST
+  /orgs/{org}/description-history/purge` for a date or a team), then rotate the
+  dumps if the text must leave them too. Rules:
+  [`internal/decisions-T111-description-history-purge.md`](internal/decisions-T111-description-history-purge.md).
+- **Document history:** a document keeps earlier versions of its title and text. Deleting text from a document does not purge it from the history, and the dumps copy the history with the documents. `DELETE /documents/{document}/versions` (admin scope) is the only purge. See `internal/decisions-T117-document-history.md`.
 - **Database:** the `backup` service runs `pg_dump -Fc` every day at
   `BACKUP_AT_UTC` (default 03:15 UTC) into the `<project>_backups` volume
   as `devops-<UTC time>.dump` (mode 0600). It writes a `.partial` file,
@@ -1854,6 +2049,11 @@ version and the dump age. `make restore-test` runs the same path against a fake 
 Move a whole install (database and attachment files) to a new, empty server
 with one encrypted file. It is not a backup: it is a way to change hosts.
 Rules: [`internal/decisions-T46-move-server.md`](internal/decisions-T46-move-server.md).
+
+The bundle includes the description history of every issue, with text a
+person removed later. Purge it before you export if that text must not move
+(see "Backup and restore").
+The move file copies the version history of every document too. Deleting text from a document does not purge it from that history; `DELETE /documents/{document}/versions` (admin scope) does.
 
 **Before you start**
 

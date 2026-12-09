@@ -1,3 +1,4 @@
+import userEvent from '@testing-library/user-event';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { fileMarkdown } from './useIssueFileDrop';
@@ -228,5 +229,18 @@ describe('overlay hardening and markdown names', () => {
     expect(fileMarkdown(f('x.png', 'image/png'), '/u')).toBe('![x.png](/u)');
     expect(fileMarkdown(f('[]`'), '/u')).toBe('[file](/u)');
     expect(fileMarkdown(f('  ', 'image/png'), '/u')).toBe('![file](/u)');
+  });
+});
+
+describe('comment draft (LAUN-266)', () => {
+  it('keeps an unsent comment per issue and restores it', async () => {
+    setup();
+    const user = userEvent.setup();
+    const first = renderApp('/orbit/issue/ORB-1');
+    const box = await screen.findByLabelText('Leave a comment');
+    await user.type(box, 'Not sent yet');
+    first.unmount();
+    renderApp('/orbit/issue/ORB-1');
+    expect(await screen.findByLabelText('Leave a comment')).toHaveValue('Not sent yet');
   });
 });

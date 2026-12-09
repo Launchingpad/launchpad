@@ -1,12 +1,17 @@
 import { useState } from 'react';
 import { ApiError } from '../../api/errors';
-import { useSetTeamCycles } from '../../api/queries';
+import { useSetCycleMeasure, useSetCyclePlanning, useSetTeamCycles } from '../../api/queries';
 import type { Team } from '../../api/types';
 import { Dialog } from '../../ui/Dialog';
 import ui from '../../styles/ui.module.css';
 import styles from './settings.module.css';
 import dialogStyles from './cyclesDialog.module.css';
 import { SettingsToggle } from './SettingsParts';
+import { CycleOptionsDialog } from './TeamCycleOptions';
+
+const ESTIMATES = [1, 2, 3, 5, 8];
+const LATE_HOURS = [6, 12, 24, 48, 72];
+const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 /** The words for a failed switch. The server is the judge; the text says what to do next. */
 export function cyclesErrorText(err: unknown, enabling: boolean): string {
@@ -30,14 +35,20 @@ export function cyclesErrorText(err: unknown, enabling: boolean): string {
 export function TeamCyclesControl({
   team,
   canEdit,
+  options = false,
   onError,
 }: {
   team: Team;
   canEdit: boolean;
+  /** Show the Options button (LAUN-268): the teams page does, the import step does not. */
+  options?: boolean;
   onError: (message: string | null) => void;
 }) {
   const set = useSetTeamCycles();
+  const measure = useSetCycleMeasure();
+  const planning = useSetCyclePlanning();
   const [confirming, setConfirming] = useState(false);
+  const [editing, setEditing] = useState(false);
   const on = team.cyclesEnabled;
 
   function apply(enabled: boolean) {
@@ -45,6 +56,16 @@ export function TeamCyclesControl({
     set.mutate(
       { team: team.key, enabled },
       { onError: (e) => onError(`${team.key}: ${cyclesErrorText(e, enabled)}`) },
+    );
+  }
+
+  function save(body: Omit<Parameters<typeof planning.mutate>[0], 'team'>) {
+    // Not disabled while saving (a disabled control drops keyboard focus): a change made now is ignored.
+    if (planning.isPending) return;
+    onError(null);
+    planning.mutate(
+      { team: team.key, ...body },
+      { onError: () => onError(`${team.key}: Could not save the cycle planning setting. Try again.`) },
     );
   }
 
@@ -59,7 +80,110 @@ export function TeamCyclesControl({
           onChange={(next) => (next ? setConfirming(true) : apply(false))}
         />
         <span aria-hidden="true">{on ? 'On' : 'Off'}</span>
+        {on && (
+          <label className={ui.hint}>
+            Graph unit{' '}
+            <select
+              className={ui.select}
+              aria-label={`Cycle graph unit for ${team.key}`}
+              value={team.cycleMeasure}
+              disabled={measure.isPending}
+              onChange={(e) =>
+                measure.mutate(
+                  { team: team.key, cycleMeasure: e.target.value as Team['cycleMeasure'] },
+                  { onError: () => onError(`${team.key}: Could not save the graph unit. Try again.`) },
+                )
+              }
+            >
+              <option value="issues">By issues</option>
+              <option value="points">By points</option>
+            </select>
+          </label>
+        )}
+        {on && canEdit && (
+          <span className={ui.hint}>Points fall back to issues while a cycle has no estimates.</span>
+        )}
+        {on && (
+          <fieldset className={styles.planning} aria-busy={planning.isPending}>
+            <legend className={ui.hint}>Cycle planning for {team.key}</legend>
+            <label className={ui.hint}>
+              Estimate for unestimated issues{' '}
+              <select
+                className={ui.select}
+                aria-label={`Default estimate for ${team.key}`}
+                value={team.defaultEstimate === null ? '' : String(team.defaultEstimate)}
+                onChange={(e) =>
+                  save({ defaultEstimate: e.target.value === '' ? null : Number(e.target.value) })
+                }
+              >
+                <option value="">None (0 points)</option>
+                {[
+                  ...new Set([
+                    ...ESTIMATES,
+                    ...(team.defaultEstimate === null ? [] : [team.defaultEstimate]),
+                  ]),
+                ]
+                  .sort((a, b) => a - b)
+                  .map((n) => (
+                    <option key={n} value={n}>
+                      {n} {n === 1 ? 'point' : 'points'}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <label className={ui.hint}>
+              Count late completions{' '}
+              <select
+                className={ui.select}
+                aria-label={`Late completions for ${team.key}`}
+                value={String(team.cycleLateHours)}
+                onChange={(e) => save({ cycleLateHours: Number(e.target.value) })}
+              >
+                <option value="0">Off</option>
+                {[...new Set([...LATE_HOURS, team.cycleLateHours].filter((h) => h > 0))]
+                  .sort((a, b) => a - b)
+                  .map((h) => (
+                    <option key={h} value={h}>
+                      Within {h} hours of the end
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <span className={ui.hint} role="group" aria-label={`Weekend days for ${team.key}`}>
+              Weekend:{' '}
+              {WEEKDAYS.map((name, day) => (
+                <label key={name} className={styles.dayPick}>
+                  <input
+                    type="checkbox"
+                    aria-label={`${name} is a weekend day for ${team.key}`}
+                    checked={team.cycleWeekendDays.includes(day)}
+                    // The server keeps one working day: the last box stays unticked.
+                    disabled={!team.cycleWeekendDays.includes(day) && team.cycleWeekendDays.length >= 6}
+                    onChange={(e) => {
+                      const next = e.target.checked
+                        ? [...team.cycleWeekendDays, day]
+                        : team.cycleWeekendDays.filter((d) => d !== day);
+                      save({ cycleWeekendDays: next.sort((a, b) => a - b) });
+                    }}
+                  />{' '}
+                  {name.slice(0, 3)}
+                </label>
+              ))}
+            </span>
+          </fieldset>
+        )}
+        {options && (
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.ghost}`}
+            aria-label={`Cycle options for ${team.key}`}
+            onClick={() => setEditing(true)}
+          >
+            Options
+          </button>
+        )}
       </span>
+      {editing && <CycleOptionsDialog team={team} onClose={() => setEditing(false)} />}
       {confirming && (
         <Dialog title={`Turn on cycles for ${team.key}?`} width={460} onClose={() => setConfirming(false)}>
           <div className={dialogStyles.dialogBody}>

@@ -141,7 +141,7 @@ func (s *Service) applyChecks(ctx context.Context, q *dbq.Queries, hook GitHook,
 			marker := ev
 			marker.Number, marker.URL = r.Number, r.Url
 			out = append(out, mrEvent(r.IssueID, Identifier(r.TeamKey, r.IssueNumber), ev.Provider, r.TeamID, r.AssigneeID,
-				mrMarker(marker, repoKey)))
+				mrMarker(marker, repoKey), ""))
 		}
 	}
 	return out, changed, nil

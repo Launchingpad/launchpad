@@ -215,6 +215,79 @@
   font-weight: 600;
   line-height: 1;
 }
+.badgeDot {
+  min-width: 8px;
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border-radius: 50%;
+}
+.search {
+  min-width: 180px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+}
+.display {
+  position: relative;
+}
+.displayPanel {
+  position: absolute;
+  z-index: 5;
+  right: 0;
+  top: calc(100% + 4px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 240px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+}
+.opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.opt select {
+  margin-left: auto;
+}
+.kinds {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 6px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.kinds legend {
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.groupHead {
+  position: sticky;
+  top: 0;
+  margin: 0;
+  padding: 6px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  list-style: none;
+}
+.groupHead h2 {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+}
 .navBadge {
   margin-left: auto;
 }

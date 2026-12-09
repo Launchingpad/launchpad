@@ -12,9 +12,10 @@ import { SettingsCard, SettingsPage } from './SettingsParts';
 import { deviceRemoveText, devicesLoadText, platformLabel } from './pushText';
 import styles from './push.module.css';
 import ui from '../../styles/ui.module.css';
+import { mediumDate, useDisplayFormats } from '../../lib/time';
 
 function when(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return mediumDate(iso);
 }
 
 /**
@@ -22,6 +23,7 @@ function when(iso: string): string {
  * mobile app. The page lists them and removes one. It never shows a token (the server never returns one).
  */
 export function MobileDevicesPage() {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const devices = usePushDevices();
   const remove = useRemovePushDevice();
   const org = useOrgSlug();

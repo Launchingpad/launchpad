@@ -153,7 +153,7 @@ func (sw *sworld) newSender(base string, m notify.Mailer) *notify.Sender {
 func (sw *sworld) run() notify.Result {
 	sw.t.Helper()
 	res := sw.world.run()
-	sw.exec(`UPDATE notification_emails SET created_at = $1 WHERE created_at > $1`, sw.clk.now())
+	sw.exec(`UPDATE notification_emails SET created_at = $1, next_attempt_at = $1 WHERE created_at > $1`, sw.clk.now())
 	return res
 }
 
@@ -632,6 +632,31 @@ func TestSender_PartlyDisabledGroupSendsTheRest(t *testing.T) {
 	m := sw.m.sent()[0]
 	if strings.Contains(m.Text, "assigned this to you") || !strings.Contains(m.Text, "New comment") {
 		t.Fatalf("text:\n%s", m.Text)
+	}
+}
+
+// LAUN-375 (decisions-T127 #1): the mail names the actor as the RECIPIENT's names setting says.
+func TestSender_MailActorFollowsRecipientNameDisplay(t *testing.T) {
+	for _, tc := range []struct{ mode, want, not string }{
+		{"", "Chen", "chen assigned"},
+		{"full", "Chen", "chen assigned"},
+		{"username", "chen assigned this to you", "Chen assigned"},
+	} {
+		t.Run("mode "+tc.mode, func(t *testing.T) {
+			sw := newSWorld(t)
+			if tc.mode != "" {
+				sw.exec(`INSERT INTO user_preferences (user_id, name_display) SELECT id, '` + tc.mode + `' FROM users WHERE username = 'alice'`)
+			}
+			sw.createIssue("chen", tracker.CreateIssueInput{Title: "Names", Assignee: "alice"})
+			sw.send()
+			msgs := sw.m.sent()
+			if len(msgs) != 1 {
+				t.Fatalf("mails %d", len(msgs))
+			}
+			if !strings.Contains(msgs[0].Text, tc.want) || strings.Contains(msgs[0].Text, tc.not) {
+				t.Fatalf("mode %q text:\n%s", tc.mode, msgs[0].Text)
+			}
+		})
 	}
 }
 

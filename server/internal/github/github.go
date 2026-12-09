@@ -111,6 +111,11 @@ type PullRequestEvent struct {
 		User      struct {
 			Login string `json:"login"`
 		} `json:"user"`
+		// RequestedReviewers are the people asked for a review (teams are in
+		// requested_teams and are not read). Nil when the payload has no field.
+		RequestedReviewers *[]struct {
+			Login string `json:"login"`
+		} `json:"requested_reviewers"`
 		Head struct {
 			Ref  string    `json:"ref"`
 			SHA  string    `json:"sha"`
@@ -176,6 +181,12 @@ func (e PullRequestEvent) Event() scm.Event {
 		Author: pr.User.Login, Draft: pr.Draft, Fork: e.IsFork(), HeadSHA: pr.Head.SHA,
 		Review: scm.ReviewNone, Checks: scm.ChecksNone,
 	}
+	if pr.RequestedReviewers != nil {
+		ev.ReviewersRead = true
+		for _, r := range *pr.RequestedReviewers {
+			ev.Reviewers = append(ev.Reviewers, r.Login)
+		}
+	}
 	if r := pr.Head.Repo; r != nil {
 		ev.SourceRepoKey = strconv.FormatInt(r.ID, 10)
 	}
@@ -196,7 +207,7 @@ func (e PullRequestEvent) Event() scm.Event {
 		if pr.Merged {
 			ev.Action = scm.ActionMerged
 		}
-	case "edited", "synchronize":
+	case "edited", "synchronize", "review_requested", "review_request_removed":
 		ev.Action = scm.ActionUpdated
 	default:
 		ev.Action = ""
@@ -221,6 +232,10 @@ func (e PullRequestEvent) ReviewEvent() scm.Event {
 		ev.Action, ev.Review = scm.ActionApproved, scm.ReviewApproved
 	case e.Action == "submitted" && state == "changes_requested":
 		ev.Action, ev.Review = scm.ActionChangesRequested, scm.ReviewChangesRequested
+	case e.Action == "submitted" && ev.ReviewersRead:
+		// A plain comment review changes no review state, but the payload holds
+		// the current requested reviewers: store them (LAUN-309).
+		ev.Action = scm.ActionUpdated
 	case e.Action == "dismissed":
 		ev.Action, ev.Review = scm.ActionUnapproved, scm.ReviewNone
 	}

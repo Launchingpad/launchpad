@@ -1,13 +1,13 @@
 -- name: InsertIssueActivity :exec
 -- scope: resolved
-INSERT INTO issue_activity (org_id, issue_id, actor_id, source, kind, "from", "to")
-VALUES ($1, $2, $3, $4, $5, sqlc.narg('from_value'), sqlc.narg('to_value'));
+INSERT INTO issue_activity (org_id, issue_id, actor_id, source, kind, "from", "to", rule_name)
+VALUES ($1, $2, $3, $4, $5, sqlc.narg('from_value'), sqlc.narg('to_value'), sqlc.narg('rule_name'));
 
 -- name: ListIssueActivity :many
 -- scope: resolved
 -- Oldest first, keyset on (created_at, id). after_at NULL is the first page.
 SELECT a.id, a.actor_id, u.username AS actor_username, u.name AS actor_name,
-       a.source, a.kind, a."from" AS from_value, a."to" AS to_value, a.created_at
+       a.source, a.kind, a."from" AS from_value, a."to" AS to_value, a.created_at, a.rule_name
 FROM issue_activity a
 LEFT JOIN users u ON u.id = a.actor_id
 WHERE a.org_id = $1 AND a.issue_id = $2
@@ -49,3 +49,11 @@ WHERE m.org_id = $1 AND m.id = ANY(sqlc.arg(ids)::uuid[])
 SELECT c.id FROM cycles c
 WHERE c.org_id = $1 AND c.id = ANY(sqlc.arg(ids)::uuid[])
   AND (sqlc.arg(all_teams)::bool OR c.team_id = ANY(sqlc.arg(team_ids)::uuid[]));
+
+-- name: ListVisibleLabelIDs :many
+-- scope: team
+-- A label snapshot is visible when the label is org-wide or its team is visible
+-- (LAUN-256: a move drops the old team's labels and writes them to the timeline).
+SELECT l.id FROM labels l
+WHERE l.org_id = $1 AND l.id = ANY(sqlc.arg(ids)::uuid[])
+  AND (l.team_id IS NULL OR (sqlc.arg(all_teams)::bool OR l.team_id = ANY(sqlc.arg(team_ids)::uuid[])));

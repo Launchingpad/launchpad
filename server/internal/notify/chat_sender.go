@@ -24,9 +24,11 @@ const (
 	ChatSendInterval = 15 * time.Second
 	// ChatRowTTL: a post that waited this long is skipped (expired).
 	ChatRowTTL = 24 * time.Hour
-	// ChatRateCap is the most posts one service gets per ChatRateWindow.
+	// ChatRateCap is the fixed cap of a PERSONAL webhook (decisions-T40) and the
+	// value of ChatDefaultHourlyCap: a chat service has its own setting.
 	ChatRateCap = 60
-	// ChatRateWindow is the rolling window of ChatRateCap.
+	// ChatRateWindow is the rolling window of a service's hourly cap
+	// (chat_services.hourly_cap, LAUN-210; NULL is no cap).
 	ChatRateWindow = time.Hour
 	// ChatPerOrgPerPass is the most posts one pass sends for one org, so a burst
 	// of events does not trip a service's own limit (Slack allows about one post a second).
@@ -81,6 +83,10 @@ type ChatResult struct {
 	// Released counts claimed rows put back to pending without an attempt: the
 	// service timed out earlier in the pass, or the pass budget ran out.
 	Released int
+	// Held counts personal webhook posts deferred to the end of the owner's quiet hours (LAUN-295).
+	Held int
+	// AutoDisabled counts webhooks the webhook sender switched off (T124 #5).
+	AutoDisabled int
 }
 
 // Run sends at boot and every interval until ctx ends. A panic is recovered
@@ -272,13 +278,15 @@ func (s *ChatSender) sendRow(ctx context.Context, r dbq.ListDueChatOutboxRow, re
 		return skip(why)
 	}
 
-	since := now.Add(-ChatRateWindow)
-	sent, err := s.q.CountRecentChatPosts(ctx, dbq.CountRecentChatPostsParams{OrgID: r.OrgID, ServiceID: r.ServiceID, Since: &since})
-	if err != nil {
-		return fmt.Errorf("rate count: %w", err)
-	}
-	if sent >= ChatRateCap {
-		return skip("rate_cap")
+	if svc.HourlyCap != nil { // NULL: no cap
+		since := now.Add(-ChatRateWindow)
+		sent, err := s.q.CountRecentChatPosts(ctx, dbq.CountRecentChatPostsParams{OrgID: r.OrgID, ServiceID: r.ServiceID, Since: &since})
+		if err != nil {
+			return fmt.Errorf("rate count: %w", err)
+		}
+		if sent >= int64(*svc.HourlyCap) {
+			return skip("rate_cap")
+		}
 	}
 
 	perr := s.poster.Post(ctx, svc.Kind, string(hook), msg)

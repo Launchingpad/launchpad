@@ -31,13 +31,32 @@ type CreateIssueInput struct {
 	Priority    *int       `json:"priority"`
 	Estimate    *int32     `json:"estimate"`
 	Assignee    string     `json:"assignee"` // username or "me"
+	Delegate    string     `json:"delegate"` // agent username or "me" (an agent caller); LAUN-265
 	Labels      []string   `json:"labels"`   // names or ids
 	Parent      string     `json:"parent"`   // identifier or id
 	ProjectID   *uuid.UUID `json:"projectId"`
 	MilestoneID *uuid.UUID `json:"milestoneId"`
 	CycleID     *uuid.UUID `json:"cycleId"`
 	DueDate     string     `json:"dueDate"` // YYYY-MM-DD
+	// TemplateID (LAUN-255, decisions-T79): the defaults of an issue template
+	// fill every field above that this request leaves out.
+	TemplateID *uuid.UUID `json:"templateId"`
+	// SubIssueTemplateID (LAUN-360, decisions-T112): after the issue is made, one sub-issue per sub-issue template
+	// of this template. It is separate from TemplateID: the web fills the form itself and omits templateId.
+	SubIssueTemplateID *uuid.UUID `json:"subIssueTemplateId"`
+
+	// sourceCommentID is set only by CreateIssueFromComment (LAUN-261), never
+	// from a request body.
+	sourceCommentID *uuid.UUID
+
+	// inbound is set only by ReceiveInbound (LAUN-416, decisions-T109 #16),
+	// never from a request body: the issue has no creator, no actor, and the
+	// state change has source 'system'.
+	inbound *inboundOrigin
 }
+
+// inboundOrigin marks an issue made by an inbound hook.
+type inboundOrigin struct{ hookID uuid.UUID }
 
 func validateTitle(t string) (string, error) {
 	t = strings.TrimSpace(t)
@@ -77,7 +96,14 @@ func validateEstimate(e *int32) error {
 // the same transaction, the initial state is written to the history, and an
 // issue.created event is appended — all or nothing.
 func (s *Service) CreateIssue(ctx context.Context, org *auth.Org, p *auth.Principal, in CreateIssueInput) (Issue, error) {
-	scopeAll, scopeIDs := org.Access.Args()
+	subTemplates, err := s.subIssueTemplates(ctx, org, in)
+	if err != nil {
+		return Issue{}, err
+	}
+	in, err = s.applyIssueTemplate(ctx, org, in)
+	if err != nil {
+		return Issue{}, err
+	}
 	title, err := validateTitle(in.Title)
 	if err != nil {
 		return Issue{}, err
@@ -105,114 +131,248 @@ func (s *Service) CreateIssue(ctx context.Context, org *auth.Org, p *auth.Princi
 	}
 
 	var id uuid.UUID
-	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
-		q := s.q.WithTx(tx)
-		team, err := resolveTeam(ctx, q, org, in.Team)
-		if err != nil {
-			return invalidRef(err, "unknown team %q", in.Team)
-		}
-		var state dbq.WorkflowState
-		switch {
-		case in.State != "":
-			state, err = resolveState(ctx, q, org, team.ID, in.State)
-		case team.DefaultStateID != nil:
-			state, err = q.GetStateByID(ctx, dbq.GetStateByIDParams{OrgID: org.ID, ID: *team.DefaultStateID, AllTeams: scopeAll, TeamIds: scopeIDs})
-		default:
-			state, err = q.FirstStateOfType(ctx, dbq.FirstStateOfTypeParams{OrgID: org.ID, TeamID: team.ID, Type: "backlog"})
-		}
-		if err != nil {
-			return invalidRef(err, "team %s has no default state", team.Key)
-		}
-		// The (team_id, state_id) foreign keys already refuse a state of
-		// another team; this guard gives a clear 400 instead of a 500.
-		if state.TeamID != team.ID {
-			return httpx.Invalid("state %q does not belong to team %s", state.Name, team.Key)
-		}
-		var assignee *uuid.UUID
-		if in.Assignee != "" {
-			a, err := resolveAssignee(ctx, q, org.ID, p, in.Assignee)
-			if err != nil {
-				return err
-			}
-			assignee = &a
-		}
-		var parent *uuid.UUID
-		if in.Parent != "" {
-			pid, err := resolveIssueID(ctx, q, org, in.Parent)
-			if err != nil {
-				return asInvalid(err, "unknown parent %q", in.Parent)
-			}
-			parent = &pid
-		}
-		if in.CycleID, err = cycleRef(ctx, q, org, in.CycleID); err != nil {
-			return err
-		}
-		if err := checkPlanningRefs(ctx, q, org, team.ID, planningRefs{
-			Project: in.ProjectID, Milestone: in.MilestoneID, Cycle: in.CycleID,
-			ProjectChanged: true, MilestoneChanged: true, CycleChanged: true,
-		}); err != nil {
-			return err
-		}
-		labelIDs, err := resolveLabels(ctx, q, org.ID, team.ID, in.Labels)
-		if err != nil {
-			return err
-		}
-		// A new issue goes to the top of its column (decisions-T14). The team
-		// lock makes two creations in one column get different ranks. It
-		// costs no extra serialisation: NextIssueNumber below already
-		// row-locks the team's counter, so creates in a team are sequential
-		// anyway. Order: rank lock, then counter row; no other path takes
-		// them the other way round.
-		if err := rankLock(ctx, tx, team.ID); err != nil {
-			return err
-		}
-		rank, err := topRank(ctx, q, org.ID, team.ID, state.ID)
-		if err != nil {
-			return err
-		}
-		number, err := q.NextIssueNumber(ctx, dbq.NextIssueNumberParams{OrgID: org.ID, TeamID: team.ID})
-		if errors.Is(err, pgx.ErrNoRows) {
-			// The team was deleted between the lookup and the lock (LAUN-191):
-			// a body reference to a missing row is 400, as at the lookup.
-			return httpx.Invalid("unknown team %q", in.Team)
-		}
-		if err != nil {
-			return fmt.Errorf("next issue number: %w", err)
-		}
-		started, completed, canceled := stateTimestamps(state.Type, s.now(), nil, nil, nil)
-		row, err := q.InsertIssue(ctx, dbq.InsertIssueParams{
-			OrgID: org.ID, TeamID: team.ID, Number: number, Title: title, Description: in.Description,
-			StateID: state.ID, Priority: priority, Estimate: in.Estimate, AssigneeID: assignee,
-			CreatorID: &p.UserID, ParentID: parent, ProjectID: in.ProjectID, MilestoneID: in.MilestoneID,
-			CycleID: in.CycleID, DueDate: due, StartedAt: started, CompletedAt: completed, CanceledAt: canceled,
-			SortOrder: rank,
-		})
-		if err != nil {
-			return fmt.Errorf("insert issue: %w", err)
-		}
-		id = row.ID
-		for _, lid := range labelIDs {
-			if err := q.InsertIssueLabel(ctx, dbq.InsertIssueLabelParams{OrgID: org.ID, IssueID: id, LabelID: lid}); err != nil {
-				return fmt.Errorf("insert issue label: %w", err)
-			}
-		}
-		if err := q.InsertStateChange(ctx, dbq.InsertStateChangeParams{
-			OrgID: org.ID, IssueID: id, ToStateID: state.ID, ActorID: &p.UserID, Source: "api",
-		}); err != nil {
-			return fmt.Errorf("insert state change: %w", err)
-		}
-		_, err = events.Emit(ctx, q, org.ID, events.Event{
-			Type: events.IssueCreated, EntityType: "issue", EntityID: id, ActorID: &p.UserID,
-			Payload: map[string]any{"id": id, "identifier": Identifier(team.Key, number), "stateId": state.ID, "sortOrder": rank,
-				// For the notification consumer (LAUN-33): the issue as it was made.
-				"teamId": team.ID, "assigneeId": assignee},
-		}, events.ScopeTeams(team.ID))
+	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) (err error) {
+		id, _, err = s.insertIssue(ctx, tx, org, p, in, title, priority, due, rankPlan{})
 		return err
 	})
 	if err != nil {
 		return Issue{}, err
 	}
+	s.createTemplateSubIssues(ctx, org, p, in, id, subTemplates)
 	return s.getIssueByID(ctx, org, p, id, Includes{})
+}
+
+// pendingEvent is an event a write path emits as the LAST statement of its
+// transaction (AGENTS.md), after the rest of the writes.
+type pendingEvent struct {
+	ev    events.Event
+	scope events.Scope
+}
+
+func (e pendingEvent) emit(ctx context.Context, q *dbq.Queries, orgID uuid.UUID) error {
+	_, err := events.Emit(ctx, q, orgID, e.ev, e.scope)
+	return err
+}
+
+// insertIssue is the transaction body of CreateIssue: it resolves the
+// references, writes the issue, its labels and its first state change, and
+// appends issue.created as the LAST statement. The caller owns the
+// transaction (CreateIssue makes one issue, BulkCreateIssues several).
+func (s *Service) insertIssue(ctx context.Context, tx pgx.Tx, org *auth.Org, p *auth.Principal, in CreateIssueInput,
+	title string, priority int16, due *time.Time, plan rankPlan) (uuid.UUID, float64, error) {
+	id, rank, pe, err := s.createIssueTx(ctx, tx, org, p, in, title, priority, due, plan)
+	if err != nil {
+		return uuid.Nil, 0, err
+	}
+	return id, rank, pe.emit(ctx, s.q.WithTx(tx), org.ID)
+}
+
+// createIssueTx writes one issue inside the caller's transaction and returns
+// the issue.created event, which the caller emits last. insertIssue and the
+// project template (LAUN-278) share it, so both number, rank and state an
+// issue the same way. title, priority and due are already validated.
+func (s *Service) createIssueTx(ctx context.Context, tx pgx.Tx, org *auth.Org, p *auth.Principal, in CreateIssueInput,
+	title string, priority int16, due *time.Time, plan rankPlan) (uuid.UUID, float64, pendingEvent, error) {
+	scopeAll, scopeIDs := org.Access.Args()
+	var id uuid.UUID
+	q := s.q.WithTx(tx)
+	// An inbound hook has no person: no creator, no actor (decisions-T109 #9).
+	actorID, stateSource := &p.UserID, "api"
+	if in.inbound != nil {
+		actorID, stateSource = nil, "system"
+	}
+	team, err := resolveTeam(ctx, q, org, in.Team)
+	if err != nil {
+		return uuid.Nil, 0, pendingEvent{}, invalidRef(err, "unknown team %q", in.Team)
+	}
+	var state dbq.WorkflowState
+	switch {
+	case in.State != "":
+		state, err = resolveState(ctx, q, org, team.ID, in.State)
+	case team.DefaultStateID != nil:
+		state, err = q.GetStateByID(ctx, dbq.GetStateByIDParams{OrgID: org.ID, ID: *team.DefaultStateID, AllTeams: scopeAll, TeamIds: scopeIDs})
+	default:
+		state, err = q.FirstStateOfType(ctx, dbq.FirstStateOfTypeParams{OrgID: org.ID, TeamID: team.ID, Type: "backlog"})
+	}
+	if err != nil {
+		return uuid.Nil, 0, pendingEvent{}, invalidRef(err, "team %s has no default state", team.Key)
+	}
+	// The (team_id, state_id) foreign keys already refuse a state of
+	// another team; this guard gives a clear 400 instead of a 500.
+	if state.TeamID != team.ID {
+		return uuid.Nil, 0, pendingEvent{}, httpx.Invalid("state %q does not belong to team %s", state.Name, team.Key)
+	}
+	if state.Type == "triage" && !team.TriageEnabled {
+		// LAUN-283 (decisions-T106 #2): the rows stay, but nothing new enters.
+		return uuid.Nil, 0, pendingEvent{}, httpx.Invalid("Triage is off for team %s", team.Key)
+	}
+	var assignee *uuid.UUID
+	if in.Assignee != "" {
+		a, err := resolveAssignee(ctx, q, org.ID, p, in.Assignee)
+		if err != nil {
+			return uuid.Nil, 0, pendingEvent{}, err
+		}
+		assignee = &a
+	}
+	var delegate *uuid.UUID
+	if in.Delegate != "" {
+		d, err := resolveDelegate(ctx, q, org.ID, team.ID, p, in.Delegate)
+		if err != nil {
+			return uuid.Nil, 0, pendingEvent{}, err
+		}
+		delegate = &d
+	}
+	var parent *uuid.UUID
+	if in.Parent != "" {
+		pid, err := resolveIssueID(ctx, q, org, in.Parent)
+		if err != nil {
+			return uuid.Nil, 0, pendingEvent{}, asInvalid(err, "unknown parent %q", in.Parent)
+		}
+		parent = &pid
+	}
+	if in.CycleID, err = cycleRef(ctx, q, org, in.CycleID); err != nil {
+		return uuid.Nil, 0, pendingEvent{}, err
+	}
+	if err := checkPlanningRefs(ctx, q, org, team.ID, planningRefs{
+		Project: in.ProjectID, Milestone: in.MilestoneID, Cycle: in.CycleID,
+		ProjectChanged: true, MilestoneChanged: true, CycleChanged: true,
+	}); err != nil {
+		return uuid.Nil, 0, pendingEvent{}, err
+	}
+	if in.CycleID == nil {
+		// Auto-add (LAUN-268): a new issue born in a started or completed state.
+		if in.CycleID, err = s.autoAddCycle(ctx, q, org.ID, team.ID, "", state.Type); err != nil {
+			return uuid.Nil, 0, pendingEvent{}, err
+		}
+	}
+	labelIDs, err := resolveLabels(ctx, q, org.ID, team.ID, in.Labels)
+	if err != nil {
+		return uuid.Nil, 0, pendingEvent{}, err
+	}
+	// A new issue goes to the top of its column (decisions-T14). The team
+	// lock makes two creations in one column get different ranks. It
+	// costs no extra serialisation: NextIssueNumber below already
+	// row-locks the team's counter, so creates in a team are sequential
+	// anyway. Order: rank lock, then counter row; no other path takes
+	// them the other way round.
+	if err := rankLock(ctx, tx, team.ID); err != nil {
+		return uuid.Nil, 0, pendingEvent{}, err
+	}
+	rank, err := topRank(ctx, q, org.ID, team.ID, state.ID)
+	if err != nil {
+		return uuid.Nil, 0, pendingEvent{}, err
+	}
+	rank = plan.apply(rank)
+	number, err := q.NextIssueNumber(ctx, dbq.NextIssueNumberParams{OrgID: org.ID, TeamID: team.ID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The team was deleted between the lookup and the lock (LAUN-191):
+		// a body reference to a missing row is 400, as at the lookup.
+		return uuid.Nil, 0, pendingEvent{}, httpx.Invalid("unknown team %q", in.Team)
+	}
+	if err != nil {
+		return uuid.Nil, 0, pendingEvent{}, fmt.Errorf("next issue number: %w", err)
+	}
+	// Triage rules (LAUN-282, decisions-T105): an issue made in a triage
+	// state meets the team's first matching rule before it is written, so
+	// its first row already holds the rule's values.
+	var triage *triagePlan
+	if state.Type == "triage" {
+		rules, err := loadTriageRules(ctx, q, org.ID, team.ID)
+		if err != nil {
+			return uuid.Nil, 0, pendingEvent{}, err
+		}
+		facts := triageFacts{labelIDs: labelIDs, priority: priority, assigneeID: assignee, projectID: in.ProjectID,
+			milestoneID: in.MilestoneID, byCallerAssignee: in.Assignee != "", byCallerProject: in.ProjectID != nil,
+			byCallerPriority: in.Priority != nil}
+		if triage, err = planTriage(ctx, q, org.ID, team.ID, rules, team.TriageRulesMode, facts); err != nil {
+			return uuid.Nil, 0, pendingEvent{}, err
+		}
+	}
+	projectID, issuePriority := in.ProjectID, priority
+	if triage != nil {
+		if triage.assignee != nil {
+			assignee = triage.assignee
+		}
+		if triage.project != nil {
+			projectID = triage.project
+		}
+		if triage.priority != nil {
+			issuePriority = *triage.priority
+		}
+		labelIDs = append(labelIDs, triage.addLabels...)
+	}
+	// A new Triage issue is for the people on duty (decisions-T106 #6): after
+	// the rules, the person on duty becomes the assignee when nobody is named,
+	// or the ids go in the event for the notification consumer.
+	var onDuty []uuid.UUID
+	if state.Type == "triage" {
+		if onDuty, err = s.triageOnDuty(ctx, q, team); err != nil {
+			return uuid.Nil, 0, pendingEvent{}, err
+		}
+		if team.TriageMode == TriageModeAssign && assignee == nil && len(onDuty) > 0 {
+			a := onDuty[0]
+			assignee = &a
+		}
+	}
+	started, completed, canceled := stateTimestamps(state.Type, s.now(), nil, nil, nil)
+	if err := holdActiveState(ctx, q, org.ID, state.ID); err != nil {
+		return uuid.Nil, 0, pendingEvent{}, err
+	}
+	row, err := q.InsertIssue(ctx, dbq.InsertIssueParams{
+		OrgID: org.ID, TeamID: team.ID, Number: number, Title: title, Description: in.Description,
+		StateID: state.ID, Priority: issuePriority, Estimate: in.Estimate, AssigneeID: assignee,
+		CreatorID: actorID, ParentID: parent, ProjectID: projectID, MilestoneID: in.MilestoneID,
+		CycleID: in.CycleID, DueDate: due, StartedAt: started, CompletedAt: completed, CanceledAt: canceled,
+		SortOrder: rank, DelegateID: delegate,
+	})
+	if err != nil {
+		return uuid.Nil, 0, pendingEvent{}, fmt.Errorf("insert issue: %w", err)
+	}
+	id = row.ID
+	if in.Description != "" { // LAUN-262: the first version
+		if err := s.recordDescriptionVersion(ctx, q, org.ID, id, actorID, in.Description, false, "", time.Time{}); err != nil {
+			return uuid.Nil, 0, pendingEvent{}, err
+		}
+	}
+	if in.sourceCommentID != nil {
+		if err := q.SetIssueSourceComment(ctx, dbq.SetIssueSourceCommentParams{OrgID: org.ID, ID: id, SourceCommentID: in.sourceCommentID}); err != nil {
+			if database.IsPgCode(err, database.CodeForeignKeyViolation) {
+				return uuid.Nil, 0, pendingEvent{}, httpx.NotFound("comment") // deleted since it was read
+			}
+			return uuid.Nil, 0, pendingEvent{}, fmt.Errorf("set source comment: %w", err)
+		}
+	}
+	for _, lid := range labelIDs {
+		if err := q.InsertIssueLabel(ctx, dbq.InsertIssueLabelParams{OrgID: org.ID, IssueID: id, LabelID: lid}); err != nil {
+			return uuid.Nil, 0, pendingEvent{}, fmt.Errorf("insert issue label: %w", err)
+		}
+	}
+	if err := q.InsertStateChange(ctx, dbq.InsertStateChangeParams{
+		OrgID: org.ID, IssueID: id, ToStateID: state.ID, ActorID: actorID, Source: stateSource,
+	}); err != nil {
+		return uuid.Nil, 0, pendingEvent{}, fmt.Errorf("insert state change: %w", err)
+	}
+	payload := map[string]any{"id": id, "identifier": Identifier(team.Key, number), "stateId": state.ID, "sortOrder": rank,
+		// For the notification consumer (LAUN-33): the issue as it was made.
+		"teamId": team.ID, "assigneeId": assignee, "delegateId": delegate}
+	if team.TriageMode == TriageModeNotify && len(onDuty) > 0 {
+		payload["triageOnDuty"] = onDuty // LAUN-283: ids, for the consumer
+	}
+	if triage != nil && len(triage.changes()) > 0 {
+		if err := triage.writeActivity(ctx, q, org.ID, id); err != nil {
+			return uuid.Nil, 0, pendingEvent{}, err
+		}
+		// Ids only (decisions-T105): the rule(s) that fired.
+		triage.eventFields(payload)
+	}
+	if in.inbound != nil {
+		payload["source"], payload["hookId"] = "inbound_hook", in.inbound.hookID
+	}
+	ev := events.Event{
+		Type: events.IssueCreated, EntityType: "issue", EntityID: id, ActorID: actorID,
+		Payload: payload,
+	}
+	return id, rank, pendingEvent{ev: ev, scope: events.ScopeTeams(team.ID)}, nil
 }
 
 // asInvalid turns a 404 from a nested reference into a 400: the request
@@ -235,7 +395,8 @@ type UpdateIssueInput struct {
 	Priority     httpx.Opt[int]       `json:"priority"`
 	Estimate     httpx.Opt[int32]     `json:"estimate"`
 	Assignee     httpx.Opt[string]    `json:"assignee"`
-	Labels       httpx.Opt[[]string]  `json:"labels"` // replaces the set
+	Delegate     httpx.Opt[string]    `json:"delegate"` // agent username or "me"; null clears (LAUN-265)
+	Labels       httpx.Opt[[]string]  `json:"labels"`   // replaces the set
 	AddLabels    []string             `json:"addLabels"`
 	RemoveLabels []string             `json:"removeLabels"`
 	Parent       httpx.Opt[string]    `json:"parent"`
@@ -249,6 +410,9 @@ type UpdateIssueInput struct {
 	SortOrder   *float64 `json:"sortOrder"`
 	PlaceAfter  string   `json:"placeAfter"`  // issue id or identifier, same team and destination state
 	PlaceBefore string   `json:"placeBefore"` // same
+
+	// noFoldDescription: a restore (LAUN-262) always adds a description version.
+	noFoldDescription bool
 }
 
 // UpdateIssue applies a partial update. The issue row is locked FOR UPDATE,
@@ -257,7 +421,6 @@ type UpdateIssueInput struct {
 // change writes issue_state_changes, and every change appends one
 // issue.updated event, in the same transaction.
 func (s *Service) UpdateIssue(ctx context.Context, org *auth.Org, p *auth.Principal, ref string, in UpdateIssueInput) (Issue, error) {
-	scopeAll, scopeIDs := org.Access.Args()
 	if in.Labels.Set && (len(in.AddLabels) > 0 || len(in.RemoveLabels) > 0) {
 		return Issue{}, httpx.Invalid("use labels, or addLabels/removeLabels, not both")
 	}
@@ -271,6 +434,26 @@ func (s *Service) UpdateIssue(ctx context.Context, org *auth.Org, p *auth.Princi
 	var id uuid.UUID
 	var rebalanced bool // the destination column was renumbered (decisions-T14 #9)
 	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		var err error
+		id, rebalanced, err = s.updateIssueTx(ctx, tx, org, p, ref, in, place)
+		return err
+	})
+	if err != nil {
+		return Issue{}, err
+	}
+	is, err := s.getIssueByID(ctx, org, p, id, Includes{})
+	is.Rebalanced = rebalanced
+	return is, err
+}
+
+// updateIssueTx is the body of UpdateIssue inside the caller's transaction
+// (LAUN-281: a triage action changes the state and writes its own rows in one
+// transaction). Its event is the last statement it runs; the caller adds
+// nothing after it.
+func (s *Service) updateIssueTx(ctx context.Context, tx pgx.Tx, org *auth.Org, p *auth.Principal, ref string,
+	in UpdateIssueInput, place placement) (id uuid.UUID, rebalanced bool, err error) {
+	scopeAll, scopeIDs := org.Access.Args()
+	err = func() error {
 		q := s.q.WithTx(tx)
 		var err error
 		rebalanced = false
@@ -288,6 +471,7 @@ func (s *Service) UpdateIssue(ctx context.Context, org *auth.Org, p *auth.Princi
 				return fmt.Errorf("parent lock: %w", err)
 			}
 		}
+		var lockedTeam *uuid.UUID
 		if place.set() || in.State.Set {
 			// A placement or a column change reads and writes ranks of the
 			// whole column: one team lock, BEFORE the issue row lock.
@@ -301,18 +485,32 @@ func (s *Service) UpdateIssue(ctx context.Context, org *auth.Org, p *auth.Princi
 			if err := rankLock(ctx, tx, teamID); err != nil {
 				return err
 			}
+			lockedTeam = &teamID
 		}
 		cur, err := q.LockIssue(ctx, dbq.LockIssueParams{OrgID: org.ID, ID: id})
 		if err != nil {
 			return notFound(err, "issue")
 		}
+		if lockedTeam != nil && *lockedTeam != cur.TeamID {
+			// A move to another team committed after the team was read: the rank
+			// lock held is the old team's (decisions-T93 #36). The caller re-reads.
+			return httpx.Errorf(http.StatusConflict, httpx.CodeConflict, "the issue was moved to another team: re-read it and retry")
+		}
+		if cur.ArchivedAt != nil {
+			// LAUN-257 (decisions-T80 #20): restore it first. Comments stay allowed.
+			return httpx.Errorf(http.StatusConflict, httpx.CodeConflict, "the issue is archived: restore it first")
+		}
 		if in.Version != nil && *in.Version != cur.Version {
 			return httpx.Errorf(http.StatusConflict, httpx.CodeVersionConflict,
 				"issue is at version %d, not %d; re-read it and retry", cur.Version, *in.Version)
 		}
+		team, err := q.GetTeamByID(ctx, dbq.GetTeamByIDParams{OrgID: org.ID, ID: cur.TeamID, AllTeams: scopeAll, TeamIds: scopeIDs})
+		if err != nil {
+			return fmt.Errorf("issue team: %w", err)
+		}
 		next := dbq.UpdateIssueParams{
 			OrgID: org.ID, ID: id, Title: cur.Title, Description: cur.Description, StateID: cur.StateID,
-			Priority: cur.Priority, Estimate: cur.Estimate, AssigneeID: cur.AssigneeID, ParentID: cur.ParentID,
+			Priority: cur.Priority, Estimate: cur.Estimate, AssigneeID: cur.AssigneeID, DelegateID: cur.DelegateID, ParentID: cur.ParentID,
 			ProjectID: cur.ProjectID, MilestoneID: cur.MilestoneID, CycleID: cur.CycleID, DueDate: cur.DueDate,
 			StartedAt: cur.StartedAt, CompletedAt: cur.CompletedAt, CanceledAt: cur.CanceledAt,
 			SortOrder: cur.SortOrder,
@@ -408,6 +606,20 @@ func (s *Service) UpdateIssue(ctx context.Context, org *auth.Org, p *auth.Princi
 				changed("assignee")
 			}
 		}
+		if in.Delegate.Set {
+			var d *uuid.UUID
+			if !in.Delegate.Null {
+				did, err := resolveDelegate(ctx, q, org.ID, cur.TeamID, p, in.Delegate.V)
+				if err != nil {
+					return err
+				}
+				d = &did
+			}
+			if !eqPtr(d, cur.DelegateID) {
+				next.DelegateID = d
+				changed("delegate")
+			}
+		}
 		if in.Parent.Set {
 			var par *uuid.UUID
 			if !in.Parent.Null {
@@ -472,6 +684,19 @@ func (s *Service) UpdateIssue(ctx context.Context, org *auth.Org, p *auth.Princi
 			if !eqPtr(v, f.cur) {
 				*f.dst = v
 				changed(f.name)
+			}
+		}
+		// Auto-add (LAUN-268): a state change into started or completed gives an
+		// issue with no cycle the current one. A body that names cycleId (even
+		// null) is the caller's choice and wins.
+		if toState != nil && !in.CycleID.Set && next.CycleID == nil {
+			id, err := s.autoAddCycle(ctx, q, org.ID, cur.TeamID, fromState.Type, toState.Type)
+			if err != nil {
+				return err
+			}
+			if id != nil {
+				next.CycleID = id
+				changed("cycleId")
 			}
 		}
 		projectChanged := !eqPtr(next.ProjectID, cur.ProjectID) || forced["projectId"]
@@ -544,19 +769,124 @@ func (s *Service) UpdateIssue(ctx context.Context, org *auth.Org, p *auth.Princi
 		if len(labelsAdded)+len(labelsRemoved) > 0 {
 			changed("labels")
 		}
+		// Triage settings (LAUN-283, decisions-T106 #2, #6): nothing new enters a
+		// team whose Triage is off. A move into Triage reads who is on duty now.
+		// The duty fill and the required-priority gate run after the rules below.
+		var triageOnDuty []uuid.UUID
+		enteringTriage := toState != nil && toState.Type == "triage" && fromState.Type != "triage"
+		if enteringTriage {
+			if !team.TriageEnabled {
+				return httpx.Invalid("Triage is off for team %s", team.Key)
+			}
+			if triageOnDuty, err = s.triageOnDuty(ctx, q, team); err != nil {
+				return err
+			}
+		}
 		if len(changes) == 0 {
 			return nil // nothing to write; no version bump, no event
+		}
+		// Triage rules (LAUN-282, decisions-T105): a move INTO a triage state
+		// meets the team's first matching rule, in this transaction. The
+		// caller's own values of this request are never overwritten.
+		var triage *triagePlan
+		userNext := next
+		if enteredTriage(fromState, toState) {
+			rules, err := loadTriageRules(ctx, q, org.ID, cur.TeamID)
+			if err != nil {
+				return err
+			}
+			labelNow, err := q.ListIssueLabelIDs(ctx, dbq.ListIssueLabelIDsParams{OrgID: org.ID, IssueID: id})
+			if err != nil {
+				return fmt.Errorf("issue labels: %w", err)
+			}
+			facts := triageFacts{labelIDs: labelNow, priority: next.Priority, assigneeID: next.AssigneeID, projectID: next.ProjectID,
+				milestoneID: next.MilestoneID,
+				// From the REQUEST, not from what changed: a value the caller named is theirs
+				// even when it equals the current one. A move INTO triage fills empty fields
+				// only (decisions-T105 #11).
+				byCallerAssignee: in.Assignee.Set, byCallerProject: in.ProjectID.Set, byCallerPriority: in.Priority.Set,
+				fillOnly: true}
+			if triage, err = planTriage(ctx, q, org.ID, cur.TeamID, rules, team.TriageRulesMode, facts); err != nil {
+				return err
+			}
+			if triage != nil {
+				if triage.assignee != nil {
+					next.AssigneeID = triage.assignee
+				}
+				if triage.project != nil {
+					next.ProjectID = triage.project
+				}
+				if triage.priority != nil {
+					next.Priority = *triage.priority
+				}
+				for _, l := range triage.addLabels {
+					if err := q.InsertIssueLabel(ctx, dbq.InsertIssueLabelParams{OrgID: org.ID, IssueID: id, LabelID: l}); err != nil {
+						return fmt.Errorf("triage add label: %w", err)
+					}
+				}
+				for _, c := range triage.changes() {
+					if !slices.Contains(changes, c) {
+						changed(c)
+					}
+				}
+			}
+		}
+		// --- triage entry (LAUN-283, decisions-T106 #6a) ---------------------
+		// ORDER when an issue enters Triage: (1) the team's triage rules
+		// (decisions-T105) ran above and may set assignee, labels and priority.
+		// (2) The duty fill: only an assignee still empty after the rules.
+		// (3) The required-priority gate, last, so a rule may supply the priority.
+		assigneeBeforeDuty := next.AssigneeID
+		if enteringTriage && team.TriageMode == TriageModeAssign && len(triageOnDuty) > 0 && next.AssigneeID == nil && !in.Assignee.Set {
+			a := triageOnDuty[0]
+			next.AssigneeID = &a
+			if !slices.Contains(changes, "assignee") {
+				changed("assignee")
+			}
+		}
+		dutyFilled := !eqPtr(assigneeBeforeDuty, next.AssigneeID)
+		if err := checkTriagePriorityGate(team, fromState, toState, next.Priority); err != nil {
+			return err
+		}
+		if toState != nil {
+			if err := holdActiveState(ctx, q, org.ID, toState.ID); err != nil {
+				return err
+			}
 		}
 		updated, err := q.UpdateIssue(ctx, next)
 		if err != nil {
 			return fmt.Errorf("update issue: %w", err)
 		}
-		acts, err := s.fieldActivity(ctx, q, org.ID, cur, next, labelsAdded, labelsRemoved)
+		if slices.Contains(changes, "description") { // LAUN-262
+			if err := s.recordDescriptionVersion(ctx, q, org.ID, id, &p.UserID, next.Description, !in.noFoldDescription, cur.Description, cur.UpdatedAt); err != nil {
+				return err
+			}
+		}
+		acts, err := s.fieldActivity(ctx, q, org.ID, cur, userNext, labelsAdded, labelsRemoved)
 		if err != nil {
 			return err
 		}
 		if err := insertActivity(ctx, q, org.ID, id, &p.UserID, "api", acts...); err != nil {
 			return err
+		}
+		if triage != nil && len(triage.changes()) > 0 {
+			if err := triage.writeActivity(ctx, q, org.ID, id); err != nil {
+				return err
+			}
+		}
+		if dutyFilled {
+			// The duty fill is the system's change, not the caller's: its assignee
+			// row has no actor and source "system" (decisions-T106 #6a).
+			dutyCur := cur
+			dutyCur.AssigneeID = assigneeBeforeDuty
+			dutyActs, err := s.fieldActivity(ctx, q, org.ID, dutyCur, next, nil, nil)
+			if err != nil {
+				return err
+			}
+			dutyActs = slices.DeleteFunc(dutyActs, func(r activityRow) bool { return r.kind != ActAssignee })
+			if err := insertActivity(ctx, q, org.ID, id, nil, "system", dutyActs...); err != nil {
+				return err
+			}
 		}
 		payload := map[string]any{"id": id, "changes": changes, "version": updated.Version}
 		if slices.Contains(changes, "sortOrder") {
@@ -576,29 +906,48 @@ func (s *Service) UpdateIssue(ctx context.Context, org *auth.Org, p *auth.Princi
 				return fmt.Errorf("insert state change: %w", err)
 			}
 			payload["fromStateId"], payload["toStateId"] = fromState.ID, toState.ID
-		}
-		team, err := q.GetTeamByID(ctx, dbq.GetTeamByIDParams{OrgID: org.ID, ID: cur.TeamID, AllTeams: scopeAll, TeamIds: scopeIDs})
-		if err != nil {
-			return fmt.Errorf("issue team: %w", err)
+			// LAUN-281 (decisions-T94 #15): leaving Triage by any path ends every triage snooze of the issue.
+			if fromState.Type == "triage" && toState.Type != "triage" {
+				if err := q.DeleteIssueTriageSnoozes(ctx, dbq.DeleteIssueTriageSnoozesParams{OrgID: org.ID, IssueID: id}); err != nil {
+					return fmt.Errorf("clear triage snoozes: %w", err)
+				}
+			}
 		}
 		payload["identifier"] = Identifier(team.Key, cur.Number)
 		// For the notification consumer (LAUN-33): the team and the assignee as
 		// they are after this change, and the one before it when it changed.
 		payload["teamId"], payload["assigneeId"] = cur.TeamID, next.AssigneeID
+		if team.TriageMode == TriageModeNotify && len(triageOnDuty) > 0 {
+			payload["triageOnDuty"] = triageOnDuty // LAUN-283: ids, for the consumer
+		}
 		if slices.Contains(changes, "assignee") {
 			payload["fromAssigneeId"] = cur.AssigneeID
 		}
-		_, err = events.Emit(ctx, q, org.ID, events.Event{
+		// The delegate as it is after the change, ids only; no notification reads it (T104 #4).
+		payload["delegateId"] = next.DelegateID
+		if triage != nil && len(triage.changes()) > 0 {
+			triage.eventFields(payload) // ids only (decisions-T105)
+		}
+		if slices.Contains(changes, "delegate") {
+			payload["fromDelegateId"] = cur.DelegateID
+		}
+		// Sub-issue automation (LAUN-259): the rows of every cascaded move are
+		// written BEFORE the first Emit (Emit holds the org counter lock to
+		// COMMIT); the events follow the issue's own.
+		var cascaded []events.Event
+		if toState != nil {
+			if cascaded, err = s.runSubIssueAutomation(ctx, q, org.ID, updated, *toState, &p.UserID); err != nil {
+				return err
+			}
+		}
+		if _, err = events.Emit(ctx, q, org.ID, events.Event{
 			Type: events.IssueUpdated, EntityType: "issue", EntityID: id, ActorID: &p.UserID, Payload: payload,
-		}, events.ScopeTeams(cur.TeamID))
-		return err
-	})
-	if err != nil {
-		return Issue{}, err
-	}
-	is, err := s.getIssueByID(ctx, org, p, id, Includes{})
-	is.Rebalanced = rebalanced
-	return is, err
+		}, events.ScopeTeams(cur.TeamID)); err != nil {
+			return err
+		}
+		return emitAll(ctx, q, org.ID, events.ScopeTeams(cur.TeamID), cascaded)
+	}()
+	return id, rebalanced, err
 }
 
 // applyLabelChanges handles labels (replace) or addLabels/removeLabels.
@@ -764,4 +1113,21 @@ func hiddenPlanningRef(ctx context.Context, q *dbq.Queries, org *auth.Org, field
 		return false, fmt.Errorf("%s lookup: %w", field, err)
 	}
 	return false, nil
+}
+
+// rankPlan places a new issue in its column. The zero value is the single
+// create: the top of the column. A bulk create keeps the paste order: the first
+// item takes the top rank minus (N-1) steps, the next ones the first rank plus
+// one step each, so the items read A, B, C from the top while the numbers
+// still ascend in request order (decisions-T72 #4).
+type rankPlan struct {
+	shift float64  // added to the top rank (first item of a bulk)
+	fixed *float64 // the rank, instead of the top rank (the other items)
+}
+
+func (r rankPlan) apply(top float64) float64 {
+	if r.fixed != nil {
+		return *r.fixed
+	}
+	return top + r.shift
 }

@@ -164,3 +164,8 @@ Docs: `docs/deploy.md` "Move to a new server", `docs/self-hosting.md`.
     limits (`docs/self-hosting.md`).
 13. **Team access rule.** All three routes are `noneRule`: install-level, no
     tenant row.
+
+14. **Second entry point (LAUN-350).** The Backups page ("Download a backup now") runs this same export through the shared
+    web component `MoveExport`, with "Include attachments" off by default. Same routes, same rules (platform admin, humans
+    only, passphrase shown once, no write freeze). It is not a scheduled backup and writes no backup row
+    (decisions-T16-backups.md #5).

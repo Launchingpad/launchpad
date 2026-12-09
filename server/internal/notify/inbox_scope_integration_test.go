@@ -133,3 +133,76 @@ func TestInbox_Scope(t *testing.T) {
 		t.Fatalf("all-teams read-all: %+v %v, want 2", res, err)
 	}
 }
+
+// LAUN-362: search and kinds never reveal a row of a hidden team, whether the
+// words hit the title, the assignee or the identifier, with or without kinds,
+// and another user's rows are never matched.
+func TestInbox_SearchRespectsTeamAccess(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	if _, err := tracker.CreateTeamTx(ctx, w.q, w.org.ID, "BBB", "Team B", ""); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(team, title string) tracker.Issue {
+		is, err := w.svc.CreateIssue(ctx, w.org, w.user["chen"], tracker.CreateIssueInput{Team: team, Title: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return is
+	}
+	open, hidden := mk("ORB", "Open plan"), mk("BBB", "Secret plan")
+	alice, chen := w.user["alice"].UserID, w.user["chen"].UserID
+	// The hidden issue is assigned to chen, so the assignee name is a way in.
+	if _, err := w.pool.Exec(ctx, `UPDATE issues SET assignee_id = $1 WHERE id = $2`, chen, hidden.ID); err != nil {
+		t.Fatal(err)
+	}
+	var chenName string
+	if err := w.pool.QueryRow(ctx, `SELECT username FROM users WHERE id = $1`, chen).Scan(&chenName); err != nil {
+		t.Fatal(err)
+	}
+	ins := func(user uuid.UUID, key string, issue uuid.UUID) {
+		if _, err := w.q.InsertNotification(ctx, dbq.InsertNotificationParams{OrgID: w.org.ID, RecipientID: user, Kind: "assigned",
+			IssueID: &issue, Data: []byte(`{}`), DedupeKey: key, Inbox: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins(alice, "open", open.ID)
+	ins(alice, "hidden", hidden.ID)
+	ins(chen, "chen-open", open.ID) // another user's row
+	var orbTeam uuid.UUID
+	if err := w.pool.QueryRow(ctx, `SELECT id FROM teams WHERE key = 'ORB'`).Scan(&orbTeam); err != nil {
+		t.Fatal(err)
+	}
+	restricted := *w.org
+	restricted.Role, restricted.Access = "member", auth.NewTeamAccess("member", "selected", []uuid.UUID{orbTeam})
+	svc := notify.New(w.pool)
+	list := func(o *auth.Org, q string, kinds ...string) []string {
+		page, err := svc.ListInbox(ctx, o, alice, notify.InboxQuery{Search: q, Kinds: kinds})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, it := range page.Items {
+			out = append(out, it.Issue.Title)
+		}
+		return out
+	}
+	for _, q := range []string{"secret", "BBB", hidden.Identifier, chenName, "plan"} {
+		for _, kinds := range [][]string{nil, {"assigned"}} {
+			got := list(&restricted, q, kinds...)
+			if slices.Contains(got, "Secret plan") {
+				t.Fatalf("q=%q kinds=%v showed the hidden row: %v", q, kinds, got)
+			}
+		}
+	}
+	if got := list(&restricted, "plan"); len(got) != 1 || got[0] != "Open plan" {
+		t.Fatalf("restricted plan: %v", got)
+	}
+	if got := list(w.org, "secret"); len(got) != 1 {
+		t.Fatalf("all teams secret: %v", got)
+	}
+	// Alice never matches chen's row of the visible issue twice.
+	if got := list(w.org, "open"); len(got) != 1 {
+		t.Fatalf("another user's row matched: %v", got)
+	}
+}

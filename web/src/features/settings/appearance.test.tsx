@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { baseRoutes, mockApi, type Handler, type MockRequest } from '../../test/mockApi';
 import { renderApp } from '../../test/render';
 import { applyLook, LOOK_KEY } from '../../lib/theme';
+import { confirmedTheme, resetThemeWrites } from '../../api/queries';
 import { StatusIcon } from '../../ui/Icons';
 import { saveFailedText, THEME_NAME } from './appearanceText';
 import { searchSettings, settingsPages } from './settingsPages';
@@ -28,6 +29,24 @@ function server(stored = 'linear', routes: Record<string, Handler> = {}) {
 const puts = (api: { calls: MockRequest[] }) =>
   api.calls.filter((c) => c.method === 'PUT' && c.url.pathname === '/api/v1/me/preferences');
 const look = () => document.documentElement.getAttribute('data-look');
+
+function deferredServer(stored = 'linear') {
+  const state = { theme: stored, bodies: [] as string[], pending: [] as ((ok: boolean) => void)[] };
+  mockApi({
+    ...baseRoutes(),
+    'GET /api/v1/me/preferences': () => ({ json: { theme: state.theme } }),
+    'PUT /api/v1/me/preferences': (r) =>
+      new Promise((resolve) => {
+        const theme = (r.body as { theme: string }).theme;
+        state.bodies.push(theme);
+        state.pending.push((ok) => {
+          if (ok) state.theme = theme;
+          resolve(ok ? { json: { theme } } : { status: 500, json: { error: 'x', code: 'internal' } });
+        });
+      }),
+  });
+  return state;
+}
 
 describe('settings registry', () => {
   it('Appearance is an Account page for every member and searchable by theme words', () => {
@@ -98,24 +117,6 @@ describe('Appearance page', () => {
 
   // LAUN-235 review: two quick choices. The writes run in click order and only the latest choice's answer changes
   // what is shown; a failure goes back to the last value the server accepted.
-  function deferredServer(stored = 'linear') {
-    const state = { theme: stored, bodies: [] as string[], pending: [] as ((ok: boolean) => void)[] };
-    mockApi({
-      ...baseRoutes(),
-      'GET /api/v1/me/preferences': () => ({ json: { theme: state.theme } }),
-      'PUT /api/v1/me/preferences': (r) =>
-        new Promise((resolve) => {
-          const theme = (r.body as { theme: string }).theme;
-          state.bodies.push(theme);
-          state.pending.push((ok) => {
-            if (ok) state.theme = theme;
-            resolve(ok ? { json: { theme } } : { status: 500, json: { error: 'x', code: 'internal' } });
-          });
-        }),
-    });
-    return state;
-  }
-
   it('a slow failure of an older choice does not undo the newer one', async () => {
     const state = deferredServer('linear');
     renderApp('/orbit/settings/appearance');
@@ -285,6 +286,63 @@ describe('LAUN-235 review follow-ups', () => {
     // The next load: theme-init.js finds no copy, so the first paint is Default.
     new Function(readFileSync(resolve(process.cwd(), 'public/theme-init.js'), 'utf8'))();
     expect(look()).toBeNull();
+  });
+
+  // LAUN-242 (1): a PUT still in flight at sign-out must not set `confirmed` after the reset.
+  it('an answer to a write made before a sign-out does not set the confirmed theme', async () => {
+    const state = deferredServer('linear');
+    renderApp('/orbit/settings/appearance');
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('radio', { name: 'Paper' }));
+    await waitFor(() => expect(state.bodies).toEqual(['paper']));
+    resetThemeWrites(); // sign-out while the PUT is out
+    expect(confirmedTheme()).toBeUndefined();
+    act(() => state.pending.shift()!(true));
+    await act(async () => {});
+    expect(confirmedTheme()).toBeUndefined();
+    // A write made after the reset still records its own answer.
+    await user.click(screen.getByRole('radio', { name: 'Terminal' }));
+    await waitFor(() => expect(state.bodies).toEqual(['paper', 'terminal']));
+    act(() => state.pending.shift()!(true));
+    await waitFor(() => expect(confirmedTheme()).toBe('terminal'));
+  });
+
+  // LAUN-242 (2): tab B follows tab A, then its own save fails: it goes back to A's choice, not to a stale one.
+  it('after another tab changed the theme, a failed save here goes back to that choice', async () => {
+    const { api } = server('linear', {
+      'PUT /api/v1/me/preferences': () => ({ status: 500, json: { error: 'x', code: 'internal' } }),
+    });
+    renderApp('/orbit/settings/appearance');
+    await screen.findByRole('radio', { name: 'Paper' });
+    await waitFor(() => expect(screen.getByRole('radio', { name: 'Default' })).toBeChecked());
+    act(() => {
+      localStorage.setItem(LOOK_KEY, 'paper');
+      window.dispatchEvent(new StorageEvent('storage', { key: LOOK_KEY, newValue: 'paper' }));
+    });
+    expect(look()).toBe('paper');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('radio', { name: 'Terminal' }));
+    await waitFor(() => expect(puts(api)).toHaveLength(1));
+    expect(
+      await screen.findByText('Could not save the theme. Launchpad shows Paper again.', { selector: 'p' }),
+    ).toBeVisible();
+    expect(look()).toBe('paper');
+    expect(screen.getByRole('radio', { name: 'Paper' })).toBeChecked();
+  });
+
+  it('a cleared storage in another tab does not change the cached theme', async () => {
+    server('paper');
+    renderApp('/orbit/settings/appearance');
+    await waitFor(() => expect(look()).toBe('paper'));
+    expect(await screen.findByRole('radio', { name: 'Paper' })).toBeChecked();
+    expect(confirmedTheme()).toBeUndefined();
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: null, newValue: null }));
+    });
+    expect(confirmedTheme()).toBeUndefined();
+    await act(async () => {});
+    expect(screen.getByRole('radio', { name: 'Paper' })).toBeChecked();
+    expect(look()).toBe('paper');
   });
 
   it('another tab that changes the theme or the variant is followed here', async () => {

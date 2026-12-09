@@ -1,0 +1,911 @@
+[
+  {
+    "id": "2026-12-07-insights-own-zone",
+    "date": "2026-12-07",
+    "title": "Insights uses the time zone you chose",
+    "lines": [
+      "If you chose a time zone in Preferences, the periods in Insights (day, week and month bars, and the burn-up chart) now follow it. If you left it on automatic, Insights still uses your organization's zone."
+    ]
+  },
+  {
+    "id": "2026-12-07-scatter-keyboard",
+    "date": "2026-12-07",
+    "title": "Move through the Insights scatterplot with the keyboard",
+    "lines": [
+      "The scatterplot for a time measure in Insights is now one stop in the Tab order. Press the arrow keys to move between the dots: left and right go in time order, up and down by value. Home and End jump to the first and last dot, and Enter opens the issue. A short line is read out for each dot."
+    ]
+  },
+  {
+    "id": "2026-12-07-insights-click-through",
+    "date": "2026-12-07",
+    "title": "Click an Insights bar to see its issues",
+    "lines": [
+      "In Insights, a bar for a status type, a creator, a cycle or a period now opens the issue list for that group. The list also keeps the status type and the dates you set on the Insights page. Period bars open the list only when your organization's time zone is UTC, and not for a running total."
+    ]
+  },
+  {
+    "id": "2026-12-07-insights-burnup",
+    "date": "2026-12-07",
+    "title": "A burn-up chart in Insights",
+    "lines": [
+      "Insights has a new Burn-up chart option for the issue count and effort measures. It draws two running totals over time: scope (issues created, dashed) and done (issues completed). The table under the chart lists every number, with what is left. Pick the period and the filters as before."
+    ]
+  },
+  {
+    "id": "2026-12-06-markdown-toolbar",
+    "date": "2026-12-06",
+    "title": "A formatting bar and a slash menu for descriptions and comments",
+    "lines": [
+      "The issue description and the comment boxes now have a formatting bar: bold, italic, strikethrough, code, link, lists, a checklist, a quote, a code block and a table. Press Ctrl or Cmd with B or I for bold and italic. Type / at the start of a line to open a menu of blocks. Press Enter in a list to start the next item. The text is still plain Markdown, so nothing you wrote changes."
+    ]
+  },
+  {
+    "id": "2026-12-06-sub-initiatives",
+    "date": "2026-12-06",
+    "title": "Sub-initiatives",
+    "lines": [
+      "An initiative can now sit under a parent initiative, up to 5 levels deep. Set the Parent in the edit dialog, or use Add sub-initiative on an initiative page. The list shows children under their parent and you can fold them. A parent's progress counts the projects of its sub-initiatives."
+    ]
+  },
+  {
+    "id": "2026-12-06-document-templates",
+    "date": "2026-12-06",
+    "title": "Document templates and links to headings",
+    "lines": [
+      "An admin can now make document templates under Settings, Document templates, for the whole org or for one team. The New document dialog has a Template choice that fills the title and the text; whatever you already typed stays. In a document, point at a heading and press the # button to copy a link that opens the page at that heading."
+    ]
+  },
+  {
+    "id": "2026-12-06-import-not-auto-closed",
+    "date": "2026-12-06",
+    "title": "Imported issues are not auto-closed at once",
+    "lines": [
+      "When a file import gives old created or updated dates, a team's auto-close now counts the import time as the last activity. The imported issues wait the full auto-close time from the import, not from the old date in the file."
+    ]
+  },
+  {
+    "id": "2026-12-02-board-swimlanes",
+    "date": "2026-12-02",
+    "title": "Board swimlanes and a Cycle property",
+    "lines": [
+      "On a board, the Display panel has a new Swimlanes choice: team, parent issue, cycle, assignee or priority. Each lane is a row of the same columns, and you can fold a lane. Drag a card to another column to change its status. The panel also has a new Cycle property for rows and cards."
+    ]
+  },
+  {
+    "id": "2026-12-02-timeline-pages",
+    "date": "2026-12-02",
+    "title": "Team and initiative timelines",
+    "lines": [
+      "Each team now has a Timeline page in the sidebar, and an initiative page has a Show timeline button. They draw the projects on the same date axis as the Projects page. You can also drag a milestone to a new date, or focus it and use the arrow keys, then press Enter to save. Undo is in the message."
+    ]
+  },
+  {
+    "id": "2026-12-02-pulse-follow-ups",
+    "date": "2026-12-02",
+    "title": "Pulse shows initiative updates and has a summary hour",
+    "lines": [
+      "The Pulse page now lists updates of initiatives as well as projects. For me adds the projects you are a member of and the initiatives you own. You see only what you have access to. An admin can now choose the hour of the Pulse summary under Settings, Notifications, Pulse."
+    ]
+  },
+  {
+    "id": "2026-12-02-project-template-from-project",
+    "date": "2026-12-02",
+    "title": "Save a project as a template",
+    "lines": [
+      "On a project page, admins now see Save as template. It copies the project's description, status, lead, labels, open milestones and open issues into a new project template. You can also edit the template content, emoji and each preset issue's description, estimate and due day in Settings, Project templates."
+    ]
+  },
+  {
+    "id": "2026-12-02-customers-follow-ups",
+    "date": "2026-12-02",
+    "title": "Customers: more filters and Load more",
+    "lines": [
+      "The Advanced filter now has Customer, Customer tier, Customer revenue and Has a customer request. The Customers page and the request lists show 100 rows at a time, with a Load more button. The issue list API can sort by the number of customer requests or by customer revenue (orderBy customerRequests or customerRevenue)."
+    ]
+  },
+  {
+    "id": "2026-12-02-initiative-updates",
+    "date": "2026-12-02",
+    "title": "Initiative updates and health",
+    "lines": [
+      "An initiative page now has an Updates section. Post an update with a health word (on track, at risk or off track) and some text. The latest update sets the initiative's health, which shows on the page and in the initiatives list. The page also counts the active projects by the health of their latest update. You see only the projects you have access to."
+    ]
+  },
+  {
+    "id": "2026-12-02-releases-page",
+    "date": "2026-12-02",
+    "title": "Releases page",
+    "lines": [
+      "Each team now has a Releases page in the sidebar. It shows a board with one column per stage of the release pipeline. You can make a release, move it to another stage, link issues of the team by identifier and read the release notes. Moving a release into a stage that has a target state moves its issues forward. The releases list now has a cursor, and AI agents have the tools list_releases, get_release and save_release."
+    ]
+  },
+  {
+    "id": "2026-12-02-reminders-page",
+    "date": "2026-12-02",
+    "title": "Reminders page and typed times",
+    "lines": [
+      "Documents now have a Remind me button. A new Reminders page in the sidebar lists your pending reminders and lets you cancel them. When you snooze an inbox item or set a reminder, you can type the time, for example tomorrow 9am, in 2 hours or next monday."
+    ]
+  },
+  {
+    "id": "2026-12-02-search-shortcuts",
+    "date": "2026-12-02",
+    "title": "Search shortcuts",
+    "lines": [
+      "In the search box, type @team:KEY, @state:name or @user:name to narrow a search. Use quotes for a name with spaces, for example @state:\"In Progress\". Search also stops a person from running too many searches at once."
+    ]
+  },
+  {
+    "id": "2026-12-02-file-import-dates-comments",
+    "date": "2026-12-02",
+    "title": "File import: dates and comments",
+    "lines": [
+      "The file import can now read created and updated dates and comments from the file. New issues get the file's dates (never a date in the future). Comments are added to new issues; an author who is not a member is named in the comment text, and no login is made. Pick how numeric dates are read (day first or month first). A Jira JSON file can name its story points and epic link fields."
+    ]
+  },
+  {
+    "id": "2026-12-02-initiative-documents",
+    "date": "2026-12-02",
+    "title": "Documents on initiatives",
+    "lines": [
+      "A document can now belong to an initiative. The initiative page lists its documents and lets you add one. A document of an initiative that has a lead team is visible only to people who see that team. You cannot delete an initiative while it has documents: move them first."
+    ]
+  },
+  {
+    "id": "2026-12-02-resend-email-link",
+    "date": "2026-12-02",
+    "title": "Send the old-address link again",
+    "lines": [
+      "While a login email change waits, Settings, Profile has a button that mails a fresh approval link to your old address. The earlier link stops working."
+    ]
+  },
+  {
+    "id": "2026-12-02-digest-step-3",
+    "date": "2026-12-02",
+    "title": "Digest emails skip snoozed items and list project follows",
+    "lines": [
+      "An email digest no longer lists an inbox item you snoozed. It now includes the updates of projects you follow, as short lines with the project name and a link. If you chose no time zone for your digest or quiet hours, the server uses the time zone in your account preferences when that is a named zone."
+    ]
+  },
+  {
+    "id": "2026-12-02-triage-rules-all",
+    "date": "2026-12-02",
+    "title": "More from Triage rules",
+    "lines": [
+      "A team can now run every matching Triage rule in order, not only the first (the first rule to set a field keeps it). An issue you move to another team's Triage meets that team's rules. The preview lists every rule that would run."
+    ]
+  },
+  {
+    "id": "2026-12-02-initiative-project-link",
+    "date": "2026-12-02",
+    "title": "Initiatives on the project page",
+    "lines": [
+      "A project page now links to the initiatives that hold the project. The Projects list API takes an initiative filter, and the Initiatives list API takes a project filter."
+    ]
+  },
+  {
+    "id": "2026-12-02-timeline-dependencies",
+    "date": "2026-12-02",
+    "title": "Dependency lines and initiative groups on the timeline",
+    "lines": [
+      "Turn on Dependencies in the Show menu of the project timeline to see a line from each blocking project to the project it blocks. A violated line is red and dashed. The timeline can also group by Initiative, and groups by status now follow your status order."
+    ]
+  },
+  {
+    "id": "2026-12-02-delegate-display",
+    "date": "2026-12-02",
+    "title": "Delegate on rows and cards",
+    "lines": [
+      "Turn on the Delegate property in Display options to see an issue's delegate on its row and board card. The board can group by delegate. The CSV export has a delegate column. Moving an issue to a team its delegate cannot see clears the delegate."
+    ]
+  },
+  {
+    "id": "2026-12-02-document-subscribe",
+    "date": "2026-12-02",
+    "title": "Subscribe to a document",
+    "lines": [
+      "A new Subscribe button on a document page puts an item in your inbox when someone edits the document or adds a comment. You never get an item for your own change, and you stop getting them if you lose access to the document."
+    ]
+  },
+  {
+    "id": "2026-12-02-date-picker-step-3",
+    "date": "2026-12-02",
+    "title": "Date picker in more places",
+    "lines": [
+      "The project timeline now starts its weeks on your first day of the week (Sunday unless you chose another day in your preferences, so it no longer always starts on Monday). The audit log From and To filters and the snooze and reminder date and time box now use the app date picker and your date format."
+    ]
+  },
+  {
+    "id": "2026-12-01-import-update-existing",
+    "date": "2026-12-01",
+    "title": "File import can update issues",
+    "lines": [
+      "In Settings, Import from a file, a new option updates issues made by an earlier import of the same file. It changes only the cells the file fills in, and it never clears a value."
+    ]
+  },
+  {
+    "id": "2026-12-01-search-old-identifiers",
+    "date": "2026-12-01",
+    "title": "Search finds moved issues",
+    "lines": [
+      "Searching for the old identifier of an issue you moved to another team (for example ORB-12) now finds it. Agents can also move issues with the new move_issue tool."
+    ]
+  },
+  {
+    "id": "2026-11-25-projects-collapse",
+    "date": "2026-11-25",
+    "title": "Projects: a shorter top",
+    "lines": [
+      "The Projects page header is tighter, and a new Hide controls button folds the filter bar and timeline controls away. The browser remembers your choice."
+    ]
+  },
+  {
+    "id": "2026-11-23-inbox-follow-ups",
+    "date": "2026-11-23",
+    "title": "Inbox settings follow you",
+    "lines": [
+      "Your inbox display choices are now saved on the server, so they are the same on every device.",
+      "The Priority tab and the search now look at all your notifications, not only the ones loaded. You can also search by assignee and by priority word."
+    ]
+  },
+  {
+    "id": "2026-11-23-filter-follow-ups",
+    "date": "2026-11-23",
+    "title": "Filter builder: pickers and new rules",
+    "lines": [
+      "In the Advanced filter, people, statuses, labels, projects, teams and priorities now come from a list. You pick them; you no longer type them.",
+      "New rules: Added to cycle (when an issue joined its cycle; older joins are not known), Has a link and Has a file. A slow list now stops after 15 seconds and asks you to narrow the filter."
+    ]
+  },
+  {
+    "id": "2026-11-23-profile-email-leave",
+    "date": "2026-11-23",
+    "title": "Change your login email, leave an org",
+    "lines": [
+      "Settings, Profile lets you change the email you log in with. You confirm with a code sent to the new address and an approval link sent to the old address. Both are needed.",
+      "You can also leave an organization yourself. Your work there stays, but with no author. You cannot leave as the last admin, or if it is your only organization."
+    ]
+  },
+  {
+    "id": "2026-11-23-comment-threads",
+    "date": "2026-11-23",
+    "title": "Resolve comment threads, issue from a comment",
+    "lines": [
+      "Resolve a comment thread on an issue. It folds into one line with Show and Reopen.",
+      "The More actions menu of a comment has Create issue from comment, Create sub-issue from comment and Copy link.",
+      "An issue made from a comment quotes it and links back to it."
+    ]
+  },
+  {
+    "id": "2026-11-23-density-time-emoticons",
+    "date": "2026-11-23",
+    "title": "Density, time and emoticons",
+    "lines": [
+      "Settings, Appearance: a Compact density makes the issue rows shorter.",
+      "Settings, Preferences: choose a 12 or 24 hour clock and your time zone. Times in the web app use them. The date format you chose applies to the dates in those times too.",
+      "Turn on emoticons to emoji: typing :) and a space in a comment or description makes an emoji. Backspace puts the text back."
+    ]
+  },
+  {
+    "id": "2026-11-23-project-members",
+    "date": "2026-11-23",
+    "title": "Project members",
+    "lines": [
+      "A project can now list its members next to its lead. Open a project and look under Members.",
+      "You can join or leave yourself. An admin or the project lead can add or remove anyone.",
+      "A new member follows the project, with the default choices. Leaving removes that follow, unless you changed it yourself.",
+      "Being a member gives no access. You still see only the teams you can see.",
+      "On the Projects page, My projects shows the projects you are a member of."
+    ]
+  },
+  {
+    "id": "2026-11-23-inbound-webhooks",
+    "date": "2026-11-23",
+    "title": "Inbound webhooks",
+    "lines": [
+      "An admin can add webhooks to a team in Settings, Teams. A tool such as Zapier, a support desk or Sentry (through a relay) posts JSON to the webhook address with its secret in a header, and Launchpad makes an issue in the team.",
+      "The secret shows once when you add the webhook or make a new one. A Sentry kind reads Sentry alerts, and the generic kind reads title, description, priority and labels."
+    ]
+  },
+  {
+    "id": "2026-11-23-triage-settings",
+    "date": "2026-11-23",
+    "title": "Triage settings",
+    "lines": [
+      "An admin can now switch Triage off for a team, and require a priority before an issue leaves Triage. Open Settings, Teams, Triage.",
+      "A team can also list the people on duty for Triage, with a rotation by day or week. A new Triage issue then notifies them in their inbox (their own notification settings still apply), or goes to the person on duty. The rotation uses UTC days and weeks. A tool can set the list through the API with a human admin's token."
+    ]
+  },
+  {
+    "id": "2026-11-23-triage-rules",
+    "date": "2026-11-23",
+    "title": "Triage rules",
+    "lines": [
+      "An admin can now set rules for each team. When an issue enters Triage, the first rule that matches can set the assignee, the project and the priority, and add labels. You can assign to an agent user. Open Settings, Triage rules.",
+      "A rule never gives access, and the issue history names the rule that made each change. A Preview button shows what the rules would do to one issue, with no change."
+    ]
+  },
+  {
+    "id": "2026-11-20-dashboards",
+    "date": "2026-11-23",
+    "title": "Dashboards",
+    "lines": [
+      "A new Dashboards page holds saved insights as charts, metrics and tables. Use Add to dashboard on the Insights page to put one on a dashboard; the same insight can sit on many.",
+      "A dashboard can be personal, for the whole workspace or for one team. Its filters apply to every widget. You always see numbers only for the issues you may see."
+    ]
+  },
+  {
+    "id": "2026-11-23-issue-delegate",
+    "date": "2026-11-23",
+    "title": "Delegate an issue to an agent",
+    "lines": [
+      "An issue can now have a delegate: an agent that works on it while a person stays the assignee. Pick one with the Delegate button on the issue.",
+      "Filter lists by Delegate. An agent's own issue list also shows the issues delegated to it. Agents are not notified."
+    ]
+  },
+  {
+    "id": "2026-11-20-insights",
+    "date": "2026-11-23",
+    "title": "Insights",
+    "lines": [
+      "A new Insights page in the sidebar measures your issues: how many, how much effort, cycle time, lead time, triage time and age.",
+      "Slice by team, status, assignee, label, project, cycle, priority or by week or month, and add a second slice as colour. Click a bar to open those issues (for most slices). Every chart has a table, and you can export it as CSV."
+    ]
+  },
+  {
+    "id": "2026-11-23-pulse",
+    "date": "2026-11-23",
+    "title": "Pulse",
+    "lines": [
+      "Pulse is a new page in the sidebar. It lists project updates in three tabs: For me (projects you lead or follow), Popular (updates with the most reactions in the last 30 days) and Recent.",
+      "You can get a daily or weekly summary of those updates in your inbox. It is off by default. Choose how often under Settings, Notifications, Pulse. An admin sets the default for the organisation there too. Email for the summary is off until you turn it on.",
+      "Under the same heading you choose when Pulse shows in the sidebar: always, only with new updates, or never. You only see updates of projects you can access."
+    ]
+  },
+  {
+    "id": "2026-11-23-project-templates",
+    "date": "2026-11-23",
+    "title": "Project templates",
+    "lines": [
+      "Admins can make project templates in Settings: teams, status, lead, labels, dates, milestones and issues with sub-issues.",
+      "The New project dialog has a Template picker. The project, its milestones and its issues are made together."
+    ]
+  },
+  {
+    "id": "2026-11-23-move-issue-team",
+    "date": "2026-11-23",
+    "title": "Move an issue to another team",
+    "lines": [
+      "Use Move to team on an issue, or on the selected issues, to move them to another team. The issue gets a new identifier. The old identifier still opens it, in links, branches and merge requests.",
+      "The state and the labels are matched in the new team. The cycle is left behind, and the message tells you what was not carried over. Undo moves the issue back."
+    ]
+  },
+  {
+    "id": "2026-11-23-sub-issue-templates",
+    "date": "2026-11-23",
+    "title": "Sub-issue templates and Shift C",
+    "lines": [
+      "An issue template can list other templates as sub-issue templates. When you make an issue from it, the dialog offers to make the sub-issues too.",
+      "Press Shift C to make an issue from a template: the New issue dialog opens with the Template picker open."
+    ]
+  },
+  {
+    "id": "2026-11-23-issue-templates",
+    "date": "2026-11-23",
+    "title": "Issue templates",
+    "lines": [
+      "Admins can make issue templates in Settings, for the whole org or for one team.",
+      "The New issue dialog has a Template picker. A team can have a default template that the dialog starts from."
+    ]
+  },
+  {
+    "id": "2026-11-23-token-teams",
+    "date": "2026-11-23",
+    "title": "Limit an API token to teams",
+    "lines": [
+      "When you make an API token, you can pick the teams it may see. All other teams answer as not found.",
+      "A token never sees more than its owner. The token list shows its teams. To change them, make a new token."
+    ]
+  },
+  {
+    "id": "2026-11-21-cycle-planning",
+    "date": "2026-11-21",
+    "title": "Cycle planning settings",
+    "lines": [
+      "An admin can now give a team a default estimate for unestimated issues, so the points graph counts them. The weekend of the cycle graph can follow your team: pick its days in Settings, Teams.",
+      "A team can also count issues that finish soon after a cycle ends in the old cycle. An admin can also change these settings from an agent with the new MCP tool update_team_cycle_settings."
+    ]
+  },
+  {
+    "id": "2026-11-20-display-options-sync",
+    "date": "2026-11-20",
+    "title": "Display options follow you",
+    "lines": [
+      "The Display options of a list or board now follow you to every device you sign in on. A personal saved view holds them too.",
+      "You can group by Cycle. A group header shows the estimate total next to its count."
+    ]
+  },
+  {
+    "id": "2026-11-20-customers",
+    "date": "2026-11-20",
+    "title": "Customers and customer requests",
+    "lines": [
+      "A new Customers page keeps the customers you work for: name, domains, owner, status, tier, size and revenue. Record what a customer asks for as a request, and link it to an issue or a project.",
+      "Issues and projects show a Customers block with their requests. Agents can read them with list_customers and record them with save_customer_request. Issue filters can use customer, customerTier and customerRevenue. Admins can merge duplicates and export the requests as CSV."
+    ]
+  },
+  {
+    "id": "2026-11-20-second-quiet-window",
+    "date": "2026-11-20",
+    "title": "A second quiet window",
+    "lines": [
+      "Quiet hours can now have a second window with its own days and times. Use one for weeknights and one for the weekend. Open Settings, Notifications, Quiet hours.",
+      "Where two windows touch, the quiet time lasts to the end of the later one."
+    ]
+  },
+  {
+    "id": "2026-11-20-email-digest-quiet-hours",
+    "date": "2026-11-20",
+    "title": "Email digest and quiet hours",
+    "lines": [
+      "Choose to get email as an hourly or daily digest instead of one mail for each change. A digest skips what you already read in the inbox. Open Settings, Notifications.",
+      "Set quiet hours to stop email, push and personal webhooks at night. Held email goes out after the window as one digest. The inbox always keeps every update."
+    ]
+  },
+  {
+    "id": "2026-11-20-document-history",
+    "date": "2026-11-20",
+    "title": "Document history and resolvable comments",
+    "lines": [
+      "A document now keeps earlier versions. The API lists them, reads one and restores one (a restore is a new edit).",
+      "A comment on a document can quote a passage, and its thread can be resolved and reopened. The quote stays when the text changes."
+    ]
+  },
+  {
+    "id": "2026-11-20-link-cards",
+    "date": "2026-11-20",
+    "title": "Link cards",
+    "lines": [
+      "A link on an issue shows as a card with the title and the host: Figma, Notion, Google Docs, Atlassian and more. Launchpad does not fetch the page."
+    ]
+  },
+  {
+    "id": "2026-11-20-guest-access",
+    "date": "2026-11-20",
+    "title": "Guest access has a name",
+    "lines": ["The Selected teams hint now calls it a guest."]
+  },
+  {
+    "id": "2026-11-20-file-import",
+    "date": "2026-11-20",
+    "title": "Import from a CSV or Jira file",
+    "lines": [
+      "An admin can add issues from a CSV file or a Jira CSV or JSON export. Preview first: it is the real import, rolled back. Nobody is notified and no users are made.",
+      "Issues get the import date, and a Done issue gets the import time as its completed time. Open Settings, Import from a file."
+    ]
+  },
+  {
+    "id": "2026-11-20-date-format",
+    "date": "2026-11-20",
+    "title": "Choose how dates read",
+    "lines": [
+      "Settings, Preferences has a new Date format: YYYY-MM-DD, DD/MM/YYYY or MM/DD/YYYY. It applies to date fields and to day labels on projects.",
+      "The calendar of a cycle's Change dates dialog marks the first and last day of the team's cycles."
+    ]
+  },
+  {
+    "id": "2026-11-20-names-follow-ups",
+    "date": "2026-11-20",
+    "title": "Names setting: mail, lead sort and avatars",
+    "lines": [
+      "Notification emails name who made the change as your Names setting says: full name or username.",
+      "Sorting projects by lead orders them by the name you see.",
+      "The initials in the avatars of pickers, comments and the activity follow the setting too."
+    ]
+  },
+  {
+    "id": "2026-11-20-terminal-handles",
+    "date": "2026-11-20",
+    "title": "Terminal theme shows @handles",
+    "lines": [
+      "In the Terminal theme, issue rows and board cards show the assignee as @username instead of the initials.",
+      "In issue rows, screen readers still read the full name. The @handle text cannot be selected or copied."
+    ]
+  },
+  {
+    "id": "2026-11-20-triage-suggestions",
+    "date": "2026-11-20",
+    "title": "Triage suggestions",
+    "lines": [
+      "An issue in Triage now shows hints: possible duplicates, labels and an assignee. Accept one to apply it, or Dismiss it. Nothing is applied by itself.",
+      "The hints come from similar issue titles and from the reporter's recent issues, made on your server by fixed rules. No AI and no outside service. You only get hints from teams you can see."
+    ]
+  },
+  {
+    "id": "2026-11-20-comment-drafts",
+    "date": "2026-11-20",
+    "title": "Comment drafts",
+    "lines": [
+      "A comment you start and do not send is now saved on every device, for 6 months.",
+      "Find it in Drafts in the sidebar, next to your unsent issues."
+    ]
+  },
+  {
+    "id": "2026-11-20-clear-description-history",
+    "date": "2026-11-20",
+    "title": "Clear description history",
+    "lines": [
+      "An admin can now clear the description history of an issue from the history dialog. Only the current text stays; the old text is deleted for good.",
+      "Admins can also purge old history for a whole org or one team through the API."
+    ]
+  },
+  {
+    "id": "2026-11-20-search-palette",
+    "date": "2026-11-20",
+    "title": "Search in the Cmd+K palette",
+    "lines": [
+      "The Cmd+K (Ctrl+K) palette now uses the full-text search. It finds issues and projects, and shows a short line of the text that matched. Your recent searches and recent issues show when the box is empty. They are private to you, and you can clear them there.",
+      "On an issue list, Cmd+F (Ctrl+F) now goes to that list's search box. Press it a second time to use the browser's own find."
+    ]
+  },
+  {
+    "id": "2026-11-20-audit-log-more",
+    "date": "2026-11-20",
+    "title": "Audit log: CSV and the platform log",
+    "lines": [
+      "Org admins can download the audit log as a CSV file. Open Settings, Audit log, then Download CSV. The file follows your filters.",
+      "Platform admins have a new page, Settings, Platform audit log, for changes to the install: platform admins, platform settings, move files and backups. Commands run on the server now leave a row too."
+    ]
+  },
+  {
+    "id": "2026-11-20-webhook-follow-ups",
+    "date": "2026-11-20",
+    "title": "More control over webhooks",
+    "lines": [
+      "You can now send a dead or skipped delivery again from the delivery log, filter the log by state, and load older rows.",
+      "A webhook can send only some events, for example issue created but not issue updated. A webhook that has 10 dead deliveries in a row is switched off, and its row says so. Switch it on again when the receiver works."
+    ]
+  },
+  {
+    "id": "2026-11-20-triage-follow-ups",
+    "date": "2026-11-20",
+    "title": "Triage: copy on duplicate, undo",
+    "lines": [
+      "When you mark a duplicate you can now copy its comments, files and links, relations and followers to the original. Nothing is moved or deleted.",
+      "After a decision, an Undo button brings the issue back to Triage. A snooze that ended by the clock now returns at the top of the queue."
+    ]
+  },
+  {
+    "id": "2026-11-20-documents-screen",
+    "date": "2026-11-20",
+    "title": "Documents in the web app",
+    "lines": [
+      "The sidebar has a Documents page. It lists every document you can see, with search. Open one to read it, edit the title and text, and add comments. New document makes one.",
+      "A project has a Documents tab. A team has a Documents link in the sidebar. A cycle has a Documents link in its header, and an issue has a Documents section. A document you cannot see is not listed."
+    ]
+  },
+  {
+    "id": "2026-11-20-document-parents",
+    "date": "2026-11-20",
+    "title": "Documents can belong to a team, an issue or a cycle",
+    "lines": [
+      "Through the API and the MCP tools, a document can now be attached to one team, one issue or one cycle, as well as a project. People who cannot see that team cannot see the document. Filter the list with team, issue or cycle."
+    ]
+  },
+  {
+    "id": "2026-11-20-initiatives",
+    "date": "2026-11-20",
+    "title": "Initiatives",
+    "lines": [
+      "An initiative groups projects under a goal, with a status, an owner, a target date, labels and links. An admin turns the page on in Settings, Organisation.",
+      "The page shows the projects of each initiative and how far their issues are done. You see only the projects you have access to."
+    ]
+  },
+  {
+    "id": "2026-11-20-recurring-issues",
+    "date": "2026-11-20",
+    "title": "Recurring issues",
+    "lines": [
+      "A team can now make an issue again and again: every day, every few weeks, every month. Open Settings, Teams, Recurring issues to add, pause or delete one. A new issue is made at 00:01 in the team's time zone, within about 5 minutes. The first issue comes at the next due time, not today. After downtime you get one issue, not several.",
+      "On any issue, press Make recurring to copy its title, description, priority, estimate and assignee into a schedule. Changing a schedule does not change issues it already made. A schedule pauses by itself if its creator leaves or loses the team, and the page says why."
+    ]
+  },
+  {
+    "id": "2026-11-20-recurring-issues-options",
+    "date": "2026-11-20",
+    "title": "More for recurring issues",
+    "lines": [
+      "The new issue dialog has a Repeat chip. Pick every day, week or month (or every N), the weekdays of a weekly one and the time of day. The issue is made now, and a copy follows at each due time. A copy keeps the labels.",
+      "In Settings, Teams, Recurring issues you can now edit a schedule: its title, repeat, weekdays, time, start date, due offset and labels. A schedule can wait until its last issue is done. Each schedule links to the last issue it made. An org holds up to 200 schedules."
+    ]
+  },
+  {
+    "id": "2026-11-19-display-options",
+    "date": "2026-11-19",
+    "title": "Display options for lists and boards",
+    "lines": [
+      "A new Display button in the filter bar sets how an issue page looks. Order by status, due date or title, and reverse the order. Group by none, team or parent issue.",
+      "Hide sub-issues or old completed issues. Choose which properties show on each row and card, such as due date, estimate, created and updated. The board card Created line is now a choice and is off by default, so phones lose it until you turn it on. The choices are kept per page in this browser."
+    ]
+  },
+  {
+    "id": "2026-11-19-follow-a-project",
+    "date": "2026-11-19",
+    "title": "Follow a project",
+    "lines": [
+      "Press Follow on a project page to hear about its new issues, completed or canceled issues, project updates and description changes.",
+      "Choose what you hear for each project on the page, or under Settings, Notifications.",
+      "By default a followed project tells you in the inbox only (email and push are off), and description changes are off. Change both under Settings, Notifications."
+    ]
+  },
+  {
+    "id": "2026-11-19-change-request-outcomes",
+    "date": "2026-11-19",
+    "title": "Change request outcomes",
+    "lines": [
+      "You now hear when a change request linked to an issue assigned to you is approved, gets changes requested, is merged or is closed.",
+      "The new Change requests setting is in Settings, Notifications. It is on in the inbox and off for email."
+    ]
+  },
+  {
+    "id": "2026-11-19-snooze-reminders",
+    "date": "2026-11-19",
+    "title": "Snooze and reminders",
+    "lines": [
+      "Snooze an inbox row until later today, tomorrow, next Monday or a time you pick. It comes back unread, at the top. The Snoozed tab lists the rows that wait.",
+      "Remind me is on every issue and project. At the time one inbox row arrives, for you only. Delete read removes the notifications you have read."
+    ]
+  },
+  {
+    "id": "2026-11-19-cycle-calendar",
+    "date": "2026-11-19",
+    "title": "Cycle calendar",
+    "lines": [
+      "Settings has a new Calendar page. It gives you a private link that Google Calendar, Apple Calendar and Outlook can subscribe to. The calendar shows the current and next cycles of your teams.",
+      "You can also download the cycles as a .ics file. Make a new link at any time to stop the old one."
+    ]
+  },
+  {
+    "id": "2026-11-19-subissue-automation",
+    "date": "2026-11-19",
+    "title": "Sub-issue automation",
+    "lines": [
+      "Two new team options: close the parent when every sub-issue of the team is Done or Canceled and at least one is Done, and close open sub-issues when the parent is Done or Canceled.",
+      "Both are off by default. Sub-issues of other teams and archived ones are not counted. Moving a parent to Done also marks ALL its open sub-issues Done: use Canceled to drop work you did not do."
+    ]
+  },
+  {
+    "id": "2026-11-19-milestones",
+    "date": "2026-11-19",
+    "title": "Milestones",
+    "lines": [
+      "A project's milestones show their progress and the current milestone. Drag them to reorder.",
+      "Group or filter a project's issues by milestone, delete a milestone, or convert it to a project.",
+      "A new issue in a project suggests the current milestone."
+    ]
+  },
+  {
+    "id": "2026-11-19-date-picker",
+    "date": "2026-11-19",
+    "title": "A date picker that follows your first day",
+    "lines": [
+      "Date fields now have a calendar. The week starts on the day you chose in Settings, Preferences.",
+      "You can still type a date as YYYY-MM-DD. Press the down arrow in the field to open the calendar."
+    ]
+  },
+  {
+    "id": "2026-11-19-names-everywhere",
+    "date": "2026-11-19",
+    "title": "Names or usernames, everywhere",
+    "lines": [
+      "The Names setting now also applies to reactions, linked change request authors, project lead pickers, the project lead filter and the undo message."
+    ]
+  },
+  {
+    "id": "2026-11-19-inbox-options",
+    "date": "2026-11-19",
+    "title": "Inbox: priority, grouping and search",
+    "lines": [
+      "The inbox has a Priority tab (assignments and mentions by default) and a Display menu: show unread first, group by issue, type or day, and the badge style. Choices stay on this device.",
+      "Search the inbox with /. Press R to mark all read, Shift+S to unsubscribe from the issue of the focused row, and G then I to open the inbox from anywhere."
+    ]
+  },
+  {
+    "id": "2026-11-19-project-timeline",
+    "date": "2026-11-19",
+    "title": "Timeline for projects",
+    "lines": [
+      "The Projects page has a new Timeline layout. Each project is a bar from its start date to its target date, with milestones as markers and a Today line.",
+      "Zoom by day, week, month or quarter. Group by status or lead. Pick a team to shade its cycles. Drag a bar to move the dates, or focus it and use the arrow keys, then press Enter. Undo is in the message that follows."
+    ]
+  },
+  {
+    "id": "2026-11-19-project-graph",
+    "date": "2026-11-19",
+    "title": "Project graph",
+    "lines": [
+      "A started or paused project now has a Graph section: scope, started and completed points over time, completed points per week, the target date, and a breakdown by assignee and label. After one week of data it predicts a finish date.",
+      "The graph starts the day this update is deployed. Scope that is deleted, moved out or canceled shows as a drop."
+    ]
+  },
+  {
+    "id": "2026-11-19-cycle-capacity",
+    "date": "2026-11-19",
+    "title": "Cycle capacity",
+    "lines": [
+      "A cycle page now shows if the planned load fits the team's recent velocity.",
+      "Velocity is the average of the last three completed cycles, in points or, with no estimates, in issues."
+    ]
+  },
+  {
+    "id": "2026-11-19-account-preferences",
+    "date": "2026-11-19",
+    "title": "Account preferences",
+    "lines": [
+      "Settings, Preferences: choose where Launchpad opens, the first day of the week, full names or usernames, and the key that sends a comment.",
+      "Two switches assign new issues to you, and assign you when you start an issue.",
+      "Settings, Appearance: font size, underlined links and a pointer cursor."
+    ]
+  },
+  {
+    "id": "2026-11-19-theme-flourishes",
+    "date": "2026-11-19",
+    "title": "More of the Terminal and Paper themes",
+    "lines": [
+      "Terminal: labels read #name, selects show a v arrow, the sidebar head reads name@launchpad:~, the issue list title starts with $, and the active view button is inverted.",
+      "Paper: label pills and avatars are outlined, and a small LAUNCHPAD line sits over the issue list title."
+    ]
+  },
+  {
+    "id": "2026-11-19-advanced-filters",
+    "date": "2026-11-19",
+    "title": "Advanced filters",
+    "lines": [
+      "The filter bar has a new Advanced button. Build rules with is either of, is not, has any, all or none of a label, dates (before, after, last N days, month, quarter), blockers and more.",
+      "Group rules with All of, Any of and None of. A saved view keeps the advanced filter, and a link to the list holds it too. Agents can pass the same filter to list_issues."
+    ]
+  },
+  {
+    "id": "2026-11-19-project-update-edit",
+    "date": "2026-11-19",
+    "title": "Edit and delete project updates",
+    "lines": [
+      "You can edit or delete your own project updates. An edited update shows (edited).",
+      "Copy an update as Markdown or copy its link. Projects with an overdue update show a warning mark, and you can filter them."
+    ]
+  },
+  {
+    "id": "2026-11-19-team-automations",
+    "date": "2026-11-19",
+    "title": "Team automations and the archive",
+    "lines": [
+      "An admin can now cancel stale Backlog and Todo issues by itself, and archive closed issues after a time. Both are off by default. Canceled issues show as system moves in the history, and nobody is notified. Open Settings, Teams, Automations.",
+      "Each team has an Archive page in the sidebar. Search archived issues and restore one. You can also archive a completed or canceled issue by hand with Archive issue on its page."
+    ]
+  },
+  {
+    "id": "2026-11-19-cycle-schedule",
+    "date": "2026-11-19",
+    "title": "Cycle schedule options",
+    "lines": [
+      "Admins can set a cooldown between cycles and how many upcoming cycles to keep.",
+      "A team can add started and completed issues to the current cycle by itself. See Settings, Teams, Options."
+    ]
+  },
+  {
+    "id": "2026-11-19-project-resources",
+    "date": "2026-11-19",
+    "title": "Links on a project",
+    "lines": [
+      "A project page has a Resources section. Add links to a design, a spec or a dashboard, each with a label.",
+      "Change the order with the Up and Down buttons. A project holds up to 20 links."
+    ]
+  },
+  {
+    "id": "2026-11-19-chat-teams",
+    "date": "2026-11-19",
+    "title": "Microsoft Teams chat service",
+    "lines": [
+      "Chat services and personal webhooks can now post to a Microsoft Teams channel through a Workflows webhook URL."
+    ]
+  },
+  {
+    "id": "2026-11-19-my-issues-tabs",
+    "date": "2026-11-19",
+    "title": "My issues has tabs",
+    "lines": [
+      "My issues now has four tabs: Assigned, Created, Subscribed and Activity.",
+      "Assigned groups your issues in focus order. Select issues and press Shift+S or Shift+U to subscribe or unsubscribe."
+    ]
+  },
+  {
+    "id": "2026-11-19-bulk-create",
+    "date": "2026-11-19",
+    "title": "Create several issues at once",
+    "lines": [
+      "Open the command palette and choose Create several issues. Paste one issue per line; an indented line becomes a sub-issue.",
+      "On an issue, Sub-issues from checklist turns the unchecked checklist lines of its description into sub-issues."
+    ]
+  },
+  {
+    "id": "2026-11-19-drafts",
+    "date": "2026-11-19",
+    "title": "Drafts",
+    "lines": [
+      "A new issue you close without creating is now kept as a draft, on every device, for 6 months.",
+      "Find your drafts in Drafts in the sidebar. Open one to finish it, or discard it."
+    ]
+  },
+  {
+    "id": "2026-11-19-project-dependencies",
+    "date": "2026-11-19",
+    "title": "Project dependencies",
+    "lines": [
+      "A project can now be blocked by, or block, other projects. Add them in the Dependencies section of the project page.",
+      "The project list marks them and has a Dependencies filter. A dependency is violated when the blocked project starts before the blocking project's target date."
+    ]
+  },
+  {
+    "id": "2026-11-19-description-history",
+    "date": "2026-11-19",
+    "title": "Description history",
+    "lines": [
+      "An issue now keeps earlier versions of its description.",
+      "Open Description history on an issue to compare a version with the current text and restore it."
+    ]
+  },
+  {
+    "id": "2026-11-19-cycle-graph",
+    "date": "2026-11-19",
+    "title": "Cycle graph: target, on track, success",
+    "lines": [
+      "The cycle chart now has a dotted target line (flat on weekends), a started line, and an On track or Behind label for the running cycle. The cycles list shows the same label.",
+      "A finished cycle shows a success score: done issues count 100 percent, started 25 percent. An admin can measure by issues or by points in Settings, Teams."
+    ]
+  },
+  {
+    "id": "2026-11-19-full-text-search",
+    "date": "2026-11-19",
+    "title": "Full-text search in the API and for agents",
+    "lines": [
+      "A new search finds issues, projects and documents together, ranked. It reads issue titles, descriptions and comments. Type it like a web search: \"quotes\" for an exact phrase, or, -word, or a ticket id such as ORB-12. Open work comes first, archived rows last. It shows only what your team access allows.",
+      "Agents can use it now through the search tool, and GET /search in the API. The search box in the app still uses the old matching for now."
+    ]
+  },
+  {
+    "id": "2026-11-19-audit-log",
+    "date": "2026-11-19",
+    "title": "Audit log",
+    "lines": [
+      "Org admins can now see who did what: sign-ins, tokens, invites, members, access and settings. Open Settings, Audit log. Filter by person, action and date.",
+      "A row holds only ids and fixed words, never a secret, an address or a device. Nobody can edit or delete a row. You choose how long rows are kept, from 30 to 3650 days."
+    ]
+  },
+  {
+    "id": "2026-11-19-webhooks",
+    "date": "2026-11-19",
+    "title": "Webhooks",
+    "lines": [
+      "An admin can now send the events of one team to their own service. Each post is signed, so the receiver can check that it came from Launchpad. A post holds ids and field names, never a title or a comment. Open Settings, Webhooks.",
+      "The signing secret is shown once. You can make a new secret at any time: the old one keeps working for 24 hours. The delivery log shows each try and its status."
+    ]
+  },
+  {
+    "id": "2026-11-19-triage-inbox",
+    "date": "2026-11-19",
+    "title": "The Triage inbox",
+    "lines": [
+      "Each team has a Triage page in the sidebar with the number of open issues. Work the queue with the keys: a accepts, d declines, m marks a duplicate, s snoozes, j and k move.",
+      "A duplicate is linked to the original and closed. Its comments and files stay where they are. A snooze is yours alone: it hides the issue from your queue until a time, or until someone else comments or changes it. It is not the notification snooze."
+    ]
+  },
+  {
+    "id": "2026-11-18-whats-new",
+    "date": "2026-11-18",
+    "title": "What's new button",
+    "lines": [
+      "A new button next to the inbox shows what changed in each deploy.",
+      "A dot means there is an entry you have not seen. Opening the list clears it."
+    ]
+  }
+]

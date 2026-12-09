@@ -5,6 +5,7 @@ import { fetchSession, addUserChangedHandler, forgetSignedInUser, logout as apiL
 import { keys } from '../../api/keys';
 import { resetOwnWrites, resetThemeWrites } from '../../api/queries';
 import { applyLook } from '../../lib/theme';
+import { clearAllDrafts } from '../../lib/drafts';
 import { usingBearer } from '../../api/http';
 import type { Session } from '../../api/types';
 import { ErrorState, Spinner } from '../../ui/States';
@@ -47,6 +48,7 @@ export function useClearSignedIn() {
   const qc = useQueryClient();
   return async () => {
     forgetSignedInUser();
+    clearAllDrafts(); // LAUN-266: unsent issues and comments stay in this browser only until sign-out
     resetOwnWrites(qc);
     // LAUN-235 (decisions-T42 #23): the theme is the person's; the login page and the next person start in Linear.
     applyLook('linear');

@@ -35,7 +35,7 @@ func (q *Queries) GetTokenAuthState(ctx context.Context, id uuid.UUID) (GetToken
 }
 
 const getTokenByHash = `-- name: GetTokenByHash :one
-SELECT t.id, t.user_id, t.org_id, t.kind, t.scopes, t.expires_at, t.revoked_at, t.last_used_at,
+SELECT t.id, t.user_id, t.org_id, t.kind, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.team_limited,
        u.username, u.name AS user_name, u.email AS user_email, u.is_agent, u.deactivated_at,
        u.is_platform_admin
 FROM api_tokens t
@@ -52,6 +52,7 @@ type GetTokenByHashRow struct {
 	ExpiresAt       *time.Time
 	RevokedAt       *time.Time
 	LastUsedAt      *time.Time
+	TeamLimited     bool
 	Username        string
 	UserName        string
 	UserEmail       *string
@@ -73,6 +74,7 @@ func (q *Queries) GetTokenByHash(ctx context.Context, tokenHash []byte) (GetToke
 		&i.ExpiresAt,
 		&i.RevokedAt,
 		&i.LastUsedAt,
+		&i.TeamLimited,
 		&i.Username,
 		&i.UserName,
 		&i.UserEmail,
@@ -84,21 +86,22 @@ func (q *Queries) GetTokenByHash(ctx context.Context, tokenHash []byte) (GetToke
 }
 
 const insertAPIToken = `-- name: InsertAPIToken :one
-INSERT INTO api_tokens (user_id, org_id, kind, name, token_hash, prefix, scopes, created_by, expires_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-RETURNING id, user_id, org_id, kind, name, token_hash, prefix, scopes, created_by, created_at, expires_at, last_used_at, revoked_at
+INSERT INTO api_tokens (user_id, org_id, kind, name, token_hash, prefix, scopes, created_by, expires_at, team_limited)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, user_id, org_id, kind, name, token_hash, prefix, scopes, created_by, created_at, expires_at, last_used_at, revoked_at, team_limited
 `
 
 type InsertAPITokenParams struct {
-	UserID    uuid.UUID
-	OrgID     *uuid.UUID
-	Kind      string
-	Name      string
-	TokenHash []byte
-	Prefix    string
-	Scopes    []string
-	CreatedBy *uuid.UUID
-	ExpiresAt *time.Time
+	UserID      uuid.UUID
+	OrgID       *uuid.UUID
+	Kind        string
+	Name        string
+	TokenHash   []byte
+	Prefix      string
+	Scopes      []string
+	CreatedBy   *uuid.UUID
+	ExpiresAt   *time.Time
+	TeamLimited bool
 }
 
 // scope: system
@@ -113,6 +116,7 @@ func (q *Queries) InsertAPIToken(ctx context.Context, arg InsertAPITokenParams) 
 		arg.Scopes,
 		arg.CreatedBy,
 		arg.ExpiresAt,
+		arg.TeamLimited,
 	)
 	var i ApiToken
 	err := row.Scan(
@@ -129,8 +133,29 @@ func (q *Queries) InsertAPIToken(ctx context.Context, arg InsertAPITokenParams) 
 		&i.ExpiresAt,
 		&i.LastUsedAt,
 		&i.RevokedAt,
+		&i.TeamLimited,
 	)
 	return i, err
+}
+
+const insertTokenTeams = `-- name: InsertTokenTeams :exec
+INSERT INTO token_teams (org_id, token_id, team_id)
+SELECT $1::uuid, $2::uuid, unnest($3::uuid[])
+ON CONFLICT DO NOTHING
+`
+
+type InsertTokenTeamsParams struct {
+	OrgID   uuid.UUID
+	TokenID uuid.UUID
+	TeamIds []uuid.UUID
+}
+
+// scope: admin
+// LAUN-300 (decisions-T67): the teams a new token is limited to. Runs in the
+// transaction that inserts the token; the ids were resolved in the org.
+func (q *Queries) InsertTokenTeams(ctx context.Context, arg InsertTokenTeamsParams) error {
+	_, err := q.db.Exec(ctx, insertTokenTeams, arg.OrgID, arg.TokenID, arg.TeamIds)
+	return err
 }
 
 const listMySessions = `-- name: ListMySessions :many
@@ -186,8 +211,43 @@ func (q *Queries) ListMySessions(ctx context.Context, arg ListMySessionsParams) 
 	return items, nil
 }
 
+const listOrgTokenTeamKeys = `-- name: ListOrgTokenTeamKeys :many
+SELECT tt.token_id, t.key
+FROM token_teams tt
+JOIN teams t ON t.org_id = tt.org_id AND t.id = tt.team_id
+WHERE tt.org_id = $1
+ORDER BY t.key
+`
+
+type ListOrgTokenTeamKeysRow struct {
+	TokenID uuid.UUID
+	Key     string
+}
+
+// scope: admin
+// The team keys of every team-limited token of the org, for the token list.
+func (q *Queries) ListOrgTokenTeamKeys(ctx context.Context, orgID uuid.UUID) ([]ListOrgTokenTeamKeysRow, error) {
+	rows, err := q.db.Query(ctx, listOrgTokenTeamKeys, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOrgTokenTeamKeysRow{}
+	for rows.Next() {
+		var i ListOrgTokenTeamKeysRow
+		if err := rows.Scan(&i.TokenID, &i.Key); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOrgTokens = `-- name: ListOrgTokens :many
-SELECT t.id, t.kind, t.name, t.prefix, t.scopes, t.created_at, t.expires_at, t.last_used_at, t.revoked_at,
+SELECT t.id, t.kind, t.name, t.prefix, t.scopes, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.team_limited,
        u.id AS user_id, u.username, u.name AS user_name
 FROM api_tokens t
 JOIN users u ON u.id = t.user_id
@@ -196,18 +256,19 @@ ORDER BY t.created_at DESC, t.id
 `
 
 type ListOrgTokensRow struct {
-	ID         uuid.UUID
-	Kind       string
-	Name       string
-	Prefix     string
-	Scopes     []string
-	CreatedAt  time.Time
-	ExpiresAt  *time.Time
-	LastUsedAt *time.Time
-	RevokedAt  *time.Time
-	UserID     uuid.UUID
-	Username   string
-	UserName   string
+	ID          uuid.UUID
+	Kind        string
+	Name        string
+	Prefix      string
+	Scopes      []string
+	CreatedAt   time.Time
+	ExpiresAt   *time.Time
+	LastUsedAt  *time.Time
+	RevokedAt   *time.Time
+	TeamLimited bool
+	UserID      uuid.UUID
+	Username    string
+	UserName    string
 }
 
 // scope: admin
@@ -230,6 +291,7 @@ func (q *Queries) ListOrgTokens(ctx context.Context, orgID *uuid.UUID) ([]ListOr
 			&i.ExpiresAt,
 			&i.LastUsedAt,
 			&i.RevokedAt,
+			&i.TeamLimited,
 			&i.UserID,
 			&i.Username,
 			&i.UserName,
@@ -237,6 +299,39 @@ func (q *Queries) ListOrgTokens(ctx context.Context, orgID *uuid.UUID) ([]ListOr
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTokenTeamIDs = `-- name: ListTokenTeamIDs :many
+SELECT team_id FROM token_teams WHERE org_id = $1 AND token_id = $2
+`
+
+type ListTokenTeamIDsParams struct {
+	OrgID   uuid.UUID
+	TokenID uuid.UUID
+}
+
+// scope: system
+// The teams of one team-limited token, read with the token on every request
+// (the auth middleware) and on every stream page. It is not a viewer query:
+// the token's own list is intersected with the owner's access in Go.
+func (q *Queries) ListTokenTeamIDs(ctx context.Context, arg ListTokenTeamIDsParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listTokenTeamIDs, arg.OrgID, arg.TokenID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var team_id uuid.UUID
+		if err := rows.Scan(&team_id); err != nil {
+			return nil, err
+		}
+		items = append(items, team_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

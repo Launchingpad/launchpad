@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { PersonAvatar, PersonName } from '../../ui/PersonName';
 import { Link, NavLink, Outlet, useLocation, useMatch, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { useOrgSlug } from '../../api/org';
 import { useOrgEvents } from '../../api/events';
 import { useInboxLive } from '../../api/notifications';
 import { useProduct } from '../../api/products';
+import { usePulseSettings } from '../../api/pulse';
 import { useOrgDetail, useOrgList, useProducts, useTeams } from '../../api/queries';
 import { keys } from '../../api/keys';
 import { useAuthedSession, useLogout } from '../auth/session';
@@ -14,27 +16,38 @@ import { useHotkeys } from '../../lib/hotkeys';
 import { useTheme } from '../../lib/theme';
 import { ThemeSync } from '../settings/ThemeSync';
 import { presets } from '../issues/filters';
+import { useSavedViews } from '../views/queries';
+import { sidebarViews } from '../views/sidebarViews';
 import { CreateIssueDialog } from '../issues/CreateIssueDialog';
+import { BulkCreateDialog } from '../issues/BulkCreateDialog';
 import { CommandPalette } from '../palette/CommandPalette';
 import { InboxBell } from '../inbox/InboxBell';
+import { WhatsNewButton } from '../../whatsnew/WhatsNewButton';
 import { UnreadBadge } from '../inbox/InboxControls';
+import { DraftsNavLink } from '../drafts/DraftsNavLink';
 import inboxStyles from '../inbox/inbox.module.css';
 import { ShortcutHelp } from './ShortcutHelp';
+import { FavoritesSection } from './FavoritesSection';
 import { TeamNavItem } from './TeamNavItem';
 import { TeamGroups } from './TeamGroups';
 import { buildGroups } from './sidebarGroups';
 import { AlertStack } from '../../ui/AlertStack';
 import { OnboardingBanner } from '../settings/OnboardingBanner';
 import { SettingsSidebar } from '../settings/SettingsSidebar';
-import { Avatar } from '../../ui/Avatar';
 import { Logo } from '../../ui/Logo';
 import { Menu, type MenuItem } from '../../ui/Menu';
 import {
   IconInbox,
+  IconList,
+  IconClock,
+  IconMerge,
+  IconChart,
   IconProject,
+  IconTarget,
   IconMenu,
   IconMoon,
   IconPlus,
+  IconPulse,
   IconSearch,
   IconStack,
   IconSun,
@@ -53,6 +66,15 @@ export function Shell() {
   const isAdmin = useIsOrgAdmin();
   const canOpenSettings = useCanOpenSettings();
   const teams = useTeams();
+  // Pulse (LAUN-296): "always" shows the entry, "badge" only with unseen updates (and while the page is open),
+  // "never" not at all. An error (an agent token, 403) hides it.
+  const pulse = usePulseSettings();
+  const pulseUnseen = pulse.data?.unseen ?? 0;
+  const onPulse = useLocation().pathname.endsWith('/pulse');
+  const pulseShown =
+    !!pulse.data &&
+    (pulse.data.sidebar === 'always' || (pulse.data.sidebar === 'badge' && (pulseUnseen > 0 || onPulse)));
+  const savedViews = useSavedViews(); // LAUN-253
   const products = useProducts();
   // No product to show: the flat list, exactly as before products (T18 #7).
   const groups = useMemo(
@@ -65,14 +87,14 @@ export function Shell() {
   const productSlug = useMatch('/:org/product/:slug/*')?.params.slug?.toLowerCase();
   const productOnPage = useProduct(productSlug);
   const createHere = useCallback(
-    () =>
-      openCreate(
-        teamMatch
-          ? { team: teamMatch.params.team }
-          : productSlug && productOnPage.data?.teams.length
-            ? { firstTeams: productOnPage.data.teams.map((t) => t.key) }
-            : {},
-      ),
+    (pickTemplate?: boolean) => {
+      const here = teamMatch
+        ? { team: teamMatch.params.team }
+        : productSlug && productOnPage.data?.teams.length
+          ? { firstTeams: productOnPage.data.teams.map((t) => t.key) }
+          : {};
+      openCreate(pickTemplate ? { ...here, pickTemplate: true } : here);
+    },
     [openCreate, teamMatch, productSlug, productOnPage.data],
   );
   // Settings replace the app sidebar with their own (LAUN-26).
@@ -83,8 +105,26 @@ export function Shell() {
   const conn = useOrgEvents(org, onUnauthorized);
   useInboxLive(org, onUnauthorized);
 
+  // LAUN-294: G then I (within a second, any case, nothing between) opens the inbox. A capture listener keeps
+  // the last two keys, so another key between G and I disarms the chord.
+  const keysSeen = useRef<{ key: string; at: number }[]>([]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) return;
+      keysSeen.current = [...keysSeen.current.slice(-1), { key: e.key.toLowerCase(), at: Date.now() }];
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, []);
+  const goInbox = useCallback(() => {
+    const [prev, cur] = keysSeen.current;
+    if (prev?.key === 'g' && cur && cur.at - prev.at < 1000) nav(`/${org}/inbox`);
+  }, [nav, org]);
   useHotkeys({
-    c: createHere,
+    i: goInbox,
+    I: goInbox,
+    c: () => createHere(),
+    C: () => createHere(true), // LAUN-360: New issue from template
     '?': () => setHelpOpen(true),
     'mod+k': () => setPaletteOpen(!paletteOpen),
   });
@@ -149,7 +189,7 @@ export function Shell() {
               trigger={
                 <>
                   <Logo name={orgName} src={logoOf(org)} decorative />
-                  <span className={styles.grow}>{orgName}</span>
+                  <span className={`${styles.grow} ${styles.orgName}`}>{orgName}</span>
                 </>
               }
             />
@@ -162,12 +202,13 @@ export function Shell() {
                 <IconSearch /> Search <kbd style={{ marginLeft: 'auto' }}>⌘K</kbd>
               </button>
               <InboxBell />
+              <WhatsNewButton />
               <button
                 type="button"
                 className={`${ui.btn} ${ui.primary} ${ui.icon}`}
                 aria-label="Create issue"
                 title="Create issue (c)"
-                onClick={createHere}
+                onClick={() => createHere()}
               >
                 <IconPlus />
               </button>
@@ -176,6 +217,24 @@ export function Shell() {
               <NavLink to={`/${org}/inbox`} className={link}>
                 <IconInbox /> Inbox
                 <UnreadBadge className={inboxStyles.navBadge} />
+              </NavLink>
+              {pulseShown && (
+                <NavLink to={`/${org}/pulse`} className={link}>
+                  <IconPulse /> Pulse
+                  {pulseUnseen > 0 && (
+                    <span className={inboxStyles.navBadge} data-testid="pulse-badge">
+                      <span aria-hidden="true">{pulseUnseen > 99 ? '99+' : pulseUnseen}</span>
+                      <span className="sr-only">{pulseUnseen} new</span>
+                    </span>
+                  )}
+                </NavLink>
+              )}
+              <NavLink to={`/${org}/reviews`} className={link}>
+                <IconMerge /> Reviews
+              </NavLink>
+              <DraftsNavLink org={org} link={link} />
+              <NavLink to={`/${org}/reminders`} className={link}>
+                <IconClock /> Reminders
               </NavLink>
               <NavLink to={`/${org}/my-issues`} className={link}>
                 <IconUser /> My issues
@@ -186,6 +245,24 @@ export function Shell() {
               <NavLink to={`/${org}/projects`} className={link}>
                 <IconProject /> Projects
               </NavLink>
+              <NavLink to={`/${org}/insights`} className={link}>
+                <IconChart /> Insights
+              </NavLink>
+              <NavLink to={`/${org}/dashboards`} className={link}>
+                <IconStack /> Dashboards
+              </NavLink>
+              <NavLink to={`/${org}/documents`} end className={link}>
+                <IconList /> Documents
+              </NavLink>
+              <NavLink to={`/${org}/customers`} className={link}>
+                <IconUser /> Customers
+              </NavLink>
+              <FavoritesSection link={link} />
+              {detail.data?.initiativesEnabled && (
+                <NavLink to={`/${org}/initiatives`} className={link}>
+                  <IconTarget /> Initiatives
+                </NavLink>
+              )}
               <div className={styles.section}>Teams</div>
               {groups ? (
                 <TeamGroups groups={groups} link={link} />
@@ -193,6 +270,14 @@ export function Shell() {
                 teams.data?.map((t) => <TeamNavItem key={t.id} team={t} link={link} />)
               )}
               <div className={styles.section}>Views</div>
+              <NavLink to={`/${org}/views`} end className={link}>
+                <IconStack /> All views
+              </NavLink>
+              {sidebarViews(savedViews.data, user.id).map((v) => (
+                <NavLink key={v.id} to={`/${org}/views/${v.id}`} className={link}>
+                  {v.name}
+                </NavLink>
+              ))}
               {presets.map((p) => (
                 <Link
                   key={p.id}
@@ -213,8 +298,10 @@ export function Shell() {
             triggerClassName={styles.orgBtn}
             trigger={
               <>
-                <Avatar name={user.name} username={user.username} />
-                <span className={styles.grow}>{user.name}</span>
+                <PersonAvatar person={user} />
+                <span className={styles.grow}>
+                  <PersonName person={user} />
+                </span>
                 {isAdmin && <span className={styles.badge}>Admin</span>}
               </>
             }
@@ -242,11 +329,12 @@ export function Shell() {
             <IconSearch />
           </button>
           <InboxBell />
+          <WhatsNewButton />
           <button
             type="button"
             className={`${ui.btn} ${ui.primary} ${ui.icon}`}
             aria-label="Create issue"
-            onClick={createHere}
+            onClick={() => createHere()}
           >
             <IconPlus />
           </button>
@@ -264,6 +352,7 @@ export function Shell() {
         </main>
       </div>
       <CreateIssueDialog />
+      <BulkCreateDialog />
       <CommandPalette />
       <ShortcutHelp />
     </div>

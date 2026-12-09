@@ -63,7 +63,7 @@ func TestListIssues(t *testing.T) {
 		NextCursor *string          `json:"nextCursor"`
 	}
 	s.okJSON("list_issues", map[string]any{
-		"assignee": "me", "state": "In Progress", "team": "ORB", "label": "bug", "parentId": "ORB-1",
+		"assignee": "me", "delegate": "me", "state": "In Progress", "team": "ORB", "label": "bug", "parentId": "ORB-1",
 		"priority": 2, "query": "login", "updatedAt": "-P1D", "orderBy": "createdAt", "includeArchived": true,
 		"cycle": "active", "limit": 999, "cursor": "c1",
 	}, &page)
@@ -71,7 +71,7 @@ func TestListIssues(t *testing.T) {
 		t.Errorf("page = %+v", page)
 	}
 	got := q(t, api.requests()[0])
-	want := url.Values{"assignee": {"me"}, "state": {"In Progress"}, "team": {"ORB"}, "label": {"bug"},
+	want := url.Values{"assignee": {"me"}, "delegate": {"me"}, "state": {"In Progress"}, "team": {"ORB"}, "label": {"bug"},
 		"parent": {"ORB-1"}, "priority": {"2"}, "query": {"login"}, "updatedAt": {"-P1D"}, "orderBy": {"createdAt"},
 		"includeArchived": {"true"}, "cycle": {"active"}, "limit": {"250"}, "cursor": {"c1"}}
 	if !reflect.DeepEqual(got, want) {
@@ -97,6 +97,20 @@ func TestListIssues(t *testing.T) {
 	}
 	if r := s.callTool("list_issues", map[string]any{"limit": 0}); !r.IsError {
 		t.Errorf("limit 0 accepted")
+	}
+
+	// LAUN-288: the typed filter goes through as JSON text; a client that serialises it gets the same.
+	filter := map[string]any{"or": []any{map[string]any{"field": "priority", "op": "in", "value": []any{float64(1)}}}}
+	s.okJSON("list_issues", map[string]any{"filter": filter}, nil)
+	rq := api.requests()
+	var sent map[string]any
+	if err := json.Unmarshal([]byte(q(t, rq[len(rq)-1]).Get("filter")), &sent); err != nil || !reflect.DeepEqual(sent, filter) {
+		t.Errorf("filter sent = %v (%v)", sent, err)
+	}
+	b, _ := json.Marshal(filter)
+	s.okJSON("list_issues", map[string]any{"filter": string(b)}, nil)
+	if r := s.callTool("list_issues", map[string]any{"filter": []any{1}}); !r.IsError {
+		t.Errorf("a filter that is no object was accepted")
 	}
 }
 
@@ -185,7 +199,7 @@ func TestSaveIssue_CreateRefusals(t *testing.T) {
 		{"no title", map[string]any{"description": "x"}, `"title" is required`},
 		{"link without url", map[string]any{"title": "x", "links": []any{map[string]any{"title": "MR"}}}, "has no url"},
 		{"link with a stray key", map[string]any{"title": "x", "links": []any{map[string]any{"url": "https://x", "label": "y"}}}, "links must be"},
-		{"unknown argument", map[string]any{"title": "x", "delegate": "me"}, `unknown argument "delegate"`},
+		{"unknown argument", map[string]any{"title": "x", "reviewer": "me"}, `unknown argument "reviewer"`},
 		{"removeLabels on create", map[string]any{"title": "x", "removeLabels": []string{"bug"}}, "only applies to an update"},
 		{"version on create", map[string]any{"title": "x", "version": 3}, "only applies to an update"},
 		{"milestone without project", map[string]any{"title": "x", "milestone": "Beta"}, "needs a project"},
@@ -303,11 +317,11 @@ func TestSaveIssue_UpdateResolvesFromStoredIssue(t *testing.T) {
 	if r := s.callTool("save_issue", map[string]any{"id": "ORB-12", "team": "WEB"}); !r.IsError {
 		t.Errorf("team move accepted")
 	}
-	s.okJSON("save_issue", map[string]any{"id": "ORB-12", "project": nil, "milestone": nil, "cycle": nil, "assignee": nil}, nil)
+	s.okJSON("save_issue", map[string]any{"id": "ORB-12", "project": nil, "milestone": nil, "cycle": nil, "assignee": nil, "delegate": nil}, nil)
 	reqs := api.requests()
 	for i := len(reqs) - 1; i >= 0; i-- {
 		if reqs[i].Method == http.MethodPatch {
-			want := map[string]any{"projectId": nil, "milestoneId": nil, "cycleId": nil, "assignee": nil}
+			want := map[string]any{"projectId": nil, "milestoneId": nil, "cycleId": nil, "assignee": nil, "delegate": nil}
 			if !reflect.DeepEqual(reqs[i].Body, want) {
 				t.Errorf("clear patch = %v", reqs[i].Body)
 			}
@@ -448,6 +462,115 @@ func TestListMilestones(t *testing.T) {
 	}
 }
 
+func TestReact(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, []any{})
+	})
+	s := newSession(t, ProfileFull, api)
+	const up = "0190f5f0-0000-7000-8000-000000000002"
+	s.okJSON("react", map[string]any{"issue": "ORB-1", "emoji": "\U0001F44D"}, nil)
+	s.okJSON("react", map[string]any{"commentId": "cm1", "emoji": "\U0001F44D", "remove": true}, nil)
+	s.okJSON("react", map[string]any{"project": "0190f5f0-0000-7000-8000-000000000001", "projectUpdateId": up, "emoji": "\U0001F389"}, nil)
+	reqs := api.requests()
+	want := []string{"POST /api/v1/orgs/orbit/issues/ORB-1/reactions", "DELETE /api/v1/orgs/orbit/comments/cm1/reactions",
+		"POST /api/v1/orgs/orbit/projects/0190f5f0-0000-7000-8000-000000000001/updates/" + up + "/reactions"}
+	for i, w := range want {
+		if got := reqs[i].Method + " " + reqs[i].Path; got != w {
+			t.Errorf("request %d = %s, want %s", i, got, w)
+		}
+	}
+	if !reflect.DeepEqual(reqs[0].Body, map[string]any{"emoji": "\U0001F44D"}) {
+		t.Errorf("body = %v", reqs[0].Body)
+	}
+	if got := q(t, reqs[1]); got.Get("emoji") != "\U0001F44D" {
+		t.Errorf("delete query = %v", got)
+	}
+	for _, a := range []map[string]any{
+		{"emoji": "\U0001F44D"},
+		{"issueId": "ORB-1", "commentId": "cm1", "emoji": "\U0001F44D"},
+		{"project": "p", "emoji": "\U0001F44D"},
+		{"projectUpdateId": up, "emoji": "\U0001F44D"},
+		{"issueId": "ORB-1"},
+	} {
+		if r := s.callTool("react", a); !r.IsError {
+			t.Errorf("accepted %v", a)
+		}
+	}
+}
+
+func TestCreateIssues(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 201, map[string]any{"items": []any{}})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("create_issues", map[string]any{
+		"team": "ORB", "parentId": "ORB-1", "priority": 2,
+		"issues": []map[string]any{{"title": "a"}, {"title": "b", "parentIndex": 0}},
+	}, nil)
+	reqs := api.requests()
+	last := reqs[len(reqs)-1]
+	if last.Method+" "+last.Path != "POST /api/v1/orgs/orbit/issues/bulk-create" {
+		t.Fatalf("request = %s %s", last.Method, last.Path)
+	}
+	if last.Body["parent"] != "ORB-1" || last.Body["team"] != "ORB" || len(last.Body["issues"].([]any)) != 2 {
+		t.Errorf("body = %v", last.Body)
+	}
+	if r := s.callTool("create_issues", map[string]any{"team": "ORB", "issues": []map[string]any{}}); !r.IsError {
+		t.Error("accepted no issues")
+	}
+}
+
+func TestResolveComment(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"id": "cm1"})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("resolve_comment", map[string]any{"commentId": "cm1"}, nil)
+	s.okJSON("resolve_comment", map[string]any{"commentId": "cm1", "resolved": false}, nil)
+	reqs := api.requests()
+	want := []string{"POST /api/v1/orgs/orbit/comments/cm1/resolve", "POST /api/v1/orgs/orbit/comments/cm1/unresolve"}
+	for i, w := range want {
+		if got := reqs[i].Method + " " + reqs[i].Path; got != w {
+			t.Errorf("request %d = %s, want %s", i, got, w)
+		}
+	}
+	if r := s.callTool("resolve_comment", map[string]any{}); !r.IsError {
+		t.Error("accepted no commentId")
+	}
+}
+
+func TestSaveIssueFromComment(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 201, map[string]any{"id": "i1"})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("save_issue", map[string]any{"fromComment": "cm1", "subIssue": true, "title": "T"}, nil)
+	reqs := api.requests()
+	if got := reqs[0].Method + " " + reqs[0].Path; got != "POST /api/v1/orgs/orbit/comments/cm1/issues" {
+		t.Errorf("request = %s", got)
+	}
+	if !reflect.DeepEqual(reqs[0].Body, map[string]any{"asSubIssue": true, "title": "T"}) {
+		t.Errorf("body = %v", reqs[0].Body)
+	}
+	// Explicit null, empty and false optional keys are ignored.
+	s.okJSON("save_issue", map[string]any{"fromComment": "cm2", "assignee": nil, "labels": nil, "addLabels": []string{}, "description": nil, "title": "", "subIssue": false}, nil)
+	if r := api.requests(); !reflect.DeepEqual(r[1].Body, map[string]any{"asSubIssue": false}) {
+		t.Errorf("body = %v", r[1].Body)
+	}
+	for _, a := range []map[string]any{
+		{"fromComment": "cm1", "team": "ORB"},
+		{"fromComment": "cm1", "id": "ORB-1"},
+		{"subIssue": true, "title": "x"},
+	} {
+		if r := s.callTool("save_issue", a); !r.IsError {
+			t.Errorf("accepted %v", a)
+		}
+	}
+	if n := len(api.requests()); n != 2 {
+		t.Errorf("bad calls reached the API: %d requests", n)
+	}
+}
+
 func TestSaveComment(t *testing.T) {
 	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
 		writeJSON(w, 201, map[string]any{"id": "cm1"})
@@ -582,6 +705,72 @@ func TestProjects(t *testing.T) {
 	if last := reqs[len(reqs)-1]; last.Method != http.MethodPatch || !reflect.DeepEqual(last.Body, map[string]any{"emoji": nil}) {
 		t.Errorf("clear emoji = %+v", last)
 	}
+	// LAUN-275: priority is passed through on create and update (null clears on update) and as a list filter.
+	s.okJSON("save_project", map[string]any{"name": "x", "priority": 2}, nil)
+	reqs = api.requests()
+	if last := reqs[len(reqs)-1]; last.Method != http.MethodPost || last.Body["priority"] != float64(2) {
+		t.Errorf("create priority = %+v", last)
+	}
+	s.okJSON("save_project", map[string]any{"id": projID, "priority": nil}, nil)
+	reqs = api.requests()
+	if last := reqs[len(reqs)-1]; last.Method != http.MethodPatch || !reflect.DeepEqual(last.Body, map[string]any{"priority": nil}) {
+		t.Errorf("clear priority = %+v", last)
+	}
+	s.okJSON("list_projects", map[string]any{"priority": "0,1"}, nil)
+	reqs = api.requests()
+	if got := q(t, reqs[len(reqs)-1]); got.Get("priority") != "0,1" {
+		t.Errorf("list priority query = %v", got)
+	}
+}
+
+// LAUN-348: delete_project calls DELETE on the project and returns the REST
+// error (403 without admin scope, 404 unknown) as a tool error. The reviewer
+// profile has no such tool (TestServer_ReviewerProfile_CannotCallWriteTools).
+func TestDeleteProject(t *testing.T) {
+	status := 204
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		switch {
+		case r.Method == http.MethodDelete && status == 403:
+			writeJSON(w, 403, map[string]any{"error": "admin scope required", "code": "forbidden"})
+		case r.Method == http.MethodDelete && status == 404:
+			writeJSON(w, 404, map[string]any{"error": "not found", "code": "not_found"})
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(204)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/projects"):
+			writeJSON(w, 200, map[string]any{"items": []any{map[string]any{"id": projID, "name": "Launch"}}, "nextCursor": nil})
+		default:
+			writeJSON(w, 200, map[string]any{})
+		}
+	})
+	s := newSession(t, ProfileFull, api)
+	var out map[string]any
+	s.okJSON("delete_project", map[string]any{"project": projID}, &out)
+	reqs := api.requests()
+	if last := reqs[len(reqs)-1]; last.Method != http.MethodDelete || last.Path != "/api/v1/orgs/orbit/projects/"+projID {
+		t.Errorf("request = %+v", last)
+	}
+	if out["deleted"] != true || out["id"] != projID {
+		t.Errorf("result = %v", out)
+	}
+	// By exact name: the list lookup, then DELETE on the id found.
+	n := len(api.requests())
+	s.okJSON("delete_project", map[string]any{"project": "launch"}, &out)
+	byName := api.requests()[n:]
+	if len(byName) != 2 || byName[0].Method != http.MethodGet || !strings.HasSuffix(byName[0].Path, "/projects") ||
+		byName[1].Method != http.MethodDelete || byName[1].Path != "/api/v1/orgs/orbit/projects/"+projID {
+		t.Errorf("by name = %+v", byName)
+	}
+	status = 403
+	if r := s.callTool("delete_project", map[string]any{"project": projID}); !r.IsError || !strings.Contains(r.Text, "admin scope required") {
+		t.Errorf("forbidden = %+v", r)
+	}
+	status = 404
+	if r := s.callTool("delete_project", map[string]any{"project": projID}); !r.IsError || !strings.Contains(r.Text, "not found") {
+		t.Errorf("not found = %+v", r)
+	}
+	if r := s.callTool("delete_project", map[string]any{}); !r.IsError {
+		t.Errorf("missing project accepted")
+	}
 }
 
 // Every tool has a unique name, a description, a handler and a closed
@@ -604,7 +793,7 @@ func TestCatalogue_Schemas(t *testing.T) {
 		if !strings.Contains(string(b), `"additionalProperties":false`) {
 			t.Errorf("%s: schema allows unknown arguments", tl.Name)
 		}
-		read := strings.HasPrefix(tl.Name, "get_") || strings.HasPrefix(tl.Name, "list_")
+		read := strings.HasPrefix(tl.Name, "get_") || strings.HasPrefix(tl.Name, "list_") || tl.Name == "search"
 		if read != tl.ReadOnly {
 			t.Errorf("%s: ReadOnly = %v", tl.Name, tl.ReadOnly)
 		}
@@ -855,5 +1044,627 @@ func TestProjects_Labels(t *testing.T) {
 	if len(patches) != 2 || !reflect.DeepEqual(patches[0], map[string]any{"labelIds": []any{labelID}}) ||
 		!reflect.DeepEqual(patches[1], map[string]any{"labelIds": []any{}}) {
 		t.Errorf("patches = %v", patches)
+	}
+}
+
+// LAUN-287: customers and customer requests.
+func TestCustomerTools(t *testing.T) {
+	const cust = "0190f5f0-0000-7000-8000-0000000000e1"
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		if r.URL.Path == "/api/v1/orgs/orbit/customers" && r.URL.Query().Get("q") == "Acme" {
+			writeJSON(w, 200, map[string]any{"items": []any{map[string]any{"id": cust, "name": "acme"}}, "nextCursor": nil})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"items": []any{}, "nextCursor": nil})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("list_customers", map[string]any{"query": "ac", "status": "active", "tier": "Gold", "owner": "me"}, nil)
+	s.okJSON("list_customers", map[string]any{"customer": "Acme"}, nil)
+	s.okJSON("list_customers", map[string]any{"issue": "ORB-1"}, nil)
+	s.okJSON("save_customer_request", map[string]any{"customer": "Acme", "body": "export please", "issue": "ORB-1", "important": true}, nil)
+	s.okJSON("save_customer_request", map[string]any{"id": "req1", "issue": "", "body": "edited"}, nil)
+	reqs := api.requests()
+	got := []string{}
+	for _, r := range reqs {
+		got = append(got, r.Method+" "+r.Path)
+	}
+	want := []string{"GET /api/v1/orgs/orbit/customers",
+		"GET /api/v1/orgs/orbit/customers", "GET /api/v1/orgs/orbit/customers/" + cust + "/requests",
+		"GET /api/v1/orgs/orbit/issues/ORB-1/customer-requests",
+		"GET /api/v1/orgs/orbit/customers", "POST /api/v1/orgs/orbit/customers/" + cust + "/requests",
+		"PATCH /api/v1/orgs/orbit/customer-requests/req1"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("requests\n got %v\nwant %v", got, want)
+	}
+	if v := q(t, reqs[0]); v.Get("q") != "ac" || v.Get("status") != "active" || v.Get("tier") != "Gold" || v.Get("owner") != "me" {
+		t.Errorf("list query %v", v)
+	}
+	if b := reqs[5].Body; b["body"] != "export please" || b["issue"] != "ORB-1" || b["important"] != true {
+		t.Errorf("create body %v", b)
+	}
+	if b := reqs[6].Body; b["issue"] != nil || b["body"] != "edited" {
+		t.Errorf("update body %v", b)
+	}
+	for _, a := range []map[string]any{{"customer": "x", "issue": "ORB-1"}} {
+		if r := s.callTool("list_customers", map[string]any{"customer": a["customer"], "issue": a["issue"]}); !r.IsError {
+			t.Errorf("two targets should be refused: %+v", r)
+		}
+	}
+	if r := s.callTool("save_customer_request", map[string]any{"body": "x"}); !r.IsError {
+		t.Errorf("a new request without a customer should be refused: %+v", r)
+	}
+}
+
+// LAUN-271: the initiative tools call the REST routes and resolve names to ids.
+func TestInitiativeTools(t *testing.T) {
+	const initID = "0190f5f0-0000-7000-8000-0000000000b1"
+	const resID = "0190f5f0-0000-7000-8000-0000000000b2"
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/initiatives"):
+			writeJSON(w, 200, map[string]any{"items": []any{map[string]any{"id": initID, "name": "Grow"}}, "nextCursor": nil})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/initiatives/"+initID):
+			writeJSON(w, 200, map[string]any{"id": initID, "name": "Grow", "rollup": map[string]any{"projectCount": 1}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/projects"):
+			writeJSON(w, 200, map[string]any{"items": []any{map[string]any{"id": projID, "name": "Launch"}}, "nextCursor": nil})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/resources"):
+			writeJSON(w, 200, map[string]any{"items": []any{}, "nextCursor": nil})
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(204)
+		default:
+			writeJSON(w, 200, map[string]any{"id": initID})
+		}
+	})
+	s := newSession(t, ProfileFull, api)
+	last := func() seen { r := api.requests(); return r[len(r)-1] }
+
+	// list: filters pass through, the team is resolved to its key.
+	s.okJSON("list_initiatives", map[string]any{"status": "active", "team": "orb", "query": "gr", "includeArchived": true, "limit": 5}, nil)
+	if q := q(t, last()); q.Get("status") != "active" || q.Get("team") != "ORB" || q.Get("query") != "gr" || q.Get("includeArchived") != "true" || q.Get("limit") != "5" {
+		t.Errorf("list query = %v", q)
+	}
+	// get: by exact name; the answer holds the projects and the resources.
+	var got map[string]any
+	s.okJSON("get_initiative", map[string]any{"query": "grow"}, &got)
+	if got["name"] != "Grow" || got["projects"] == nil || got["resources"] == nil {
+		t.Errorf("get_initiative = %v", got)
+	}
+	if r := s.callTool("get_initiative", map[string]any{"query": "nope"}); !r.IsError {
+		t.Errorf("an unknown initiative was accepted")
+	}
+
+	// create: names become ids; the body is the REST body.
+	s.okJSON("save_initiative", map[string]any{"name": "Grow", "status": "active", "team": "orb", "targetDate": "2027-01-31",
+		"emoji": "\U0001F680", "priority": 2, "projects": []string{projID}, "labels": []string{"0190f5f0-0000-7000-8000-0000000000c1"}}, nil)
+	l := last()
+	if l.Method != http.MethodPost || !strings.HasSuffix(l.Path, "/initiatives") || l.Body["name"] != "Grow" || l.Body["status"] != "active" ||
+		l.Body["team"] != "ORB" || fmt.Sprint(l.Body["projectIds"]) != "["+projID+"]" || fmt.Sprint(l.Body["labelIds"]) != "[0190f5f0-0000-7000-8000-0000000000c1]" {
+		t.Errorf("create = %+v", l)
+	}
+	if r := s.callTool("save_initiative", map[string]any{"status": "active"}); !r.IsError {
+		t.Errorf("create without a name accepted")
+	}
+	if r := s.callTool("save_initiative", map[string]any{"name": "x", "archived": true}); !r.IsError {
+		t.Errorf("archived accepted on create")
+	}
+	// update: add and remove projects, clear the owner and the team, archive.
+	s.okJSON("save_initiative", map[string]any{"id": initID, "projects": []string{projID}, "removeProjects": []string{projID + ""}, "owner": nil, "team": nil, "archived": true, "version": 3}, nil)
+	l = last()
+	if l.Method != http.MethodPatch || !strings.HasSuffix(l.Path, "/initiatives/"+initID) || l.Body["archived"] != true || l.Body["version"] != float64(3) ||
+		l.Body["owner"] != nil || l.Body["team"] != nil || fmt.Sprint(l.Body["addProjectIds"]) != "["+projID+"]" || fmt.Sprint(l.Body["removeProjectIds"]) != "["+projID+"]" {
+		t.Errorf("update = %+v", l)
+	}
+	if _, ok := l.Body["owner"]; !ok {
+		t.Errorf("a null owner was dropped: %+v", l.Body)
+	}
+	// parent (LAUN-273): list takes `none` or a name; save sets it by name and clears it with null.
+	s.okJSON("list_initiatives", map[string]any{"parent": "none"}, nil)
+	if q := q(t, last()); q.Get("parent") != "none" {
+		t.Errorf("list parent=none query = %v", q)
+	}
+	s.okJSON("list_initiatives", map[string]any{"parent": "grow"}, nil)
+	if q := q(t, last()); q.Get("parent") != initID {
+		t.Errorf("list parent by name query = %v, want %s", q, initID)
+	}
+	s.okJSON("save_initiative", map[string]any{"name": "Kid", "parent": "grow"}, nil)
+	if l = last(); l.Method != http.MethodPost || l.Body["parentId"] != initID {
+		t.Errorf("create with a parent = %+v", l)
+	}
+	s.okJSON("save_initiative", map[string]any{"id": initID, "parent": "grow"}, nil)
+	if l = last(); l.Method != http.MethodPatch || l.Body["parentId"] != initID {
+		t.Errorf("update with a parent = %+v", l)
+	}
+	s.okJSON("save_initiative", map[string]any{"id": initID, "parent": nil}, nil)
+	if l = last(); l.Method != http.MethodPatch {
+		t.Errorf("update clearing the parent = %+v", l)
+	} else if v, ok := l.Body["parentId"]; !ok || v != nil {
+		t.Errorf("a null parent was dropped or not null: %+v", l.Body)
+	}
+	if r := s.callTool("save_initiative", map[string]any{"name": "x", "parent": "nope"}); !r.IsError {
+		t.Errorf("an unknown parent was accepted")
+	}
+
+	// resources: add a link, edit, remove.
+	s.okJSON("save_initiative_resource", map[string]any{"initiative": initID, "label": "Spec", "url": "https://example.com/spec"}, nil)
+	l = last()
+	if l.Method != http.MethodPost || !strings.HasSuffix(l.Path, "/initiatives/"+initID+"/resources") || l.Body["label"] != "Spec" || l.Body["url"] != "https://example.com/spec" {
+		t.Errorf("add resource = %+v", l)
+	}
+	s.okJSON("save_initiative_resource", map[string]any{"initiative": "grow", "id": resID, "label": "Spec 2"}, nil)
+	l = last()
+	if l.Method != http.MethodPatch || !strings.HasSuffix(l.Path, "/resources/"+resID) || l.Body["label"] != "Spec 2" {
+		t.Errorf("edit resource = %+v", l)
+	}
+	var out map[string]any
+	s.okJSON("save_initiative_resource", map[string]any{"initiative": initID, "id": resID, "remove": true}, &out)
+	if l = last(); l.Method != http.MethodDelete || !strings.HasSuffix(l.Path, "/resources/"+resID) || out["removed"] != true {
+		t.Errorf("remove resource = %+v %v", l, out)
+	}
+	if r := s.callTool("save_initiative_resource", map[string]any{"initiative": initID, "remove": true}); !r.IsError {
+		t.Errorf("remove without an id accepted")
+	}
+	if r := s.callTool("save_initiative_resource", map[string]any{"initiative": initID, "id": resID, "documentId": resID}); !r.IsError {
+		t.Errorf("documentId accepted on an edit")
+	}
+}
+
+// LAUN-363: the team cycle settings tool sends only what was passed, to
+// PATCH /teams/{key}, and the server judges the values.
+func TestUpdateTeamCycleSettings(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		if r.Method == http.MethodGet {
+			writeJSON(w, 200, map[string]any{"items": []any{map[string]any{"id": "t1", "key": "ORB", "name": "Orbit"}}, "nextCursor": nil})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"key": "ORB"})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("update_team_cycle_settings", map[string]any{"team": "orb", "cycleMeasure": "points", "defaultEstimate": nil,
+		"cycleLateHours": 12, "cycleWeekendDays": []int{5, 6}}, nil)
+	reqs := api.requests()
+	last := reqs[len(reqs)-1]
+	if last.Method != http.MethodPatch || last.Path != "/api/v1/orgs/orbit/teams/ORB" {
+		t.Fatalf("request %s %s", last.Method, last.Path)
+	}
+	want := map[string]any{"cycleMeasure": "points", "defaultEstimate": nil, "cycleLateHours": float64(12), "cycleWeekendDays": []any{float64(5), float64(6)}}
+	if !reflect.DeepEqual(last.Body, want) {
+		t.Errorf("body = %v, want %v", last.Body, want)
+	}
+	if r := s.callTool("update_team_cycle_settings", map[string]any{"team": "ORB"}); !r.IsError {
+		t.Error("a call with no setting was accepted")
+	}
+}
+
+// LAUN-276: project resources through list_project_resources / save_project_resource.
+func TestProjectResources(t *testing.T) {
+	const pid = "0190f5f0-0000-7000-8000-000000000001"
+	const rid = "0190f5f0-0000-7000-8000-0000000000b1"
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) { writeJSON(w, 200, map[string]any{}) })
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("list_project_resources", map[string]any{"project": pid}, nil)
+	s.okJSON("save_project_resource", map[string]any{"project": pid, "label": "Design", "url": "https://example.com/d"}, nil)
+	s.okJSON("save_project_resource", map[string]any{"project": pid, "id": rid, "label": "Mockups"}, nil)
+	s.okJSON("save_project_resource", map[string]any{"project": pid, "order": []string{rid}}, nil)
+	s.okJSON("save_project_resource", map[string]any{"project": pid, "id": rid, "remove": true}, nil)
+	reqs := api.requests()
+	base := "/api/v1/orgs/orbit/projects/" + pid + "/resources"
+	want := []string{"GET " + base, "POST " + base, "PATCH " + base + "/" + rid, "PUT " + base + "/order", "DELETE " + base + "/" + rid}
+	for i, w := range want {
+		if got := reqs[i].Method + " " + reqs[i].Path; got != w {
+			t.Errorf("request %d = %s, want %s", i, got, w)
+		}
+	}
+	if !reflect.DeepEqual(reqs[1].Body, map[string]any{"label": "Design", "url": "https://example.com/d"}) {
+		t.Errorf("post body = %v", reqs[1].Body)
+	}
+	if !reflect.DeepEqual(reqs[2].Body, map[string]any{"label": "Mockups"}) {
+		t.Errorf("patch body = %v", reqs[2].Body)
+	}
+	n := len(reqs)
+	for _, a := range []map[string]any{
+		{"project": pid, "label": "x"},
+		{"project": pid, "remove": true},
+		{"project": pid, "id": rid, "order": []string{rid}},
+		{"project": pid, "id": rid, "remove": true, "label": "x"},
+	} {
+		if r := s.callTool("save_project_resource", a); !r.IsError {
+			t.Errorf("accepted %v", a)
+		}
+	}
+	if len(api.requests()) != n {
+		t.Errorf("a refused call reached the API")
+	}
+}
+
+// LAUN-364: get_project_graph is a GET of the graph route, and it is a read-only tool.
+func TestGetProjectGraph(t *testing.T) {
+	const pid = "0190f5f0-0000-7000-8000-000000000001"
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"points": []any{}})
+	})
+	s := newSession(t, ProfileReadOnly, api)
+	s.okJSON("get_project_graph", map[string]any{"project": pid}, nil)
+	reqs := api.requests()
+	if len(reqs) != 1 || reqs[0].Method+" "+reqs[0].Path != "GET /api/v1/orgs/orbit/projects/"+pid+"/graph" {
+		t.Errorf("requests = %+v", reqs)
+	}
+}
+
+// LAUN-388: get_insights is one GET of the insights route and a read-only tool; the typed filter,
+// the list filters and the insight options reach the query, and a bad filter never leaves the tool.
+func TestGetInsights(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"total": map[string]any{"count": 0}})
+	})
+	s := newSession(t, ProfileReadOnly, api)
+	s.okJSON("get_insights", map[string]any{
+		"measure": "leadTime", "slice": "completed", "bucket": "month", "cumulative": false, "createdFrom": "-P30D", "priority": 2,
+		"filter": map[string]any{"field": "priority", "op": "in", "value": []any{1, 2}},
+	}, nil)
+	reqs := api.requests()
+	if len(reqs) != 1 || reqs[0].Method+" "+reqs[0].Path != "GET /api/v1/orgs/orbit/insights" {
+		t.Fatalf("requests = %+v", reqs)
+	}
+	q, _ := url.ParseQuery(reqs[0].Query)
+	for k, want := range map[string]string{"measure": "leadTime", "slice": "completed", "bucket": "month", "cumulative": "false", "createdFrom": "-P30D", "priority": "2",
+		"filter": `{"field":"priority","op":"in","value":[1,2]}`} {
+		if q.Get(k) != want {
+			t.Errorf("%s = %q, want %q", k, q.Get(k), want)
+		}
+	}
+	if r := s.callTool("get_insights", map[string]any{"filter": "not an object"}); r.IsError == false {
+		t.Error("a filter that is not an object was sent")
+	}
+}
+
+// LAUN-426: get_insights takes cycle, parentId and archived (archived issues only) like list_issues.
+func TestGetInsights_CycleParentArchived(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		if strings.Contains(r.URL.Path, "/cycles/") {
+			writeJSON(w, 200, map[string]any{"id": cycleID, "number": 9, "team": map[string]any{"id": "t1", "key": "ORB"}})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"total": map[string]any{"count": 0}})
+	})
+	s := newSession(t, ProfileReadOnly, api)
+	s.okJSON("get_insights", map[string]any{"cycle": "active", "parentId": "ORB-1", "archived": true}, nil)
+	got := q(t, api.requests()[0])
+	if got.Get("cycle") != "active" || got.Get("parent") != "ORB-1" || got.Get("archived") != "true" || got.Has("includeArchived") {
+		t.Errorf("query = %v", got)
+	}
+	// A cycle id becomes the team and the cycle number, as in list_issues.
+	s.okJSON("get_insights", map[string]any{"cycle": cycleID}, nil)
+	reqs := api.requests()
+	if reqs[1].Path != "/api/v1/orgs/orbit/cycles/"+cycleID {
+		t.Fatalf("request = %+v", reqs[1])
+	}
+	if g := q(t, reqs[2]); g.Get("cycle") != "9" || g.Get("team") != "ORB" {
+		t.Errorf("query = %v", g)
+	}
+	if r := s.callTool("get_insights", map[string]any{"cycle": cycleID, "team": "WEB"}); !r.IsError || !strings.Contains(r.Text, "belongs to team ORB") {
+		t.Errorf("a cycle of another team was sent: %+v", r)
+	}
+	// Not archived: neither flag is sent.
+	s.okJSON("get_insights", map[string]any{"archived": false}, nil)
+	rs := api.requests()
+	if g := q(t, rs[len(rs)-1]); g.Has("archived") {
+		t.Errorf("archived=false sent: %v", g)
+	}
+}
+
+// LAUN-390: list_triage_rules is a GET of the team's triage-rules route, read-only.
+func TestListTriageRules(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"mode": "all", "rules": []any{}})
+	})
+	s := newSession(t, ProfileReadOnly, api)
+	for _, args := range []map[string]any{{"team": "ORB"}, {}} {
+		var out map[string]any
+		s.okJSON("list_triage_rules", args, &out)
+		if out["mode"] != "all" {
+			t.Errorf("args %v: body = %v", args, out)
+		}
+		reqs := api.requests()
+		last := reqs[len(reqs)-1]
+		if last.Method+" "+last.Path != "GET /api/v1/orgs/orbit/teams/ORB/triage-rules" {
+			t.Errorf("args %v: requests = %+v", args, reqs)
+		}
+	}
+}
+
+// LAUN-391: get_triage_settings is a GET of the team's triage route (the default team
+// when none is given), the body passes through, and it is read-only.
+func TestGetTriageSettings(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"enabled": true, "mode": "assign", "duty": []any{}})
+	})
+	s := newSession(t, ProfileReadOnly, api)
+	for _, args := range []map[string]any{{"team": "ORB"}, {}} {
+		var out map[string]any
+		s.okJSON("get_triage_settings", args, &out)
+		if out["enabled"] != true || out["mode"] != "assign" {
+			t.Errorf("args %v: body = %v", args, out)
+		}
+		reqs := api.requests()
+		last := reqs[len(reqs)-1]
+		if last.Method+" "+last.Path != "GET /api/v1/orgs/orbit/teams/ORB/triage" {
+			t.Errorf("args %v: requests = %+v", args, reqs)
+		}
+	}
+}
+
+// LAUN-274: list_project_dependencies reads; save_project_dependency adds (one of
+// blockedBy or blocks) or removes (remove: true needs id and nothing else).
+func TestProjectDependencies(t *testing.T) {
+	const other = "0190f5f0-0000-7000-8000-0000000000b2"
+	const dep = "0190f5f0-0000-7000-8000-0000000000c3"
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/projects"):
+			writeJSON(w, 200, map[string]any{"items": []any{
+				map[string]any{"id": projID, "name": "Launch"}, map[string]any{"id": other, "name": "Docs"}}, "nextCursor": nil})
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(204)
+		case r.Method == http.MethodPost:
+			writeJSON(w, 201, map[string]any{"id": dep})
+		default:
+			writeJSON(w, 200, map[string]any{"blocks": []any{}, "blockedBy": []any{}})
+		}
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("list_project_dependencies", map[string]any{"project": "launch"}, nil)
+	s.okJSON("save_project_dependency", map[string]any{"project": "launch", "blockedBy": "docs"}, nil)
+	s.okJSON("save_project_dependency", map[string]any{"project": "launch", "blocks": other}, nil)
+	var rm map[string]any
+	s.okJSON("save_project_dependency", map[string]any{"project": "launch", "remove": true, "id": dep}, &rm)
+	if rm["removed"] != true || rm["id"] != dep {
+		t.Errorf("remove answer = %v", rm)
+	}
+	var got []string
+	var bodies []any
+	for _, r := range api.requests() {
+		if strings.Contains(r.Path, "/dependencies") {
+			got = append(got, r.Method+" "+r.Path)
+			if r.Method == http.MethodPost {
+				bodies = append(bodies, r.Body)
+			}
+		}
+	}
+	base := "/api/v1/orgs/orbit/projects/" + projID + "/dependencies"
+	want := []string{"GET " + base, "POST " + base, "POST " + base, "DELETE " + base + "/" + dep}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("requests = %v, want %v", got, want)
+	}
+	if !reflect.DeepEqual(bodies, []any{map[string]any{"type": "blockedBy", "projectId": other},
+		map[string]any{"type": "blocks", "projectId": other}}) {
+		t.Errorf("bodies = %v", bodies)
+	}
+	n := len(api.requests())
+	for _, a := range []map[string]any{
+		{"project": "launch"},
+		{"project": "launch", "blockedBy": "docs", "blocks": other},
+		{"project": "launch", "remove": true},
+		{"project": "launch", "remove": true, "id": dep, "blockedBy": "docs"},
+		{"project": "launch", "blockedBy": "docs", "id": dep},
+	} {
+		if r := s.callTool("save_project_dependency", a); !r.IsError {
+			t.Errorf("accepted %v", a)
+		}
+	}
+	if len(api.requests()) != n {
+		t.Errorf("a refused call reached the API")
+	}
+}
+
+func TestListProjects_DependencyFilter(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"items": []any{}, "nextCursor": nil})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("list_projects", map[string]any{"dependency": "blockedBy,violated"}, nil)
+	if got := q(t, api.requests()[0]); got.Get("dependency") != "blockedBy,violated" {
+		t.Errorf("query = %v", got)
+	}
+}
+
+func TestMoveIssue(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"moved": true})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("move_issue", map[string]any{"issueId": "ORB-1", "team": "WEB"}, nil)
+	s.okJSON("move_issue", map[string]any{"issueId": "ORB-2", "team": "WEB", "version": 4, "state": "Todo", "labels": []string{"bug"},
+		"cycleId": "0190f5f0-0000-7000-8000-0000000000c1"}, nil)
+	reqs := api.requests()
+	if got := reqs[0].Method + " " + reqs[0].Path; got != "POST /api/v1/orgs/orbit/issues/ORB-1/move" {
+		t.Errorf("request 0 = %s", got)
+	}
+	if !reflect.DeepEqual(reqs[0].Body, map[string]any{"team": "WEB"}) {
+		t.Errorf("body 0 = %v", reqs[0].Body)
+	}
+	if reqs[1].Body["version"] != float64(4) || reqs[1].Body["state"] != "Todo" || reqs[1].Body["cycleId"] == nil {
+		t.Errorf("body 1 = %v", reqs[1].Body)
+	}
+	for _, a := range []map[string]any{{"issueId": "ORB-1"}, {"team": "WEB"}} {
+		if r := s.callTool("move_issue", a); !r.IsError {
+			t.Errorf("accepted %v", a)
+		}
+	}
+}
+
+func TestTriageIssue(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"identifier": "ORB-1"})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("triage_issue", map[string]any{"issueId": "ORB-1", "action": "accept"}, nil)
+	s.okJSON("triage_issue", map[string]any{"issueId": "ORB-2", "action": "duplicate", "duplicateOf": "ORB-1", "comment": "same bug"}, nil)
+	reqs := api.requests()
+	if got := reqs[0].Method + " " + reqs[0].Path; got != "POST /api/v1/orgs/orbit/issues/ORB-1/triage" {
+		t.Errorf("request 0 = %s", got)
+	}
+	if !reflect.DeepEqual(reqs[0].Body, map[string]any{"action": "accept"}) {
+		t.Errorf("body 0 = %v", reqs[0].Body)
+	}
+	if !reflect.DeepEqual(reqs[1].Body, map[string]any{"action": "duplicate", "duplicateOf": "ORB-1", "comment": "same bug"}) {
+		t.Errorf("body 1 = %v", reqs[1].Body)
+	}
+	for _, a := range []map[string]any{{"issueId": "ORB-1"}, {"action": "accept"}, {"issueId": "ORB-1", "action": "snooze"}} {
+		if r := s.callTool("triage_issue", a); !r.IsError {
+			t.Errorf("accepted %v", a)
+		}
+	}
+}
+
+// LAUN-278: save_project takes a project template by name or id on create and
+// sends templateId; the default team does not replace the template's teams.
+func TestProjects_Template(t *testing.T) {
+	const tplID = "0195a000-0000-7000-8000-0000000000aa"
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/project-templates") {
+			writeJSON(w, 200, map[string]any{"items": []any{
+				map[string]any{"id": tplID, "name": "Launch"},
+				map[string]any{"id": "0195a000-0000-7000-8000-0000000000ab", "name": "Dup"},
+				map[string]any{"id": "0195a000-0000-7000-8000-0000000000ac", "name": "dup"},
+			}, "nextCursor": nil})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": projID, "items": []any{}, "nextCursor": nil})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("list_project_templates", map[string]any{"query": "laun"}, nil)
+	s.okJSON("save_project", map[string]any{"name": "P", "template": "launch"}, nil)
+	s.okJSON("save_project", map[string]any{"name": "P", "template": tplID, "teams": []string{"ORB"}}, nil)
+	for _, bad := range []map[string]any{
+		{"name": "P", "template": "Nope"},
+		{"name": "P", "template": "Dup"},
+		{"id": projID, "template": "launch"},
+	} {
+		if r := s.callTool("save_project", bad); !r.IsError {
+			t.Errorf("accepted %v", bad)
+		}
+	}
+	var posts []map[string]any
+	for _, r := range api.requests() {
+		if r.Method == http.MethodPost && r.Path == "/api/v1/orgs/orbit/projects" {
+			posts = append(posts, r.Body)
+		}
+	}
+	if len(posts) != 2 || posts[0]["templateId"] != tplID || posts[1]["templateId"] != tplID {
+		t.Fatalf("posts = %v", posts)
+	}
+	if _, has := posts[0]["teams"]; has {
+		t.Errorf("a template create sent a default team: %v", posts[0])
+	}
+}
+
+func TestRecurringIssueTools(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		writeJSON(w, 200, map[string]any{"items": []any{}})
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("list_recurring_issues", map[string]any{"team": "ORB"}, nil)
+	s.okJSON("save_recurring_issue", map[string]any{"team": "ORB", "title": "Weekly review", "frequency": "weekly",
+		"weekdays": []string{"Mon", "friday"}, "runTime": "09:30", "labels": []string{"ops"}, "waitForDone": true, "fromIssue": "ORB-1"}, nil)
+	s.okJSON("save_recurring_issue", map[string]any{"team": "ORB", "id": "rec1", "labels": nil, "paused": true, "weekdays": []string{}}, nil)
+	s.okJSON("delete_recurring_issue", map[string]any{"team": "ORB", "id": "rec1"}, nil)
+	reqs := api.requests()
+	want := []string{"GET /api/v1/orgs/orbit/teams/ORB/recurring-issues", "POST /api/v1/orgs/orbit/teams/ORB/recurring-issues",
+		"PATCH /api/v1/orgs/orbit/teams/ORB/recurring-issues/rec1", "DELETE /api/v1/orgs/orbit/teams/ORB/recurring-issues/rec1"}
+	last := len(reqs) - len(want)
+	for i, w := range want {
+		if got := reqs[last+i].Method + " " + reqs[last+i].Path; got != w {
+			t.Errorf("request %d = %s, want %s", i, got, w)
+		}
+	}
+	if b := reqs[last+1].Body; !reflect.DeepEqual(b["weekdays"], []any{1.0, 5.0}) || b["runTime"] != "09:30" || b["issue"] != "ORB-1" || b["waitForDone"] != true {
+		t.Errorf("create body = %v", b)
+	}
+	if b := reqs[last+2].Body; b["labels"] != nil || b["paused"] != true || len(b["weekdays"].([]any)) != 0 {
+		t.Errorf("patch body = %v", b)
+	}
+	if r := s.callTool("save_recurring_issue", map[string]any{"team": "ORB", "title": "x"}); !r.IsError {
+		t.Errorf("create without frequency: %+v", r)
+	}
+	if r := s.callTool("save_recurring_issue", map[string]any{"team": "ORB", "frequency": "weekly", "weekdays": []string{"xyz"}}); !r.IsError {
+		t.Errorf("bad weekday: %+v", r)
+	}
+}
+
+// LAUN-357: project members through list_project_members / save_project_member; list_projects takes member.
+func TestProjectMembers(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		switch {
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/projects"):
+			writeJSON(w, 200, map[string]any{"items": []any{map[string]any{"id": projID, "name": "Launch"}}, "nextCursor": nil})
+		default:
+			writeJSON(w, 200, map[string]any{"items": []any{}, "nextCursor": nil})
+		}
+	})
+	s := newSession(t, ProfileFull, api)
+	s.okJSON("list_project_members", map[string]any{"project": "launch"}, nil)
+	s.okJSON("save_project_member", map[string]any{"project": "launch", "user": "me"}, nil)
+	s.okJSON("save_project_member", map[string]any{"project": "launch", "user": "me", "remove": true}, nil)
+	s.okJSON("list_projects", map[string]any{"member": "me"}, nil)
+	want := "/api/v1/orgs/orbit/projects/" + projID + "/members"
+	var gotGet, gotPost, gotDelete, gotMember bool
+	for _, r := range api.requests() {
+		switch {
+		case r.Method == http.MethodGet && r.Path == want:
+			gotGet = true
+		case r.Method == http.MethodPost && r.Path == want && reflect.DeepEqual(r.Body, map[string]any{"user": "me"}):
+			gotPost = true
+		case r.Method == http.MethodDelete && r.Path == want+"/me":
+			gotDelete = true
+		case r.Method == http.MethodGet && strings.HasSuffix(r.Path, "/projects") && q(t, r).Get("member") == "me":
+			gotMember = true
+		}
+	}
+	if !gotGet || !gotPost || !gotDelete || !gotMember {
+		t.Errorf("requests get=%v post=%v delete=%v member=%v: %+v", gotGet, gotPost, gotDelete, gotMember, api.requests())
+	}
+	if r := s.callTool("save_project_member", map[string]any{"project": "launch", "user": "none"}); !r.IsError {
+		t.Error("user none accepted")
+	}
+}
+
+// LAUN-398: save_release checks the issue list before it creates, and a failed link
+// after a create names the new release so the agent can retry with its id.
+func TestSaveRelease_PartialFailure(t *testing.T) {
+	const rid = "0190f5f0-0000-7000-8000-0000000000d1"
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/teams"):
+			writeJSON(w, 200, map[string]any{"items": []any{map[string]any{"id": "0190f5f0-0000-7000-8000-0000000000a1", "key": "ORB", "name": "Orbit"}}, "nextCursor": nil})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
+			writeJSON(w, 400, map[string]any{"error": "unknown issue", "code": "validation_failed"})
+		case r.Method == http.MethodPost:
+			writeJSON(w, 201, map[string]any{"id": rid, "version": "1.0"})
+		default:
+			writeJSON(w, 200, map[string]any{})
+		}
+	})
+	s := newSession(t, ProfileFull, api)
+	r := s.callTool("save_release", map[string]any{"team": "ORB", "name": "R", "version": "1.0", "issues": []string{"ORB-9"}})
+	if !r.IsError || !strings.Contains(r.Text, "release created (id "+rid+", version 1.0) but linking failed") {
+		t.Fatalf("partial failure = %+v", r)
+	}
+	before := len(api.requests())
+	big := make([]string, 101)
+	for i := range big {
+		big[i] = "ORB-1"
+	}
+	for _, list := range [][]string{big, {}} {
+		r = s.callTool("save_release", map[string]any{"team": "ORB", "name": "R", "version": "2.0", "issues": list})
+		if !r.IsError || !strings.Contains(r.Text, "1 to 100") {
+			t.Fatalf("issues %d = %+v", len(list), r)
+		}
+	}
+	for _, q := range api.requests()[before:] {
+		if q.Method == http.MethodPost {
+			t.Fatalf("a refused call still wrote: %+v", q)
+		}
 	}
 }

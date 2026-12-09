@@ -2,6 +2,8 @@ import { useId, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError } from '../../api/errors';
 import { useOrgSlug } from '../../api/org';
+import { useProjectFollows, useProjectFollowWrites } from '../../api/projectFollows';
+import { usePulseSettings, usePulseWrites } from '../../api/pulse';
 import { useNotificationSettings, useNotificationWrites, useTeams } from '../../api/queries';
 import type {
   NotificationEvent,
@@ -10,9 +12,13 @@ import type {
   NotificationSettings,
   NotificationSource,
   NotificationValue,
+  PulseCadence,
   Team,
 } from '../../api/types';
 import { Spinner } from '../../ui/States';
+import { FOLLOW_CHOICES } from '../projects/projectFollowText';
+import { useIsOrgAdmin } from './access';
+import { DeliverySection } from './DeliverySection';
 import { FixedError } from './FixedError';
 import { SettingsCard, SettingsPage, SettingsRow, SettingsSection, SettingsToggle } from './SettingsParts';
 import styles from './notifications.module.css';
@@ -29,9 +35,21 @@ const EVENTS: Record<NotificationEvent, { label: string; text: string }> = {
   comment: { label: 'Comments', text: 'A new comment on an issue you made, own or took part in.' },
   state_change: { label: 'Status changes', text: 'The state of one of those issues changes.' },
   new_issue: { label: 'New issues', text: 'A new issue in a team you follow. Follow the team below first.' },
+  change_request: {
+    label: 'Change requests',
+    text: 'A change request linked to an issue assigned to you is approved, gets changes requested, is merged or is closed.',
+  },
   project_update_due: {
     label: 'Project updates due',
     text: 'A project you lead is due for an update. Applies to the whole organisation.',
+  },
+  project_follow: {
+    label: 'Followed project activity',
+    text: 'Something happens in a project you follow. Choose what for each project below. Applies to the whole organisation.',
+  },
+  pulse_summary: {
+    label: 'Pulse summary',
+    text: 'A daily or weekly summary of project updates. Choose how often under Pulse below. Applies to the whole organisation.',
   },
 };
 
@@ -247,6 +265,152 @@ function TeamBlock({
   );
 }
 
+/** LAUN-277: the projects the person follows, with the four choices of each and Unfollow. */
+function FollowedProjects({ run }: { run: (job: () => Promise<void>) => void }) {
+  const org = useOrgSlug();
+  const q = useProjectFollows();
+  const writes = useProjectFollowWrites();
+  // A refused read (an agent token) or a failed one shows nothing: the page has no other use for this list.
+  if (!q.data) return null;
+  return (
+    <SettingsSection
+      title="Followed projects"
+      description="Follow a project from its page to hear about its new issues, closed issues, updates and description changes. Where you hear about it (inbox, email, push) is set above, under Followed project activity."
+    >
+      {q.data.length === 0 ? (
+        <p className={styles.note}>You follow no project.</p>
+      ) : (
+        <SettingsCard>
+          {q.data.map((f) => (
+            <div key={f.projectId} className={styles.team} role="group" aria-label={f.projectName}>
+              <SettingsRow label={f.projectName} description="">
+                <Link to={`/${org}/projects/${f.projectId}`}>Open</Link>
+                <button
+                  type="button"
+                  onClick={() => run(() => writes.remove(f.projectId))}
+                  aria-label={`Unfollow ${f.projectName}`}
+                >
+                  Unfollow
+                </button>
+              </SettingsRow>
+              {FOLLOW_CHOICES.map((c) => (
+                <SettingsRow key={c.key} label={c.label} description={c.hint}>
+                  <SettingsToggle
+                    checked={f[c.key as 'newIssues' | 'closedIssues' | 'updates' | 'descriptionChanges']}
+                    onChange={(on) => run(() => writes.save(f.projectId, { [c.key]: on }))}
+                    label={`${c.label} in ${f.projectName}`}
+                  />
+                </SettingsRow>
+              ))}
+            </div>
+          ))}
+        </SettingsCard>
+      )}
+    </SettingsSection>
+  );
+}
+
+const CADENCE_TEXT: Record<PulseCadence, string> = {
+  never: 'Never',
+  weekdays: 'Every weekday (daily)',
+  mondays: 'Mondays (weekly)',
+};
+const SIDEBAR_TEXT = { always: 'Always', badge: 'Only with new updates', never: 'Never' } as const;
+
+/** LAUN-296: how often the Pulse summary comes, when Pulse shows in the sidebar, and (admin) the default. */
+function PulseSettingsSection({ run }: { run: (job: () => Promise<void>) => void }) {
+  const q = usePulseSettings();
+  const writes = usePulseWrites();
+  const isAdmin = useIsOrgAdmin();
+  // A refused read (an agent token) or a failed one shows nothing.
+  if (!q.data) return null;
+  const p = q.data;
+  return (
+    <SettingsSection
+      title="Pulse"
+      description="Pulse lists the updates of projects you lead, follow or are a member of, and of initiatives you own. The summary counts the updates of projects you lead and of projects you follow with Updates on, by other people; email, push and the inbox switch are set above, under Pulse summary."
+    >
+      <SettingsCard>
+        <SettingsRow
+          label="Summary"
+          description={`How often you get a summary. The organisation default is: ${CADENCE_TEXT[p.orgDefault]}.`}
+        >
+          <select
+            aria-label="Pulse summary"
+            value={p.cadence ?? 'default'}
+            onChange={(e) => {
+              const v = e.target.value; // read now: the select shows the stored value again before the job runs
+              run(() => writes.save({ cadence: v === 'default' ? null : (v as PulseCadence) }));
+            }}
+          >
+            <option value="default">Organisation default</option>
+            {(Object.keys(CADENCE_TEXT) as PulseCadence[]).map((c) => (
+              <option key={c} value={c}>
+                {CADENCE_TEXT[c]}
+              </option>
+            ))}
+          </select>
+        </SettingsRow>
+        <SettingsRow label="Sidebar" description="When Pulse shows in the sidebar.">
+          <select
+            aria-label="Pulse in the sidebar"
+            value={p.sidebar}
+            onChange={(e) => {
+              const v = e.target.value as typeof p.sidebar;
+              run(() => writes.save({ sidebar: v }));
+            }}
+          >
+            {(Object.keys(SIDEBAR_TEXT) as (keyof typeof SIDEBAR_TEXT)[]).map((c) => (
+              <option key={c} value={c}>
+                {SIDEBAR_TEXT[c]}
+              </option>
+            ))}
+          </select>
+        </SettingsRow>
+        {isAdmin && (
+          <SettingsRow label="Organisation default" description="The summary for members who did not choose.">
+            <select
+              aria-label="Organisation default for the Pulse summary"
+              value={p.orgDefault}
+              onChange={(e) => {
+                const v = e.target.value as PulseCadence;
+                run(() => writes.setDefault({ cadence: v }));
+              }}
+            >
+              {(Object.keys(CADENCE_TEXT) as PulseCadence[]).map((c) => (
+                <option key={c} value={c}>
+                  {CADENCE_TEXT[c]}
+                </option>
+              ))}
+            </select>
+          </SettingsRow>
+        )}
+        {isAdmin && (
+          <SettingsRow
+            label="Summary hour"
+            description="The hour of the summary, in the organisation time zone. Monday to Friday."
+          >
+            <select
+              aria-label="Pulse summary hour"
+              value={p.dueHour}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                run(() => writes.setDefault({ dueHour: v }));
+              }}
+            >
+              {Array.from({ length: 24 }, (_, h) => (
+                <option key={h} value={h}>
+                  {String(h).padStart(2, '0')}:00
+                </option>
+              ))}
+            </select>
+          </SettingsRow>
+        )}
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
 export function NotificationsPage() {
   const org = useOrgSlug();
   const q = useNotificationSettings();
@@ -350,6 +514,8 @@ export function NotificationsPage() {
         </SettingsCard>
       </SettingsSection>
 
+      <DeliverySection s={s} save={(input) => run(() => writes.saveGlobal(input))} />
+
       <SettingsSection
         title="What you hear about"
         description="Each choice is Default, On or Off. The line under a choice shows the value that applies now and where it comes from."
@@ -388,6 +554,10 @@ export function NotificationsPage() {
           </SettingsCard>
         )}
       </SettingsSection>
+
+      <FollowedProjects run={run} />
+
+      <PulseSettingsSection run={run} />
     </SettingsPage>
   );
 }

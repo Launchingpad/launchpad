@@ -7,7 +7,8 @@ import {
   type InfiniteData,
   type QueryClient,
 } from '@tanstack/react-query';
-import { useCallback, useRef } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
+import { withPrefs } from '../lib/prefs';
 import { client, unwrap } from './client';
 import { refreshProjectCounts } from './events';
 import { SessionChangedError, getSessionEpoch } from './http';
@@ -15,6 +16,7 @@ import { ApiError } from './errors';
 import { keys } from './keys';
 import { useOrgSlug } from './org';
 import type {
+  UserPreferencesPatch,
   ActivityEntry,
   UiTheme,
   UserPreferences,
@@ -22,8 +24,13 @@ import type {
   CreatedInvite,
   CreatedToken,
   Cycle,
+  BulkCreateIssuesInput,
   CreateIssueInput,
   GitWorkflowRuleInput,
+  CreateRecurringIssueInput,
+  UpdateRecurringIssueInput,
+  TriageSettingsInput,
+  TriageRuleInput,
   InviteInput,
   Issue,
   IssueList,
@@ -40,19 +47,26 @@ import type {
   PlatformSettingsInput,
   Project,
   RelationType,
+  SuggestionKind,
   ChatServiceCreate,
+  WebhookCreate,
+  WebhookPatch,
   ChatServicePatch,
   PersonalWebhookCreate,
   PersonalWebhookPatch,
+  IssueDraftInput,
   PushRelayInput,
   Team,
   TeamAccessInput,
   TokenInput,
   UpdateIssueInput,
+  MoveIssueInput,
   WorkflowState,
   Attachment,
   SignupApproveInput,
 } from './types';
+import type { paths } from './schema';
+import { MAX_URL_BYTES, flatRules, type FilterNode } from '../features/issues/advancedFilter';
 import { toApiQuery, type IssueFilters, type IssueApiQuery } from '../features/issues/filters';
 import { accessGeneration, restoreSnapshot } from './accessGen';
 
@@ -147,28 +161,30 @@ export function useLabels(team?: string, enabled = true) {
   });
 }
 
+/** Follow nextCursor to the end: an imported team can have far more than one page of cycles. */
+export async function fetchCycles(org: string, team: string | undefined): Promise<Cycle[]> {
+  const items: Cycle[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 40; i++) {
+    const r = await unwrap(
+      client.GET('/api/v1/orgs/{org}/cycles', {
+        params: { path: { org }, query: { team, limit: 50, cursor } },
+      }),
+    );
+    items.push(...r.items);
+    if (!r.nextCursor) break;
+    cursor = r.nextCursor;
+  }
+  return items;
+}
+
 /** Cycles of one team (the server's cycle job makes them). Off until the team has cycles enabled. */
 export function useCycles(team: string | undefined, enabled: boolean) {
   const org = useOrgSlug();
   return useQuery({
     queryKey: keys.cycles(org, team ?? ''),
     enabled: enabled && !!team,
-    // Follow nextCursor to the end: an imported team can have far more than one page of cycles.
-    queryFn: async () => {
-      const items: Cycle[] = [];
-      let cursor: string | undefined;
-      for (let i = 0; i < 40; i++) {
-        const r = await unwrap(
-          client.GET('/api/v1/orgs/{org}/cycles', {
-            params: { path: { org }, query: { team, limit: 50, cursor } },
-          }),
-        );
-        items.push(...r.items);
-        if (!r.nextCursor) break;
-        cursor = r.nextCursor;
-      }
-      return items;
-    },
+    queryFn: () => fetchCycles(org, team),
     staleTime: 60_000,
   });
 }
@@ -255,10 +271,16 @@ export function useRenameTeam() {
   const qc = useQueryClient();
   const org = useOrgSlug();
   return useMutation({
-    mutationFn: ({ team, name }: { team: string; name: string }) =>
-      unwrap(
-        client.PATCH('/api/v1/orgs/{org}/teams/{team}', { params: { path: { org, team } }, body: { name } }),
-      ),
+    mutationFn: ({
+      team,
+      ...body
+    }: {
+      team: string;
+      name?: string;
+      defaultStateId?: string;
+      autoCloseParent?: boolean;
+      autoCloseChildren?: boolean;
+    }) => unwrap(client.PATCH('/api/v1/orgs/{org}/teams/{team}', { params: { path: { org, team } }, body })),
     onSuccess: (saved: Team) =>
       qc.setQueryData<Team[]>(keys.teams(org), (old) => old?.map((t) => (t.id === saved.id ? saved : t))),
     // Product team lists and issue details hold a copy of the team name.
@@ -267,6 +289,31 @@ export function useRenameTeam() {
         qc.invalidateQueries({ queryKey: keys.teams(org) }),
         qc.invalidateQueries({ queryKey: keys.products(org) }),
         qc.invalidateQueries({ queryKey: keys.issueDetails(org) }),
+      ]),
+  });
+}
+
+/** The cycle schedule options of a team (LAUN-268, decisions-T70). Only the changed fields are sent. */
+export type CycleOptionsPatch = {
+  cycleCooldownDays?: number;
+  cycleUpcomingCount?: number;
+  cycleAutoAdd?: boolean;
+  cycleRollover?: boolean;
+};
+
+export function useSetTeamCycleOptions() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({ team, ...body }: { team: string } & CycleOptionsPatch) =>
+      unwrap(client.PATCH('/api/v1/orgs/{org}/teams/{team}', { params: { path: { org, team } }, body })),
+    onSuccess: (saved: Team) =>
+      qc.setQueryData<Team[]>(keys.teams(org), (old) => old?.map((t) => (t.id === saved.id ? saved : t))),
+    // The job makes the upcoming cycles in the same call: refresh the cycle lists.
+    onSettled: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: keys.teams(org) }),
+        qc.invalidateQueries({ queryKey: ['org', org, 'cycles'] }),
       ]),
   });
 }
@@ -330,6 +377,295 @@ export function useSetTeamCycles() {
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: key });
       void qc.invalidateQueries({ queryKey: ['org', org, 'cycles'] });
+    },
+  });
+}
+
+/** The unit of the cycle graph and success score of one team (LAUN-307, decisions-T83). Admin scope. */
+export function useSetCycleMeasure() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({ team, cycleMeasure }: { team: string; cycleMeasure: Team['cycleMeasure'] }) =>
+      unwrap(
+        client.PATCH('/api/v1/orgs/{org}/teams/{team}', {
+          params: { path: { org, team } },
+          body: { cycleMeasure },
+        }),
+      ),
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.teams(org) }),
+  });
+}
+
+/**
+ * The cycle planning settings of one team (LAUN-363, decisions-T132): the default estimate (null is off), the
+ * late-completion grace in hours (0 is off) and the weekend days. Admin scope; only the fields given are sent.
+ */
+export function useSetCyclePlanning() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({
+      team,
+      ...body
+    }: {
+      team: string;
+      defaultEstimate?: Team['defaultEstimate'];
+      cycleLateHours?: Team['cycleLateHours'];
+      cycleWeekendDays?: Team['cycleWeekendDays'];
+    }) =>
+      unwrap(
+        client.PATCH('/api/v1/orgs/{org}/teams/{team}', {
+          params: { path: { org, team } },
+          body,
+        }),
+      ),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.teams(org) });
+      void qc.invalidateQueries({ queryKey: ['org', org, 'cycles'] });
+    },
+  });
+}
+
+/**
+ * The two team automations (LAUN-257, decisions-T80): null is off. Admin scope. The page refetches the
+ * teams after the answer; nothing is guessed first, because the server checks the fixed sets.
+ */
+export function useSetTeamAutomation() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({
+      team,
+      autoCloseDays,
+      autoArchiveMonths,
+    }: {
+      team: string;
+      autoCloseDays: Team['autoCloseDays'];
+      autoArchiveMonths: Team['autoArchiveMonths'];
+    }) =>
+      unwrap(
+        client.PATCH('/api/v1/orgs/{org}/teams/{team}', {
+          params: { path: { org, team } },
+          body: { autoCloseDays, autoArchiveMonths },
+        }),
+      ),
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.teams(org) }),
+  });
+}
+
+/**
+ * A read-only UPPER BOUND for the automation warning (LAUN-257): the open-type issues of a team whose
+ * `updated_at` is older than the cutoff. A comment or a recent activity row also keeps an issue open on the
+ * server, so the real number is at most this. Capped at one page (250): `more` says "250 or more".
+ */
+export function useAutomationEstimate(
+  team: string,
+  stateTypes: string,
+  cutoff: string | null,
+  enabled: boolean,
+) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.issueList(org, { estimate: true, team, stateTypes, cutoff }),
+    enabled: enabled && !!cutoff,
+    staleTime: 0,
+    queryFn: () =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/issues', {
+          params: {
+            path: { org },
+            query: { team, stateType: stateTypes, updatedBefore: cutoff!, limit: 250 },
+          },
+        }),
+      ).then((r) => ({ count: r.items.length, more: !!r.nextCursor })),
+  });
+}
+
+/** The archive view of one team (LAUN-257): archived issues only, newest archive first, title search. */
+export function useArchivedIssues(team: string | undefined, text: string) {
+  const org = useOrgSlug();
+  const t = text.trim();
+  return useInfiniteQuery({
+    queryKey: keys.issueList(org, { archived: true, team, query: t }),
+    enabled: !!team,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/issues', {
+          params: {
+            path: { org },
+            query: {
+              team: team!,
+              archived: true,
+              limit: PAGE,
+              cursor: pageParam,
+              ...(t ? { query: t } : {}),
+            },
+          },
+        }),
+      ),
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
+  });
+}
+
+/** Restore (or archive) one issue. The issue lists and the detail refetch. */
+export function useSetIssueArchived() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({ issue, archive }: { issue: string; archive: boolean }) =>
+      unwrap(
+        archive
+          ? client.POST('/api/v1/orgs/{org}/issues/{issue}/archive', { params: { path: { org, issue } } })
+          : client.POST('/api/v1/orgs/{org}/issues/{issue}/unarchive', { params: { path: { org, issue } } }),
+      ),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.issues(org) });
+      void qc.invalidateQueries({ queryKey: keys.issueDetails(org) });
+    },
+  });
+}
+
+/**
+ * The Triage queue of one team (LAUN-281, decisions-T94 #16): issues in a Triage state, newest activity first.
+ * `queue` leaves out the caller's active triage snoozes; `snoozed` lists just those.
+ */
+export function useTriageIssues(team: string | undefined, view: 'queue' | 'snoozed') {
+  const org = useOrgSlug();
+  return useInfiniteQuery({
+    queryKey: keys.issueList(org, { triage: view, team }),
+    enabled: !!team,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/issues', {
+          params: {
+            path: { org },
+            query: {
+              team: team!,
+              stateType: 'triage',
+              triageSnoozed: view === 'queue' ? 'hide' : 'only',
+              orderBy: 'updatedAt',
+              limit: PAGE,
+              cursor: pageParam,
+            },
+          },
+        }),
+      ),
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
+  });
+}
+
+/** Open Triage issues per team, for the sidebar badge and the page tabs. A refused read is no badge. */
+export function useTriageCounts() {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.triageCounts(org),
+    queryFn: () =>
+      unwrap(client.GET('/api/v1/orgs/{org}/triage/counts', { params: { path: { org } } })).then(
+        (r) => r.items,
+      ),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export interface TriageDecisionInput {
+  issue: string;
+  action: 'accept' | 'decline' | 'duplicate' | 'undo';
+  comment?: string;
+  duplicateOf?: string;
+  /** duplicate only: what to COPY to the original (decisions-T121). */
+  carryOver?: ('comments' | 'attachments' | 'relations' | 'followers')[];
+}
+
+/** Accept, decline or mark an issue as a duplicate. The lists, the counts and the detail refetch. */
+export function useTriageDecision() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({ issue, ...body }: TriageDecisionInput) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/issues/{issue}/triage', {
+          params: { path: { org, issue } },
+          body: {
+            action: body.action,
+            comment: body.comment || undefined,
+            duplicateOf: body.duplicateOf,
+            carryOver: body.carryOver?.length ? body.carryOver : undefined,
+          },
+        }),
+      ),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.issues(org) });
+      void qc.invalidateQueries({ queryKey: keys.issueDetails(org) });
+    },
+  });
+}
+
+/**
+ * Move one issue to another team (LAUN-256, decisions-T93). The identifier changes, so the lists and every open
+ * detail refetch (the `issue.moved` events do the same for other tabs).
+ */
+export function useMoveIssue() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({ issue, body }: { issue: string; body: MoveIssueInput }) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/issues/{issue}/move', { params: { path: { org, issue } }, body }),
+      ),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.issues(org) });
+      void qc.invalidateQueries({ queryKey: keys.issueDetails(org) });
+    },
+  });
+}
+
+/** Snooze (until a time, or until new activity) or unsnooze (`until` and `untilActivity` absent) for the caller only. */
+export function useTriageSnooze() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({
+      issue,
+      until,
+      untilActivity,
+      remove,
+    }: {
+      issue: string;
+      until?: string;
+      untilActivity?: boolean;
+      remove?: boolean;
+    }) =>
+      remove
+        ? unwrap(
+            client.DELETE('/api/v1/orgs/{org}/issues/{issue}/triage/snooze', {
+              params: { path: { org, issue } },
+            }),
+          )
+        : unwrap(
+            client.PUT('/api/v1/orgs/{org}/issues/{issue}/triage/snooze', {
+              params: { path: { org, issue } },
+              body: { until, untilActivity },
+            }),
+          ),
+    // A snooze emits no event, so this tab refreshes itself (no other tab needs to: it is a private row).
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.issues(org) }),
+  });
+}
+
+/** Move several issues to one team: one request, one result per issue (`status` moved, unchanged or failed). */
+export function useBulkMoveIssues() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (body: { issues: string[]; team: string }) =>
+      unwrap(client.POST('/api/v1/orgs/{org}/issues/bulk-move', { params: { path: { org } }, body })),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.issues(org) });
+      void qc.invalidateQueries({ queryKey: keys.issueDetails(org) });
     },
   });
 }
@@ -430,6 +766,31 @@ export function useDeleteAgent() {
   });
 }
 
+/**
+ * Remove a member from the org (decisions-T54, LAUN-332). The server answers 204 and emits nothing, so refetch what
+ * showed the person: the member list, the tokens, and the issue, comment and project data that named them.
+ */
+export function useRemoveMember() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (user: string) =>
+      unwrap(client.DELETE('/api/v1/orgs/{org}/users/{user}', { params: { path: { org, user } } })),
+    onSettled: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: keys.members(org) }),
+        qc.invalidateQueries({ queryKey: keys.tokens(org) }),
+        qc.invalidateQueries({ queryKey: keys.issues(org) }),
+        qc.invalidateQueries({ queryKey: keys.issueDetails(org) }),
+        qc.invalidateQueries({ queryKey: keys.commentsAll(org) }),
+        qc.invalidateQueries({ queryKey: keys.inboxAll(org) }),
+        qc.invalidateQueries({ queryKey: keys.projectsAll(org) }),
+        qc.invalidateQueries({ queryKey: ['org', org, 'projects'] }),
+        qc.invalidateQueries({ queryKey: keys.projectDetails(org) }),
+      ]),
+  });
+}
+
 // ---------- API tokens (admin scope) ----------
 
 /** Tokens pinned to the org. The list never holds a secret. */
@@ -501,6 +862,71 @@ export function useRevokeOtherSessions() {
   });
 }
 
+// ---------- change my login email, leave an org (LAUN-298, decisions-T88) ----------
+
+/** The caller's open change of login email. An agent token or a PAT gets 403. */
+export function useMyEmailChange() {
+  return useQuery({
+    queryKey: keys.myEmailChange,
+    queryFn: () => unwrap(client.GET('/api/v1/me/email-change')),
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+/** Start a change. The answer is the same for every address (no oracle), so it says nothing about the address. */
+export function useRequestEmailChange() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (email: string) => unwrap(client.POST('/api/v1/me/email-change', { body: { email } })),
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.myEmailChange }),
+  });
+}
+
+/** Enter the code from the new address. `applied` means the login email changed now. */
+export function useConfirmEmailChange() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (code: string) => unwrap(client.POST('/api/v1/me/email-change/confirm', { body: { code } })),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.myEmailChange });
+      void qc.invalidateQueries({ queryKey: keys.session });
+      void qc.invalidateQueries({ queryKey: keys.mySessions });
+    },
+  });
+}
+
+export function useResendEmailChangeLink() {
+  return useMutation({
+    mutationFn: () => unwrap(client.POST('/api/v1/me/email-change/resend')),
+  });
+}
+
+export function useCancelEmailChange() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => unwrap(client.DELETE('/api/v1/me/email-change')),
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.myEmailChange }),
+  });
+}
+
+/** The public old-address link: approve or cancel. The token is the credential and is sent only in the body. */
+export function decideEmailChange(token: string, action: 'show' | 'approve' | 'cancel') {
+  return unwrap(client.POST('/api/v1/email-change/old-address', { body: { token, action } }));
+}
+
+/** Leave the current org. The person is then sent to another org (the session is refetched first). */
+export function useLeaveOrg() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: () => unwrap(client.POST('/api/v1/orgs/{org}/leave', { params: { path: { org } } })),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: keys.session });
+    },
+  });
+}
+
 // ---------- my display preferences (LAUN-235, decisions-T42) ----------
 
 /**
@@ -521,12 +947,36 @@ export function useMyPreferences(enabled = true) {
  * The theme writes of this page load (LAUN-235 review). `latest` numbers the choices in click order; `confirmed`
  * is the last value the server accepted (undefined: none yet, the server value of the GET is used).
  */
-const themeWrites: { latest: number; confirmed: UiTheme | undefined } = { latest: 0, confirmed: undefined };
+const themeWrites: { latest: number; floor: number; confirmed: UiTheme | undefined } = {
+  latest: 0,
+  floor: 0,
+  confirmed: undefined,
+};
 
-/** Forget the theme writes (sign-out: the next person starts clean). */
+/**
+ * Forget the theme writes (sign-out: the next person starts clean). `latest` keeps rising across resets and
+ * `floor` marks the last reset: an answer to a write made at or before it (a PUT still in flight at sign-out) is
+ * ignored, so it cannot set `confirmed` to the previous person's theme (LAUN-242).
+ */
 export function resetThemeWrites(): void {
-  themeWrites.latest = 0;
+  themeWrites.floor = themeWrites.latest;
   themeWrites.confirmed = undefined;
+}
+
+/** The last theme the server accepted in this page load (undefined: none yet). For tests and ThemeSync. */
+export function confirmedTheme(): UiTheme | undefined {
+  return themeWrites.confirmed;
+}
+
+/**
+ * Another tab of this browser chose a theme (a `storage` event): this tab's cached value and its confirmed
+ * value follow, so a failed save here goes back to what the other tab chose, not to a stale value (LAUN-242).
+ */
+export function adoptOtherTabTheme(qc: QueryClient, theme: UiTheme): void {
+  if (qc.getQueryData<UserPreferences>(keys.myPreferences) === undefined) return; // not loaded: the GET answers
+  themeWrites.confirmed = theme;
+  // A spread, not `{ theme }`: the other fields (the What's new mark, the account preferences) must survive.
+  qc.setQueryData<UserPreferences>(keys.myPreferences, (old) => withPrefs(old, { theme }));
 }
 
 interface ThemeWrite {
@@ -548,13 +998,20 @@ export function useSetMyTheme() {
     scope: { id: 'my-preferences' },
     mutationFn: ({ theme }: ThemeWrite) => unwrap(client.PUT('/api/v1/me/preferences', { body: { theme } })),
     onSuccess: (stored, { seq }) => {
+      if (seq <= themeWrites.floor) return; // made before a sign-out
       themeWrites.confirmed = stored.theme;
-      if (seq === themeWrites.latest) qc.setQueryData<UserPreferences>(keys.myPreferences, stored);
+      // Merge the theme only: the answer may predate a newer What's new mark that the cache already holds.
+      if (seq === themeWrites.latest) {
+        qc.setQueryData<UserPreferences>(keys.myPreferences, (old) =>
+          withPrefs(old, { theme: stored.theme }),
+        );
+      }
     },
     onError: (_e, { seq, onFailed }) => {
-      if (seq !== themeWrites.latest || themeWrites.confirmed === undefined) return;
+      if (seq <= themeWrites.floor || seq !== themeWrites.latest || themeWrites.confirmed === undefined)
+        return;
       const back = themeWrites.confirmed;
-      qc.setQueryData<UserPreferences>(keys.myPreferences, { theme: back });
+      qc.setQueryData<UserPreferences>(keys.myPreferences, (old) => withPrefs(old, { theme: back }));
       onFailed?.(back);
     },
   });
@@ -566,12 +1023,91 @@ export function useSetMyTheme() {
       }
       const seq = ++themeWrites.latest;
       void qc.cancelQueries({ queryKey: keys.myPreferences });
-      qc.setQueryData<UserPreferences>(keys.myPreferences, { theme });
+      qc.setQueryData<UserPreferences>(keys.myPreferences, (old) => withPrefs(old, { theme }));
       mutate({ theme, seq, onFailed });
     },
     [qc, mutate],
   );
   return { choose, isPending: m.isPending };
+}
+
+/**
+ * LAUN-213 (decisions-T52-whats-new.md): remember the newest What's new entry the person has seen. Optimistic, so
+ * the dot clears at once; a failed write puts the old mark back. Runs in the preference queue, after any theme write.
+ */
+export function useMarkWhatsNewSeen() {
+  const qc = useQueryClient();
+  return useMutation({
+    scope: { id: 'my-preferences' },
+    mutationFn: (id: string) => unwrap(client.PUT('/api/v1/me/preferences', { body: { whatsNewSeen: id } })),
+    onMutate: async (id) => {
+      await qc.cancelQueries({ queryKey: keys.myPreferences });
+      const prev = qc.getQueryData<UserPreferences>(keys.myPreferences)?.whatsNewSeen;
+      qc.setQueryData<UserPreferences>(keys.myPreferences, (old) => withPrefs(old, { whatsNewSeen: id }));
+      return { prev };
+    },
+    onSuccess: (stored) => {
+      qc.setQueryData<UserPreferences>(keys.myPreferences, (old) =>
+        withPrefs(old, { whatsNewSeen: stored.whatsNewSeen }),
+      );
+    },
+    // Roll back the mark only: a theme chosen meanwhile stays.
+    onError: (_e, _id, ctx) => {
+      qc.setQueryData<UserPreferences>(keys.myPreferences, (old) =>
+        withPrefs(old, { whatsNewSeen: ctx?.prev }),
+      );
+    },
+  });
+}
+
+/** The caller's preferences with every missing field at its default (the GET pending or failed: the defaults). */
+export function useMyPrefs(): UserPreferences {
+  const data = useMyPreferences().data;
+  return useMemo(() => withPrefs(data), [data]);
+}
+
+/**
+ * LAUN-297 (decisions-T65-account-preferences.md): change account preferences (any fields of the PUT except the
+ * theme and the What's new mark, which have their own hooks). Optimistic: the cached value changes at once, so the
+ * setting applies at once; a failed write puts back ONLY the fields this write changed. Runs in the preference queue.
+ */
+export function useSetMyPrefs() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationKey: ['my-prefs'],
+    scope: { id: 'my-preferences' },
+    mutationFn: (patch: UserPreferencesPatch) =>
+      unwrap(client.PUT('/api/v1/me/preferences', { body: patch })),
+    onMutate: async (patch) => {
+      await qc.cancelQueries({ queryKey: keys.myPreferences });
+      const old = withPrefs(qc.getQueryData<UserPreferences>(keys.myPreferences));
+      const prev: Record<string, unknown> = {};
+      for (const k of Object.keys(patch)) prev[k] = old[k as keyof UserPreferences];
+      qc.setQueryData<UserPreferences>(keys.myPreferences, (o) => withPrefs(o, patch));
+      return { prev };
+    },
+    // The answer is the truth, but only when no other write of this kind is queued behind this one (its optimistic
+    // value would be undone), and never for the theme or the What's new mark, which have their own writers.
+    onSuccess: (stored) => {
+      if (qc.isMutating({ mutationKey: ['my-prefs'] }) > 1) return;
+      const { theme: _t, whatsNewSeen: _w, ...rest } = stored;
+      qc.setQueryData<UserPreferences>(keys.myPreferences, (o) => withPrefs(o, rest));
+    },
+    // Put a field back only while the cache still holds THIS write's value: a queued write B that changed it
+    // meanwhile keeps its value (LAUN-297 review).
+    onError: (_e, patch, ctx) => {
+      if (!ctx) return;
+      qc.setQueryData<UserPreferences>(keys.myPreferences, (o) => {
+        const cur = withPrefs(o);
+        const back: Record<string, unknown> = {};
+        for (const k of Object.keys(patch)) {
+          if (cur[k as keyof UserPreferences] === patch[k as keyof UserPreferencesPatch])
+            back[k] = ctx.prev[k];
+        }
+        return withPrefs(o, back as Partial<UserPreferences>);
+      });
+    },
+  });
 }
 
 // ---------- platform settings (platform admin) ----------
@@ -606,6 +1142,134 @@ export function useSavePlatformSettings() {
 /** Send the test email to the signed-in person. A plain function too: the page keeps the outcome in state. */
 export function useTestPlatformMail() {
   return (): Promise<MailTestResult> => unwrap(client.POST('/api/v1/platform/mail/test'));
+}
+
+// ---------- saved new-issue drafts (LAUN-266, decisions-T62) ----------
+
+/** The caller's saved drafts, newest save first. Humans only (an agent token gets 403). */
+export function useIssueDrafts() {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.issueDrafts(org),
+    queryFn: () =>
+      unwrap(client.GET('/api/v1/orgs/{org}/me/drafts', { params: { path: { org } } })).then((r) => r.items),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+/**
+ * Save and delete one draft. Plain functions: the dialog calls them on its own timer and ignores a failure
+ * (the local copy stays), so there is no mutation state to show. Each refreshes the list.
+ */
+export function useIssueDraftApi() {
+  const org = useOrgSlug();
+  const qc = useQueryClient();
+  return useMemo(
+    () => ({
+      save: async (id: string, body: IssueDraftInput, opts?: { keepalive?: boolean }) => {
+        const saved = await unwrap(
+          client.PUT('/api/v1/orgs/{org}/me/drafts/{draft}', {
+            params: { path: { org, draft: id } },
+            body,
+            ...(opts?.keepalive ? { keepalive: true } : {}),
+          }),
+        );
+        void qc.invalidateQueries({ queryKey: keys.issueDrafts(org) });
+        return saved;
+      },
+      /** The saved drafts, from the cache when it is under 5 s old (the dialog checks a local draft against it). */
+      list: () =>
+        qc.fetchQuery({
+          queryKey: keys.issueDrafts(org),
+          queryFn: () =>
+            unwrap(client.GET('/api/v1/orgs/{org}/me/drafts', { params: { path: { org } } })).then(
+              (r) => r.items,
+            ),
+          staleTime: 5_000,
+        }),
+      remove: async (id: string) => {
+        await unwrap(
+          client.DELETE('/api/v1/orgs/{org}/me/drafts/{draft}', { params: { path: { org, draft: id } } }),
+        );
+        void qc.invalidateQueries({ queryKey: keys.issueDrafts(org) });
+      },
+    }),
+    [org, qc],
+  );
+}
+
+// ---------- saved comment drafts (LAUN-351, decisions-T113) ----------
+
+const listCommentDrafts = (org: string) =>
+  unwrap(client.GET('/api/v1/orgs/{org}/me/comment-drafts', { params: { path: { org } } })).then(
+    (r) => r.items,
+  );
+
+/** The caller's saved comment drafts, one per issue, newest save first. Humans only. */
+export function useCommentDrafts() {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.commentDrafts(org),
+    queryFn: () => listCommentDrafts(org),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+/** Save, read and delete the draft of one issue (the key is the identifier). Plain functions, like the issue draft ones. */
+export function useCommentDraftApi() {
+  const org = useOrgSlug();
+  const qc = useQueryClient();
+  return useMemo(
+    () => ({
+      save: async (issue: string, body: { body: string }, opts?: { keepalive?: boolean }) => {
+        const saved = await unwrap(
+          client.PUT('/api/v1/orgs/{org}/me/comment-drafts/{issue}', {
+            params: { path: { org, issue } },
+            body,
+            ...(opts?.keepalive ? { keepalive: true } : {}),
+          }),
+        );
+        void qc.invalidateQueries({ queryKey: keys.commentDrafts(org) });
+        return saved;
+      },
+      list: () =>
+        qc.fetchQuery({
+          queryKey: keys.commentDrafts(org),
+          queryFn: () => listCommentDrafts(org),
+          staleTime: 5_000,
+        }),
+      remove: async (issue: string) => {
+        await unwrap(
+          client.DELETE('/api/v1/orgs/{org}/me/comment-drafts/{issue}', { params: { path: { org, issue } } }),
+        );
+        void qc.invalidateQueries({ queryKey: keys.commentDrafts(org) });
+      },
+    }),
+    [org, qc],
+  );
+}
+
+// ---------- the Reviews page (LAUN-309, decisions-T57) ----------
+
+export type ReviewRole = 'reviewer' | 'author';
+export type ReviewState = 'opened' | 'merged' | 'closed';
+
+/** The change requests that wait for the caller. `team` is a team key; '' is every team. */
+export function useReviews(role: ReviewRole, state: ReviewState, team: string) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.reviews(org, role, state, team),
+    queryFn: () =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/me/reviews', {
+          params: { path: { org }, query: { role, state, ...(team ? { team } : {}) } },
+        }),
+      ),
+    staleTime: 0,
+    retry: false,
+  });
 }
 
 // ---------- connected accounts (LAUN-199, decisions-T34) ----------
@@ -766,6 +1430,141 @@ export function useSaveGitWorkflow(team: string) {
   });
 }
 
+// ---------- Triage settings (LAUN-283, decisions-T106) ----------
+
+/** One team's Triage settings: the switch, the required priority, the mode, the rotation and who is on duty. */
+export function useTriageSettings(team: string, enabled = true) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.triage(org, team),
+    enabled,
+    queryFn: () =>
+      unwrap(client.GET('/api/v1/orgs/{org}/teams/{team}/triage', { params: { path: { org, team } } })),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** Change a team's Triage settings (admin scope). The teams refetch: they carry the two flags. */
+export function useSetTriageSettings(team: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (body: TriageSettingsInput) =>
+      unwrap(client.PUT('/api/v1/orgs/{org}/teams/{team}/triage', { params: { path: { org, team } }, body })),
+    onSuccess: (t) => {
+      qc.setQueryData(keys.triage(org, team), t);
+      void qc.invalidateQueries({ queryKey: keys.teams(org) });
+    },
+  });
+}
+
+// ---------- triage rules (LAUN-282, decisions-T105) ----------
+
+/** One team's ordered triage rules. */
+export function useTriageRules(team: string) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.triageRules(org, team),
+    queryFn: () =>
+      unwrap(client.GET('/api/v1/orgs/{org}/teams/{team}/triage-rules', { params: { path: { org, team } } })),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** Replace one team's whole rule list. */
+export function useSaveTriageRules(team: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({ rules, mode }: { rules: TriageRuleInput[]; mode: 'first' | 'all' }) =>
+      unwrap(
+        client.PUT('/api/v1/orgs/{org}/teams/{team}/triage-rules', {
+          params: { path: { org, team } },
+          body: { rules, mode },
+        }),
+      ),
+    onSuccess: (out) => qc.setQueryData(keys.triageRules(org, team), out),
+  });
+}
+
+/** The dry run: which rule an issue of the team would meet, and what it would change. Writes nothing. */
+export function usePreviewTriageRules(team: string) {
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (issue: string) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/teams/{team}/triage-rules/preview', {
+          params: { path: { org, team } },
+          body: { issue },
+        }),
+      ),
+  });
+}
+
+// ---------- recurring issues (LAUN-263, decisions-T103) ----------
+
+/** One team's recurring issue schedules. */
+export function useRecurringIssues(team: string) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.recurringIssues(org, team),
+    queryFn: async () =>
+      (
+        await unwrap(
+          client.GET('/api/v1/orgs/{org}/teams/{team}/recurring-issues', { params: { path: { org, team } } }),
+        )
+      ).items,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function useCreateRecurringIssue(team: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (body: CreateRecurringIssueInput) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/teams/{team}/recurring-issues', {
+          params: { path: { org, team } },
+          body,
+        }),
+      ),
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.recurringIssues(org, team) }),
+  });
+}
+
+export function useUpdateRecurringIssue(team: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateRecurringIssueInput }) =>
+      unwrap(
+        client.PATCH('/api/v1/orgs/{org}/teams/{team}/recurring-issues/{recurring}', {
+          params: { path: { org, team, recurring: id } },
+          body,
+        }),
+      ),
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.recurringIssues(org, team) }),
+  });
+}
+
+export function useDeleteRecurringIssue(team: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (id: string) =>
+      unwrap(
+        client.DELETE('/api/v1/orgs/{org}/teams/{team}/recurring-issues/{recurring}', {
+          params: { path: { org, team, recurring: id } },
+        }),
+      ),
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.recurringIssues(org, team) }),
+  });
+}
+
 // ---------- the org's chat services (LAUN-204, decisions-T36) ----------
 
 /** The services as the server says them: the host, never the webhook URL (admin only). */
@@ -833,6 +1632,135 @@ export function useTestChatService() {
         }),
       ),
     onSettled: () => qc.invalidateQueries({ queryKey: keys.chat(org) }),
+  });
+}
+
+// ---------- the org's outbound webhooks (LAUN-312, decisions-T90) ----------
+
+/** The org's webhooks as the server says it (admin only): the host, never the URL or a secret. */
+export function useWebhooks() {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.webhooks(org),
+    queryFn: () => unwrap(client.GET('/api/v1/orgs/{org}/webhooks', { params: { path: { org } } })),
+  });
+}
+
+/** Add a webhook. The answer holds the signing secret, once: the caller shows it and drops it. */
+export function useCreateWebhook() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    gcTime: 0, // the answer holds the signing secret: do not keep it in the mutation cache
+    mutationFn: (input: WebhookCreate) =>
+      unwrap(client.POST('/api/v1/orgs/{org}/webhooks', { params: { path: { org } }, body: input })),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.webhooks(org) }),
+  });
+}
+
+export function useUpdateWebhook() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (v: { id: string; patch: WebhookPatch }) =>
+      unwrap(
+        client.PATCH('/api/v1/orgs/{org}/webhooks/{webhook}', {
+          params: { path: { org, webhook: v.id } },
+          body: v.patch,
+        }),
+      ),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.webhooks(org) }),
+  });
+}
+
+export function useRemoveWebhook() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (id: string) =>
+      unwrap(
+        client.DELETE('/api/v1/orgs/{org}/webhooks/{webhook}', {
+          params: { path: { org, webhook: id } },
+        }),
+      ),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.webhooks(org) }),
+  });
+}
+
+/** A new signing secret, once. The old one stays valid for 24 hours. */
+export function useRotateWebhookSecret() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    gcTime: 0, // the answer holds the signing secret: do not keep it in the mutation cache
+    mutationFn: (id: string) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/webhooks/{webhook}/rotate-secret', {
+          params: { path: { org, webhook: id } },
+        }),
+      ),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.webhooks(org) }),
+  });
+}
+
+/** One signed ping. The outcome (lastOkAt, lastStatus, lastError) is on the webhook, so the list is read again. */
+export function useTestWebhook() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (id: string) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/webhooks/{webhook}/test', {
+          params: { path: { org, webhook: id } },
+        }),
+      ),
+    onSettled: () => qc.invalidateQueries({ queryKey: keys.webhooks(org) }),
+  });
+}
+
+/**
+ * The delivery log of one webhook: states, counts and status codes, never a body. Pages of 50, newest
+ * first, optionally one state (LAUN-374, decisions-T124 #4).
+ */
+export function useWebhookDeliveries(id: string | null, state: string = '') {
+  const org = useOrgSlug();
+  return useInfiniteQuery({
+    queryKey: [...keys.webhookDeliveries(org, id ?? ''), state] as const,
+    enabled: id !== null,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/webhooks/{webhook}/deliveries', {
+          params: {
+            path: { org, webhook: id ?? '' },
+            query: {
+              ...(state !== ''
+                ? { state: state as 'pending' | 'sending' | 'sent' | 'skipped' | 'dead' }
+                : {}),
+              ...(pageParam ? { cursor: pageParam } : {}),
+            },
+          },
+        }),
+      ),
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
+  });
+}
+
+/** Send a dead or skipped delivery again (same id). The log and the webhook list are read again. */
+export function useRedeliverWebhook() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (v: { webhook: string; delivery: string }) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/webhooks/{webhook}/deliveries/{delivery}/redeliver', {
+          params: { path: { org, webhook: v.webhook, delivery: v.delivery } },
+        }),
+      ),
+    onSettled: (_d, _e, v) => {
+      void qc.invalidateQueries({ queryKey: keys.webhookDeliveries(org, v.webhook) });
+      void qc.invalidateQueries({ queryKey: keys.webhooks(org) });
+    },
   });
 }
 
@@ -1192,13 +2120,33 @@ export function useIssuesInfinite(filters: IssueFilters, extra: Partial<IssueApi
     queryKey: keys.issueList(org, q as Record<string, unknown>),
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) =>
-      unwrap(
-        client.GET('/api/v1/orgs/{org}/issues', {
-          params: { path: { org }, query: { ...q, limit: PAGE, cursor: pageParam } },
-        }),
-      ),
+      // LAUN-288: a long filter goes in a POST body, so no request line is too long for the proxy.
+      q.filter && !q.involved && encodeURIComponent(q.filter).length > MAX_URL_BYTES
+        ? unwrap(
+            client.POST('/api/v1/orgs/{org}/issues/search', {
+              params: { path: { org } },
+              body: searchBody(q, pageParam) as SearchBody,
+            }),
+          )
+        : unwrap(
+            client.GET('/api/v1/orgs/{org}/issues', {
+              params: { path: { org }, query: { ...q, limit: PAGE, cursor: pageParam } },
+            }),
+          ),
     getNextPageParam: (last) => last.nextCursor ?? undefined,
   });
+}
+
+type SearchBody = NonNullable<
+  paths['/api/v1/orgs/{org}/issues/search']['post']['requestBody']
+>['content']['application/json'];
+
+/** The POST /issues/search body of a list query: only what the search route takes. */
+function searchBody(q: IssueApiQuery, cursor: string | undefined) {
+  const adv = JSON.parse(q.filter ?? '{}') as FilterNode;
+  const rules = flatRules(q);
+  const filter: FilterNode = rules.length ? { and: [adv, ...rules] } : adv;
+  return { filter, orderBy: q.orderBy, limit: PAGE, cursor };
 }
 
 export function useSubIssues(identifier: string) {
@@ -1504,6 +2452,8 @@ export function isNoopPatch(patch: Omit<UpdateIssueInput, 'version'>, cur: Issue
         return v === cur.priority;
       case 'assignee':
         return v === null ? cur.assignee === null : v === cur.assignee?.username;
+      case 'delegate':
+        return v === null ? cur.delegate === null : v === cur.delegate?.username;
       case 'addLabels':
         return (v as string[]).every((n) => names.has(n));
       case 'removeLabels':
@@ -1660,6 +2610,33 @@ export function useCreateComment(identifier: string) {
   });
 }
 
+/** Make an issue, or a sub-issue of the comment's issue, from a comment (LAUN-261, decisions-T60). */
+export function useIssueFromComment() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({
+      id,
+      asSubIssue,
+      idempotencyKey,
+    }: {
+      id: string;
+      asSubIssue: boolean;
+      idempotencyKey: string;
+    }) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/comments/{comment}/issues', {
+          params: { path: { org, comment: id }, header: { 'Idempotency-Key': idempotencyKey } },
+          body: { asSubIssue },
+        }),
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.issues(org) });
+      refreshProjectCounts(qc, org);
+    },
+  });
+}
+
 export function useEditComment(identifier: string) {
   const qc = useQueryClient();
   const org = useOrgSlug();
@@ -1691,6 +2668,21 @@ export function useDeleteComment(identifier: string) {
   });
 }
 
+/** Delete an attachment (LAUN-331, decisions-T49). The issue details carry the list, so they refetch. */
+export function useDeleteAttachment() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (id: string) =>
+      unwrap(
+        client.DELETE('/api/v1/orgs/{org}/attachments/{attachment}', {
+          params: { path: { org, attachment: id } },
+        }),
+      ),
+    onSettled: () => void qc.invalidateQueries({ queryKey: keys.issueDetails(org) }),
+  });
+}
+
 export function useCreateRelation(identifier: string) {
   const qc = useQueryClient();
   const org = useOrgSlug();
@@ -1711,6 +2703,58 @@ export function useCreateRelation(identifier: string) {
         }),
       ),
     onSuccess: () => void qc.invalidateQueries({ queryKey: keys.issueDetails(org) }),
+  });
+}
+
+/** LAUN-314: the rule-based hints of one issue. `enabled` false reads nothing. */
+export function useIssueSuggestions(identifier: string, enabled = true) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.issueSuggestions(org, identifier),
+    enabled,
+    queryFn: () =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/issues/{issue}/suggestions', {
+          params: { path: { org, issue: identifier } },
+        }),
+      ),
+  });
+}
+
+/** Accept (applies the hint through the normal write) or dismiss (hides it for the caller). */
+export function useDecideSuggestion(identifier: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({
+      accept,
+      kind,
+      value,
+      idempotencyKey,
+    }: {
+      accept: boolean;
+      kind: SuggestionKind;
+      value: string;
+      idempotencyKey: string;
+    }) =>
+      accept
+        ? unwrap(
+            client.POST('/api/v1/orgs/{org}/issues/{issue}/suggestions/accept', {
+              params: { path: { org, issue: identifier }, header: { 'Idempotency-Key': idempotencyKey } },
+              body: { kind, value },
+            }),
+          )
+        : unwrap(
+            client.POST('/api/v1/orgs/{org}/issues/{issue}/suggestions/dismiss', {
+              params: { path: { org, issue: identifier } },
+              body: { kind, value },
+            }),
+          ),
+    onSuccess: (data, v) => {
+      qc.setQueryData(keys.issueSuggestions(org, identifier), data);
+      // An accept changed the issue (label, assignee or relation); a dismissal did not.
+      if (v.accept) void qc.invalidateQueries({ queryKey: keys.issueDetails(org) });
+    },
   });
 }
 
@@ -1854,6 +2898,135 @@ export function useSetIssueSubscription(identifier: string) {
   });
 }
 
+/**
+ * LAUN-292 (decisions-T61): which of my assigned issues are blocked, and which are in a current cycle. Two reads of open
+ * issues, at most 4 pages of 250 ids each, filtered on the server (it knows the blockers and the cycles the caller may see).
+ */
+export function useFocusSets(enabled: boolean) {
+  const org = useOrgSlug();
+  // Open issues only (a done issue is never Blocked or Current cycle, so it must not eat the cap), and follow the
+  // cursor for at most FOCUS_PAGES pages of 250.
+  const read = async (extra: { blocked?: boolean; cycle?: string }) => {
+    const ids: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < FOCUS_PAGES; page++) {
+      const r = await unwrap(
+        client.GET('/api/v1/orgs/{org}/issues', {
+          params: {
+            path: { org },
+            query: {
+              assignee: 'me',
+              stateType: 'triage,backlog,unstarted,started',
+              limit: 250,
+              cursor,
+              ...extra,
+            },
+          },
+        }),
+      );
+      ids.push(...r.items.map((i) => i.id));
+      cursor = r.nextCursor ?? undefined;
+      if (!cursor) break;
+    }
+    return ids;
+  };
+  return useQuery({
+    queryKey: [...keys.issues(org), 'focus-sets'] as const,
+    enabled,
+    queryFn: async () => {
+      const [blocked, cycle] = await Promise.all([read({ blocked: true }), read({ cycle: 'active' })]);
+      return { blocked: new Set(blocked), cycle: new Set(cycle) };
+    },
+  });
+}
+
+const FOCUS_PAGES = 4;
+
+/**
+ * LAUN-292: subscribe, or unsubscribe, every issue of a selection. The same rule as the issue page: an unsubscribe
+ * removes the stored row, or mutes the issue when an implicit reason (creator, assignee, commenter) still holds.
+ * A subscription change emits no event (it is private), so the lists are refreshed here. Returns the number that failed.
+ */
+export function useBulkSubscription() {
+  const org = useOrgSlug();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ identifiers, subscribe }: { identifiers: string[]; subscribe: boolean }) => {
+      let failed = 0;
+      for (const issue of identifiers) {
+        const params = { params: { path: { org, issue } } };
+        try {
+          if (subscribe) {
+            await unwrap(
+              client.PUT('/api/v1/orgs/{org}/issues/{issue}/subscription', {
+                ...params,
+                body: { subscribed: true },
+              }),
+            );
+          } else {
+            const s = await unwrap(client.GET('/api/v1/orgs/{org}/issues/{issue}/subscription', params));
+            const implicit = s.reasons.some((r) => r === 'creator' || r === 'assignee' || r === 'commenter');
+            if (implicit) {
+              if (s.state !== 'muted') {
+                await unwrap(
+                  client.PUT('/api/v1/orgs/{org}/issues/{issue}/subscription', {
+                    ...params,
+                    body: { subscribed: false },
+                  }),
+                );
+              }
+            } else {
+              await unwrap(client.DELETE('/api/v1/orgs/{org}/issues/{issue}/subscription', params));
+            }
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+      return failed;
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.issues(org) });
+      void qc.invalidateQueries({ queryKey: keys.issueSubscriptions(org) });
+    },
+  });
+}
+
+// ---------- cycle calendar feed (LAUN-269, decisions-T77) ----------
+
+/** The caller's feed state. It never holds the URL. An agent token gets 403. */
+export function useCalendarFeed() {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.calendarFeed(org),
+    queryFn: () => unwrap(client.GET('/api/v1/orgs/{org}/me/calendar-feed', { params: { path: { org } } })),
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+/** Make the feed, or make a new URL (the old one stops). The answer holds the URL once: keep it out of the cache. */
+export function useMakeCalendarFeed() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: () =>
+      unwrap(client.PUT('/api/v1/orgs/{org}/me/calendar-feed', { params: { path: { org } } })),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.calendarFeed(org) }),
+  });
+}
+
+/** Turn the feed off: its URL stops at once. */
+export function useRevokeCalendarFeed() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: () =>
+      unwrap(client.DELETE('/api/v1/orgs/{org}/me/calendar-feed', { params: { path: { org } } })),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.calendarFeed(org) }),
+  });
+}
+
 // ---------- personal webhooks (LAUN-229, decisions-T40) ----------
 
 /** The caller's own webhooks: the host, never the URL. An agent token gets 403. */
@@ -1930,4 +3103,109 @@ export function useTestPersonalWebhook() {
  */
 export function startMoveExport(includeAttachments: boolean) {
   return unwrap(client.POST('/api/v1/platform/move/export', { body: { includeAttachments } }));
+}
+
+/** LAUN-267: POST /issues/bulk-create: several issues of one team in one transaction, all or none. */
+export function useBulkCreateIssues() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: ({ input, idempotencyKey }: { input: BulkCreateIssuesInput; idempotencyKey: string }) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/issues/bulk-create', {
+          params: { path: { org }, header: { 'Idempotency-Key': idempotencyKey } },
+          body: input,
+        }),
+      ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.issues(org) });
+      refreshProjectCounts(qc, org);
+    },
+  });
+}
+
+/**
+ * The diff of one linked change request (LAUN-333). Read on demand, once the Changes row is opened. It is source
+ * code: the browser keeps it for a minute, like the server, and it is never persisted. No retry: a host failure is
+ * shown with a button.
+ */
+export function useChangeRequestDiff(issue: string, link: string, enabled: boolean) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.crDiff(org, issue, link),
+    enabled,
+    retry: false,
+    staleTime: 60_000,
+    gcTime: 60_000,
+    queryFn: () =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/issues/{issue}/change-requests/{link}/diff', {
+          params: { path: { org, issue, link } },
+        }),
+      ),
+  });
+}
+// ---------- a team's inbound webhooks (LAUN-318, decisions-T109) ----------
+
+/** The hooks of one team (admin only). A hook never shows its secret again. */
+export function useInboundHooks(team: string) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: keys.inboundHooks(org, team),
+    queryFn: () =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/teams/{team}/inbound-hooks', { params: { path: { org, team } } }),
+      ).then((r) => r.items),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** Add a hook. The answer holds the secret, once. */
+export function useCreateInboundHook(team: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (body: { name: string; kind: 'generic' | 'sentry' }) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/teams/{team}/inbound-hooks', {
+          params: { path: { org, team } },
+          body,
+        }),
+      ),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: keys.inboundHooks(org, team) }),
+  });
+}
+
+/** Rename, switch the kind, enable or disable a hook, or rotate its secret (the answer then holds it). */
+export function usePatchInboundHook(team: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (v: {
+      hook: string;
+      body: { name?: string; kind?: 'generic' | 'sentry'; enabled?: boolean; rotateSecret?: boolean };
+    }) =>
+      unwrap(
+        client.PATCH('/api/v1/orgs/{org}/teams/{team}/inbound-hooks/{hook}', {
+          params: { path: { org, team, hook: v.hook } },
+          body: v.body,
+        }),
+      ),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: keys.inboundHooks(org, team) }),
+  });
+}
+
+export function useDeleteInboundHook(team: string) {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  return useMutation({
+    mutationFn: (hook: string) =>
+      unwrap(
+        client.DELETE('/api/v1/orgs/{org}/teams/{team}/inbound-hooks/{hook}', {
+          params: { path: { org, team, hook } },
+        }),
+      ),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: keys.inboundHooks(org, team) }),
+  });
 }

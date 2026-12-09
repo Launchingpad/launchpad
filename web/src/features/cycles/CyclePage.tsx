@@ -13,8 +13,10 @@ import { parseFilters, writeFilters, type IssueFilters } from '../issues/filters
 import { placeKey, useRememberedView } from '../issues/viewPrefs';
 import { cycleName, cycleKind, dateRange, neighbours, percent, shortRange, switcherCycles } from './cycles';
 import { BurnUp } from './BurnUp';
+import { seriesOf, usesPoints } from './cycleGraph';
+import { CapacityBar } from './CapacityBar';
 import { CycleOptions } from './CycleOptions';
-import { useCycleProgress, useCycleSnapshots } from './queries';
+import { useCycleCapacity, useCycleProgress, useCycleSnapshots } from './queries';
 import { useNow } from './useNow';
 import { useScrollRestore } from '../../lib/backNav';
 import styles from './cycles.module.css';
@@ -39,6 +41,8 @@ function CycleIssues({ team, number }: { team: string; number: number }) {
       onResetView={remembered.customised ? remembered.resetView : undefined}
       columns={remembered.columns}
       onColumnsChange={remembered.setColumns}
+      display={remembered.display}
+      onDisplayChange={remembered.setDisplay}
       extra={extra}
       lockTeam={team}
       emptyTitle="No issues in this cycle"
@@ -66,6 +70,10 @@ export function CyclePage() {
     enabled: !!cycle && kind !== 'next',
     final: !!cycle?.completedAt,
   });
+  const headSeries = progress.data
+    ? seriesOf(progress.data.row, usesPoints([progress.data.row], teamRow?.cycleMeasure ?? 'issues'))
+    : null;
+  const capacity = useCycleCapacity(cycle?.id ?? '', !!cycle && !cycle.completedAt);
   const teamKey = teamRow?.key ?? team;
   const listUrl = `/${org}/team/${teamKey}/cycles`;
   const nav = useNavigate();
@@ -175,14 +183,17 @@ export function CyclePage() {
             rollover={teamRow?.cycleRollover ?? true}
             now={now}
           />
+          <Link to={`/${org}/team/${teamKey}/cycle/${cycle.number}/documents`} className={styles.sub}>
+            Documents
+          </Link>
           <span className={styles.sub}>
             {dateRange(cycle, zone, now)}
             {kind === 'current' ? ' (current)' : kind === 'next' ? ' (next)' : ''}
           </span>
-          {progress.data && (
+          {headSeries && (
             <span className={styles.sub}>
-              {percent(progress.data.done, progress.data.scope)}% done ({progress.data.done}/
-              {progress.data.scope})
+              {percent(headSeries.done, headSeries.scope)}% done ({headSeries.done}/{headSeries.scope}{' '}
+              {headSeries.unit})
             </span>
           )}
         </>
@@ -222,8 +233,18 @@ export function CyclePage() {
   return (
     <div className={styles.page}>
       {head}
+      {browser && capacity.data && <CapacityBar capacity={capacity.data} />}
       {browser && cycle && !(snaps.isError && !snaps.data) && !snaps.isLoading && (
-        <BurnUp cycle={cycle} rows={snaps.data} zone={zone} now={now} upcoming={kind === 'next'} />
+        <BurnUp
+          cycle={cycle}
+          rows={snaps.data}
+          zone={zone}
+          now={now}
+          upcoming={kind === 'next'}
+          past={kind === 'past'}
+          measure={teamRow?.cycleMeasure}
+          weekend={teamRow?.cycleWeekendDays}
+        />
       )}
       {/* The issue browser has its own scroll area and filter bar. */}
       {browser ? (

@@ -1,0 +1,92 @@
+/* The recurring issues dialogs (LAUN-263). They sit in a portal, so no page class reaches them. */
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.itemText {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .form button,
+  .form select,
+  .form input,
+  .item button {
+    min-height: 40px;
+  }
+}
+
+/* LAUN-392: repeat fields, weekday boxes, label boxes. Theme tokens only. */
+.fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.days,
+.labelBoxes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.days legend,
+.labelBoxes legend {
+  padding: 0;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.day,
+.labelBox {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+}
+.link {
+  color: var(--accent);
+}
+.editRow {
+  flex: 1 1 100%;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .day,
+  .labelBox {
+    min-height: 40px;
+  }
+}

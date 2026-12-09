@@ -376,6 +376,29 @@
   min-width: 0;
   max-width: 100%;
 }
+/* LAUN-383: the "copy link to heading" button of a document heading. It shows on hover and on keyboard focus. */
+.mdHeading {
+  scroll-margin-top: 16px;
+}
+.mdHeadingLink {
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+  opacity: 0;
+}
+.mdHeading:hover .mdHeadingLink,
+.mdHeadingLink:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .mdHeadingLink {
+    opacity: 1;
+  }
+}
 .md > :first-child {
   margin-top: 0;
 }
@@ -903,3 +926,79 @@
 :global(:root[data-look]) .btn:not(.primary):not(.ghost):not(.dangerSolid):hover:not(:disabled) {
   background: var(--surface-hover);
 }
+
+/* LAUN-238 start (decisions-T42-themes.md #25). Paper: an avatar is an outlined ring with the initials in the
+   text colour (the inline hue fill is replaced; the box stays 22px, so nothing moves). Terminal: a select drops
+   its native arrow for a "v" drawn with two gradients (so it takes the text colour), and UI words (buttons,
+   field labels) read in lower case. User content is never lower-cased. */
+:global(:root[data-look='paper']) .avatar {
+  box-sizing: border-box;
+  background: transparent !important; /* the hue is an inline style */
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+:global(:root[data-look='terminal']) .select {
+  appearance: none;
+  padding-right: 24px;
+  background-image:
+    linear-gradient(
+      to bottom right,
+      transparent calc(50% - 1px),
+      var(--text) calc(50% - 1px) calc(50% + 1px),
+      transparent calc(50% + 1px)
+    ),
+    linear-gradient(
+      to bottom left,
+      transparent calc(50% - 1px),
+      var(--text) calc(50% - 1px) calc(50% + 1px),
+      transparent calc(50% + 1px)
+    );
+  background-size:
+    6px 6px,
+    6px 6px;
+  background-position:
+    right 9px center,
+    right 15px center;
+  background-repeat: no-repeat;
+}
+/* Windows high contrast drops background images: keep the native arrow there. */
+@media (forced-colors: active) {
+  :global(:root[data-look='terminal']) .select {
+    appearance: auto;
+    padding-right: 10px;
+  }
+}
+/* Lower case is opt-in (class "lower") for fixed UI words. A button or trigger may hold user content (a name,
+   a project), so there is no rule on .btn itself. */
+:global(:root[data-look='terminal']) .lower,
+:global(:root[data-look='terminal']) .field > label,
+:global(:root[data-look='terminal']) .label {
+  text-transform: lowercase;
+}
+/* LAUN-356: Terminal shows "@username" in place of the initials where the avatar sets `handle`. The initials are
+   hidden with font-size 0 (the text stays in the DOM); the mark is generated with empty alt text. Without
+   data-handle the rule does not match, so an avatar with no username keeps its initials. */
+:global(:root[data-look='terminal']) .avatar.handle[data-handle] {
+  width: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: auto;
+  border-radius: 0;
+  background: transparent !important;
+  color: var(--muted);
+  font-size: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+:global(:root[data-look='terminal']) .avatar.handle[data-handle]::after {
+  content: '@' attr(data-handle);
+  content: '@' attr(data-handle) / '';
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 400 12px/1.4 var(--mono);
+  /* The cap sits here: `ch` follows the element's own font, and the avatar box has font-size 0 (12ch there is 0px).
+     A long username cannot push the identifier or the copy menu in a board card. */
+  max-width: 12ch;
+}
+/* LAUN-238 end */

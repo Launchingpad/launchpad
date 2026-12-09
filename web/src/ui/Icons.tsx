@@ -87,6 +87,11 @@ export const IconBell = (p: P) => (
     <path d="M3.5 11.5h9l-1.2-1.8V7a3.3 3.3 0 0 0-6.6 0v2.7zM6.5 13.5a1.6 1.6 0 0 0 3 0" />
   </svg>
 );
+export const IconSparkle = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M8 2.5l1.3 3.2 3.2 1.3-3.2 1.3L8 11.5 6.7 8.3 3.5 7l3.2-1.3zM12.5 11v3M11 12.5h3" />
+  </svg>
+);
 export const IconArchive = (p: P) => (
   <svg {...base(p)}>
     <path d="M2.5 3.5h11v3h-11zM3.5 6.5v6h9v-6M6.5 9h3" />
@@ -101,6 +106,13 @@ export const IconTag = (p: P) => (
   <svg {...base(p)}>
     <path d="M2.5 8.2V3.2a.7.7 0 0 1 .7-.7h5l5.3 5.3a.7.7 0 0 1 0 1l-4.7 4.7a.7.7 0 0 1-1 0z" />
     <circle cx="5.6" cy="5.6" r=".6" />
+  </svg>
+);
+/** LAUN-255: a page with a folded corner and two lines, for the template chip. */
+export const IconTemplate = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M4 2.5h5.5l2.5 2.5v8.5H4z" />
+    <path d="M9.5 2.5V5H12M6 8h4M6 10.5h4" />
   </svg>
 );
 export const IconCycle = (p: P) => (
@@ -122,6 +134,18 @@ export const IconMore = (p: P) => (
 export const IconExpand = (p: P) => (
   <svg {...base(p)}>
     <path d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9" />
+  </svg>
+);
+/** LAUN-304: Insights, a small bar chart. */
+export const IconChart = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M3 13V8.5M8 13V3M13 13V6M2 13.5h12" />
+  </svg>
+);
+/** LAUN-266: a page with a folded corner and lines, for Drafts. */
+export const IconDraft = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M4 2.5h5.5L12.5 5.5v8H4zM9.5 2.5v3h3M6 8.5h4.5M6 11h4.5" />
   </svg>
 );
 export const IconStack = (p: P) => (
@@ -375,9 +399,36 @@ export const IconMerge = (p: P) => (
     <path d="M4.5 5.3v5.4M6 8h4" />
   </svg>
 );
+/** Pulse (LAUN-296): a heartbeat line. */
+export const IconPulse = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M1.5 8h3l1.7-4.5 3.2 9L11 8h3.5" />
+  </svg>
+);
 /** A recorded field edit (LAUN-95): a pencil. */
 export const IconEdit = (p: P) => (
   <svg {...base(p)}>
     <path d="m10.5 3 2.5 2.5L6 12.5l-3 .5.5-3L10.5 3Z" />
+  </svg>
+);
+export const IconClock = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM8 5v3.2l2 1.3" />
+  </svg>
+);
+
+/** LAUN-252: the favorite star. `filled` is a favorite. */
+export const IconStar = ({ filled, ...p }: P & { filled?: boolean }) => (
+  <svg {...base(p)} fill={filled ? 'currentColor' : 'none'}>
+    <path d="m8 2 1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.8 4.2 13.8l.7-4.3-3.1-3 4.3-.6z" />
+  </svg>
+);
+
+/** LAUN-271: the Initiatives entry (a target: a ring, a ring inside it and a dot). */
+export const IconTarget = (p: P) => (
+  <svg {...base(p)}>
+    <circle cx="8" cy="8" r="6" />
+    <circle cx="8" cy="8" r="3" />
+    <circle cx="8" cy="8" r="0.6" />
   </svg>
 );

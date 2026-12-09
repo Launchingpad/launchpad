@@ -7,6 +7,7 @@ package dbq
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -47,4 +48,70 @@ func (q *Queries) DeleteAgentUser(ctx context.Context, id uuid.UUID) (int64, err
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const getUserForAgentUpdate = `-- name: GetUserForAgentUpdate :one
+SELECT name, deactivated_at FROM users WHERE id = $1 AND is_agent FOR UPDATE
+`
+
+type GetUserForAgentUpdateRow struct {
+	Name          string
+	DeactivatedAt *time.Time
+}
+
+// scope: admin
+// The agent's name and deactivation before the update (to tell what changed).
+// The caller has checked that the user is a member of its org.
+func (q *Queries) GetUserForAgentUpdate(ctx context.Context, id uuid.UUID) (GetUserForAgentUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getUserForAgentUpdate, id)
+	var i GetUserForAgentUpdateRow
+	err := row.Scan(&i.Name, &i.DeactivatedAt)
+	return i, err
+}
+
+const updateAgentUser = `-- name: UpdateAgentUser :one
+UPDATE users SET
+  name = COALESCE($1::text, name),
+  deactivated_at = CASE
+    WHEN $2::boolean IS NULL THEN deactivated_at
+    WHEN $2::boolean THEN NULL
+    ELSE COALESCE(deactivated_at, now()) END,
+  updated_at = now()
+WHERE id = $3 AND is_agent
+RETURNING id, username, name, email, is_agent, created_at, deactivated_at
+`
+
+type UpdateAgentUserParams struct {
+	Name   *string
+	Active *bool
+	ID     uuid.UUID
+}
+
+type UpdateAgentUserRow struct {
+	ID            uuid.UUID
+	Username      string
+	Name          string
+	Email         *string
+	IsAgent       bool
+	CreatedAt     time.Time
+	DeactivatedAt *time.Time
+}
+
+// scope: admin
+// LAUN-417 (decisions-T47 #11): rename and/or (de)activate an agent. The caller
+// has checked that the user is an agent and a member of its org. A deactivated
+// agent keeps its rows; auth refuses its tokens while deactivated_at is set.
+func (q *Queries) UpdateAgentUser(ctx context.Context, arg UpdateAgentUserParams) (UpdateAgentUserRow, error) {
+	row := q.db.QueryRow(ctx, updateAgentUser, arg.Name, arg.Active, arg.ID)
+	var i UpdateAgentUserRow
+	err := row.Scan(
+		&i.ID,
+		&i.Username,
+		&i.Name,
+		&i.Email,
+		&i.IsAgent,
+		&i.CreatedAt,
+		&i.DeactivatedAt,
+	)
+	return i, err
 }

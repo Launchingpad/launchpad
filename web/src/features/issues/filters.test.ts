@@ -26,6 +26,14 @@ describe('filters <-> URL', () => {
     expect(toApiQuery(emptyFilters)).not.toHaveProperty('product');
     expect(activeFilterCount(f)).toBe(1); // the product counts, the team (a route scope) does not
   });
+  it('round-trips the delegate through the URL and sends it to the server (LAUN-265)', () => {
+    const f = { ...emptyFilters, delegate: 'claude' };
+    expect(writeFilters(f).get('delegate')).toBe('claude');
+    expect(parseFilters(writeFilters(f))).toEqual(f);
+    expect(toApiQuery(f)).toMatchObject({ delegate: 'claude' });
+    expect(toApiQuery(emptyFilters)).not.toHaveProperty('delegate');
+    expect(activeFilterCount(f)).toBe(1);
+  });
   it('omits defaults from the URL', () => {
     expect(writeFilters(emptyFilters).toString()).toBe('');
   });
@@ -105,5 +113,17 @@ describe('grouping', () => {
       'In Progress',
       'Done',
     ]);
+  });
+});
+
+describe('milestone filter and group (LAUN-279)', () => {
+  it('reads, writes and sends the milestone', () => {
+    const f = parseFilters(new URLSearchParams('milestone=m1&group=milestone'));
+    expect(f.milestone).toBe('m1');
+    expect(f.group).toBe('milestone');
+    expect(writeFilters(f).toString()).toBe('milestone=m1&group=milestone');
+    expect(toApiQuery(f).milestone).toBe('m1');
+    expect(activeFilterCount(f)).toBe(1);
+    expect(toApiQuery(parseFilters(new URLSearchParams())).milestone).toBeUndefined();
   });
 });

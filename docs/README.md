@@ -5,11 +5,15 @@ describe what the code does today.
 
 ## Start here
 
+- [Features](features.md): what Launchpad does, with screenshots.
 - [Quickstart](quickstart.md): install Launchpad in two steps.
 - [Development](development.md): run the dev stack on your computer.
 - [Self-hosting](self-hosting.md): run Launchpad on a server. The short guide.
 - [Configuration](configuration.md): every environment variable.
+- [CapRover](caprover.md): run Launchpad from a CapRover one-click template.
 - [MCP server](mcp.md): connect an AI agent.
+- [Linear import](importer.md): import a Linear workspace.
+- [File import](import-file.md): import issues from a CSV or Jira export file.
 - [Themes](themes.md): choose Default, Paper or Terminal, light or dark.
 
 ## Reference
@@ -27,6 +31,12 @@ describe what the code does today.
 - [Code of conduct](../CODE_OF_CONDUCT.md)
 - [`AGENTS.md`](../AGENTS.md): rules for AI coding agents that work on this
   repository.
+
+## Folders
+
+- `server/` (the Go API, MCP server, importer and migrations) and `web/`
+  (the web app).
+- `deploy/` (the production stack and its scripts) and `docs/` (this manual).
 
 ## Internal design notes
 

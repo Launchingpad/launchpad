@@ -2,7 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { apiBase } from '../../env';
-import { baseRoutes, members, mockApi, type Handler, type MockRequest } from '../../test/mockApi';
+import { baseRoutes, members, mockApi, team, type Handler, type MockRequest } from '../../test/mockApi';
 import { renderApp } from '../../test/render';
 
 // the Agents and API tokens pages (decisions-T11).
@@ -24,6 +24,7 @@ function tok(id: string, over: Record<string, unknown> = {}) {
     expiresAt: '2099-01-01T00:00:00Z',
     lastUsedAt: null,
     revokedAt: null,
+    teams: null,
     ...over,
   };
 }
@@ -90,11 +91,14 @@ describe('navigation and role gating', () => {
     const links = within(screen.getByRole('navigation', { name: 'Settings' })).getAllByRole('link');
     expect(links.map((a) => a.textContent)).toEqual([
       'Notifications',
+      'Profile',
       'Sessions',
       'Connected accounts',
       'Mobile devices',
       'Personal webhooks',
+      'Calendar',
       'Appearance',
+      'Preferences',
     ]);
     expect(api.calls.some((c) => c.url.pathname.endsWith('/tokens'))).toBe(false);
   });
@@ -316,14 +320,17 @@ describe('API tokens page', () => {
         tok('b', { name: 'mcp', user: CLAUDE_REF, expiresAt: '2027-01-02T00:00:00Z' }),
         tok('c', { name: 'old', revokedAt: '2026-10-02T00:00:00Z' }),
         tok('d', { name: 'stale', expiresAt: '2020-01-01T00:00:00Z' }),
+        tok('e', { name: 'one-team', teams: ['ORB', 'WEB'] }),
       ],
     });
     renderApp('/orbit/settings/tokens');
     expect(await screen.findByRole('heading', { name: 'API tokens' })).toHaveFocus();
     const table = await screen.findByRole('table', { name: 'API tokens' });
     const rows = within(table).getAllByRole('row');
-    expect(rows).toHaveLength(3);
+    expect(rows).toHaveLength(4);
+    expect(within(rows[3]!).getByText('ORB, WEB')).toBeInTheDocument(); // LAUN-300
     const a = within(rows[1]!);
+    expect(a.getByText('All teams')).toBeInTheDocument();
     expect(a.getByText('laptop')).toBeInTheDocument();
     expect(a.getByText('Read only')).toBeInTheDocument();
     expect(a.getByText('2026-10-01')).toBeInTheDocument();
@@ -335,6 +342,80 @@ describe('API tokens page', () => {
     expect(b.getByText('Never')).toBeInTheDocument();
     expect(screen.queryByText('old')).not.toBeInTheDocument();
     expect(screen.queryByText('stale')).not.toBeInTheDocument();
+  });
+
+  it('limits a token to picked teams, and asks for a team when none is picked (LAUN-300)', async () => {
+    const api = server({
+      routes: { 'POST /api/v1/orgs/:org/tokens': () => created({ user: USER_REF, teams: ['ORB'] }) },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/tokens');
+    await screen.findByText('No tokens yet');
+    await user.type(screen.getByLabelText('Token name'), 'scoped');
+    await user.click(screen.getByLabelText('Selected teams'));
+    await user.click(screen.getByRole('button', { name: 'Create token' }));
+    expect(await screen.findByText('Pick at least one team, or choose All teams.')).toBeInTheDocument();
+    expect(posts(api, '/tokens')).toHaveLength(0);
+    // Focus lands on the first team box, which names the error.
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /ORB/ })).toHaveFocus());
+    await user.click(await screen.findByRole('checkbox', { name: /ORB/ }));
+    await user.click(screen.getByRole('button', { name: 'Create token' }));
+    await screen.findByRole('dialog', { name: 'Copy your token' });
+    expect(posts(api, '/tokens')[0]!.body).toMatchObject({ name: 'scoped', teams: ['ORB'] });
+  });
+
+  it('drops a ticked team that is gone and asks again (LAUN-300)', async () => {
+    let teamReads = 0;
+    server({
+      routes: {
+        'GET /api/v1/orgs/:org/teams': () => {
+          teamReads++;
+          return { json: { items: teamReads > 1 ? [] : [team], nextCursor: null } };
+        },
+        'POST /api/v1/orgs/:org/tokens': () => ({
+          status: 400,
+          json: { error: 'unknown team "ORB"', code: 'validation_failed' },
+        }),
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/tokens');
+    await screen.findByText('No tokens yet');
+    await user.type(screen.getByLabelText('Token name'), 'scoped');
+    await user.click(screen.getByLabelText('Selected teams'));
+    await user.click(await screen.findByRole('checkbox', { name: /ORB/ }));
+    await user.click(screen.getByRole('button', { name: 'Create token' }));
+    expect(await screen.findByText('A team you picked is gone. Pick the teams again.')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('checkbox', { name: /ORB/ })).not.toBeInTheDocument());
+  });
+
+  it('words the team control for a token, not for a member (LAUN-300)', async () => {
+    server();
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/tokens');
+    await screen.findByText('No tokens yet');
+    expect(screen.getByText('Teams this token can see')).toBeInTheDocument();
+    expect(screen.getByText('Sees the teams its owner sees.')).toBeInTheDocument();
+    await user.click(screen.getByLabelText('Selected teams'));
+    expect(
+      screen.getByText(/Sees only the ticked teams, and only if its owner sees them/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Team access')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Its tokens see the same/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/also teams made later/)).not.toBeInTheDocument();
+  });
+
+  it('sends no teams for All teams', async () => {
+    const api = server({
+      routes: { 'POST /api/v1/orgs/:org/tokens': () => created({ user: USER_REF }) },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/tokens');
+    await screen.findByText('No tokens yet');
+    await user.type(screen.getByLabelText('Token name'), 'plain');
+    await user.click(screen.getByRole('button', { name: 'Create token' }));
+    await screen.findByRole('dialog', { name: 'Copy your token' });
+    expect(posts(api, '/tokens')[0]!.body).not.toHaveProperty('teams');
   });
 
   it('shows an empty state and a retry on a load error', async () => {

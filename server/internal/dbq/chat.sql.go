@@ -252,7 +252,7 @@ func (q *Queries) GetChatEventStateIDs(ctx context.Context, arg GetChatEventStat
 
 const getChatService = `-- name: GetChatService :one
 
-SELECT id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id FROM chat_services WHERE org_id = $1 AND id = $2
+SELECT id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id, hourly_cap FROM chat_services WHERE org_id = $1 AND id = $2
 `
 
 type GetChatServiceParams struct {
@@ -282,12 +282,13 @@ func (q *Queries) GetChatService(ctx context.Context, arg GetChatServiceParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TeamID,
+		&i.HourlyCap,
 	)
 	return i, err
 }
 
 const getChatServiceForUpdate = `-- name: GetChatServiceForUpdate :one
-SELECT id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id FROM chat_services WHERE org_id = $1 AND id = $2 FOR UPDATE
+SELECT id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id, hourly_cap FROM chat_services WHERE org_id = $1 AND id = $2 FOR UPDATE
 `
 
 type GetChatServiceForUpdateParams struct {
@@ -315,6 +316,7 @@ func (q *Queries) GetChatServiceForUpdate(ctx context.Context, arg GetChatServic
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TeamID,
+		&i.HourlyCap,
 	)
 	return i, err
 }
@@ -378,9 +380,9 @@ func (q *Queries) InsertChatOutbox(ctx context.Context, arg InsertChatOutboxPara
 }
 
 const insertChatService = `-- name: InsertChatService :one
-INSERT INTO chat_services (id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, updated_by, team_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $11::text[], $8, $9, $10)
-RETURNING id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id
+INSERT INTO chat_services (id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, updated_by, team_id, hourly_cap)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $11::text[], $8, $9, $10, $12)
+RETURNING id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id, hourly_cap
 `
 
 type InsertChatServiceParams struct {
@@ -395,6 +397,7 @@ type InsertChatServiceParams struct {
 	UpdatedBy  *uuid.UUID
 	TeamID     uuid.UUID
 	Events     []string
+	HourlyCap  *int32
 }
 
 // scope: admin
@@ -411,6 +414,7 @@ func (q *Queries) InsertChatService(ctx context.Context, arg InsertChatServicePa
 		arg.UpdatedBy,
 		arg.TeamID,
 		arg.Events,
+		arg.HourlyCap,
 	)
 	var i ChatService
 	err := row.Scan(
@@ -429,6 +433,7 @@ func (q *Queries) InsertChatService(ctx context.Context, arg InsertChatServicePa
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TeamID,
+		&i.HourlyCap,
 	)
 	return i, err
 }
@@ -454,7 +459,7 @@ func (q *Queries) LastChatRateCapped(ctx context.Context, arg LastChatRateCapped
 }
 
 const listChatServices = `-- name: ListChatServices :many
-SELECT id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id FROM chat_services WHERE org_id = $1 ORDER BY created_at, id
+SELECT id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id, hourly_cap FROM chat_services WHERE org_id = $1 ORDER BY created_at, id
 `
 
 // scope: admin
@@ -483,6 +488,7 @@ func (q *Queries) ListChatServices(ctx context.Context, orgID uuid.UUID) ([]Chat
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.TeamID,
+			&i.HourlyCap,
 		); err != nil {
 			return nil, err
 		}
@@ -858,28 +864,32 @@ UPDATE chat_services SET
   enabled     = COALESCE($6, enabled),
   webhook_enc = COALESCE($7, webhook_enc),
   host        = COALESCE($8, host),
+  hourly_cap  = CASE WHEN $9::bool THEN $10::int ELSE hourly_cap END,
   last_ok_at  = CASE WHEN $7::bytea IS NOT NULL THEN NULL ELSE last_ok_at END,
   last_error  = CASE WHEN $7::bytea IS NOT NULL THEN NULL ELSE last_error END,
-  updated_by  = $9, updated_at = now()
+  updated_by  = $11, updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id
+RETURNING id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, last_ok_at, last_error, updated_by, created_at, updated_at, team_id, hourly_cap
 `
 
 type UpdateChatServiceParams struct {
-	OrgID      uuid.UUID
-	ID         uuid.UUID
-	Name       *string
-	TeamID     *uuid.UUID
-	Events     []string
-	Enabled    *bool
-	WebhookEnc []byte
-	Host       *string
-	UpdatedBy  *uuid.UUID
+	OrgID        uuid.UUID
+	ID           uuid.UUID
+	Name         *string
+	TeamID       *uuid.UUID
+	Events       []string
+	Enabled      *bool
+	WebhookEnc   []byte
+	Host         *string
+	SetHourlyCap bool
+	HourlyCap    *int32
+	UpdatedBy    *uuid.UUID
 }
 
 // scope: admin
 // name, team, events, enabled keep their value when the argument is NULL. A new
-// webhook (blob and host together) clears the status.
+// webhook (blob and host together) clears the status. hourly_cap is the
+// exception (LAUN-210): NULL means no cap, so it changes only when set_hourly_cap.
 func (q *Queries) UpdateChatService(ctx context.Context, arg UpdateChatServiceParams) (ChatService, error) {
 	row := q.db.QueryRow(ctx, updateChatService,
 		arg.OrgID,
@@ -890,6 +900,8 @@ func (q *Queries) UpdateChatService(ctx context.Context, arg UpdateChatServicePa
 		arg.Enabled,
 		arg.WebhookEnc,
 		arg.Host,
+		arg.SetHourlyCap,
+		arg.HourlyCap,
 		arg.UpdatedBy,
 	)
 	var i ChatService
@@ -909,6 +921,7 @@ func (q *Queries) UpdateChatService(ctx context.Context, arg UpdateChatServicePa
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TeamID,
+		&i.HourlyCap,
 	)
 	return i, err
 }

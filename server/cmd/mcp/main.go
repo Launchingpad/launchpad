@@ -13,7 +13,7 @@
 //	                                  download may be redirected there or to the API host only
 //	LAUNCHPAD_DOWNLOAD_MAX_BYTES  size cap of one download (default 25 MiB, at most 100 MiB)
 //
-//	mcp [--profile full|reviewer]
+//	mcp [--profile full|readonly|reviewer]
 //	mcp --version   prints "launchpad-mcp <version>" to stdout and exits
 //
 // stdout carries only protocol messages; logs go to stderr.
@@ -46,7 +46,7 @@ func main() {
 
 func run() error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	profileFlag := fs.String("profile", "full", "tool profile: full or reviewer (get_issue, list_comments, get_document only)")
+	profileFlag := fs.String("profile", "full", "tool profile: full, readonly (every read tool, no write tool) or reviewer (get_issue, list_comments, get_document only)")
 	versionFlag := fs.Bool("version", false, "print the version and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
@@ -78,7 +78,7 @@ func run() error {
 		BaseURL:           os.Getenv("LAUNCHPAD_URL"),
 		Token:             os.Getenv("LAUNCHPAD_TOKEN"),
 		Org:               os.Getenv("LAUNCHPAD_ORG"),
-		ReadOnly:          profile == mcp.ProfileReviewer,
+		ReadOnly:          profile == mcp.ProfileReviewer || profile == mcp.ProfileReadOnly,
 		AllowInsecureHTTP: os.Getenv("LAUNCHPAD_ALLOW_INSECURE_HTTP") == "1",
 		UserAgent:         "launchpad-mcp/" + version,
 		DownloadDir:       os.Getenv("LAUNCHPAD_DOWNLOAD_DIR"),

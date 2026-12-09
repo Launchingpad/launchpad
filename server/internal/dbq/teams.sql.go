@@ -7,10 +7,48 @@ package dbq
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 )
+
+const countGitRulesOfState = `-- name: CountGitRulesOfState :one
+SELECT ((SELECT count(*) FROM team_git_rules r WHERE r.org_id = $1 AND r.team_id = $2 AND r.target_state_id = $3)
+      + (SELECT count(*) FROM team_git_rule_from_states f WHERE f.org_id = $1 AND f.team_id = $2 AND f.state_id = $3))::bigint
+`
+
+type CountGitRulesOfStateParams struct {
+	OrgID   uuid.UUID
+	TeamID  uuid.UUID
+	StateID *uuid.UUID
+}
+
+// scope: admin
+func (q *Queries) CountGitRulesOfState(ctx context.Context, arg CountGitRulesOfStateParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countGitRulesOfState, arg.OrgID, arg.TeamID, arg.StateID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const countIssuesInState = `-- name: CountIssuesInState :one
+SELECT count(*) FROM issues WHERE org_id = $1 AND team_id = $2 AND state_id = $3
+`
+
+type CountIssuesInStateParams struct {
+	OrgID   uuid.UUID
+	TeamID  uuid.UUID
+	StateID uuid.UUID
+}
+
+// scope: admin
+func (q *Queries) CountIssuesInState(ctx context.Context, arg CountIssuesInStateParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countIssuesInState, arg.OrgID, arg.TeamID, arg.StateID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
 
 const countOrgTeams = `-- name: CountOrgTeams :one
 SELECT count(*) FROM teams WHERE org_id = $1
@@ -19,6 +57,62 @@ SELECT count(*) FROM teams WHERE org_id = $1
 // scope: admin
 func (q *Queries) CountOrgTeams(ctx context.Context, orgID uuid.UUID) (int64, error) {
 	row := q.db.QueryRow(ctx, countOrgTeams, orgID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countReleaseStagesOfState = `-- name: CountReleaseStagesOfState :one
+SELECT count(*) FROM release_stages WHERE org_id = $1 AND team_id = $2 AND target_state_id = $3
+`
+
+type CountReleaseStagesOfStateParams struct {
+	OrgID         uuid.UUID
+	TeamID        uuid.UUID
+	TargetStateID *uuid.UUID
+}
+
+// scope: admin
+func (q *Queries) CountReleaseStagesOfState(ctx context.Context, arg CountReleaseStagesOfStateParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countReleaseStagesOfState, arg.OrgID, arg.TeamID, arg.TargetStateID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countStateChangesOfState = `-- name: CountStateChangesOfState :one
+SELECT count(*) FROM issue_state_changes WHERE org_id = $1 AND (from_state_id = $2 OR to_state_id = $2)
+`
+
+type CountStateChangesOfStateParams struct {
+	OrgID       uuid.UUID
+	FromStateID *uuid.UUID
+}
+
+// scope: admin
+func (q *Queries) CountStateChangesOfState(ctx context.Context, arg CountStateChangesOfStateParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countStateChangesOfState, arg.OrgID, arg.FromStateID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countTeamDocuments = `-- name: CountTeamDocuments :one
+SELECT count(*) FROM documents d
+LEFT JOIN cycles dc ON dc.org_id = d.org_id AND dc.id = d.cycle_id
+WHERE d.org_id = $1 AND (d.team_id = $2 OR dc.team_id = $2)
+`
+
+type CountTeamDocumentsParams struct {
+	OrgID  uuid.UUID
+	TeamID *uuid.UUID
+}
+
+// scope: admin
+// The documents that hang on the team or on one of its cycles (T100 #2): the
+// team's delete is refused while any exists.
+func (q *Queries) CountTeamDocuments(ctx context.Context, arg CountTeamDocumentsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countTeamDocuments, arg.OrgID, arg.TeamID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -42,6 +136,26 @@ func (q *Queries) CountTeamIssues(ctx context.Context, arg CountTeamIssuesParams
 	return count, err
 }
 
+const deleteStateChangesIntoTeamStates = `-- name: DeleteStateChangesIntoTeamStates :exec
+DELETE FROM issue_state_changes sc
+WHERE sc.org_id = $1
+  AND sc.to_state_id IN (SELECT ws.id FROM workflow_states ws WHERE ws.org_id = $1 AND ws.team_id = $2)
+`
+
+type DeleteStateChangesIntoTeamStatesParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+}
+
+// scope: admin
+// LAUN-256 (decisions-T93 #37): an issue that moved out keeps its state history,
+// and a row names states of its old team. Before the team goes, the rows INTO
+// one of its states are deleted (to_state_id is required) ...
+func (q *Queries) DeleteStateChangesIntoTeamStates(ctx context.Context, arg DeleteStateChangesIntoTeamStatesParams) error {
+	_, err := q.db.Exec(ctx, deleteStateChangesIntoTeamStates, arg.OrgID, arg.TeamID)
+	return err
+}
+
 const deleteTeam = `-- name: DeleteTeam :exec
 DELETE FROM teams WHERE org_id = $1 AND id = $2
 `
@@ -54,6 +168,40 @@ type DeleteTeamParams struct {
 // scope: admin
 func (q *Queries) DeleteTeam(ctx context.Context, arg DeleteTeamParams) error {
 	_, err := q.db.Exec(ctx, deleteTeam, arg.OrgID, arg.ID)
+	return err
+}
+
+const deleteTeamState = `-- name: DeleteTeamState :exec
+DELETE FROM workflow_states WHERE org_id = $1 AND team_id = $2 AND id = $3
+`
+
+type DeleteTeamStateParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+	ID     uuid.UUID
+}
+
+// scope: admin
+func (q *Queries) DeleteTeamState(ctx context.Context, arg DeleteTeamStateParams) error {
+	_, err := q.db.Exec(ctx, deleteTeamState, arg.OrgID, arg.TeamID, arg.ID)
+	return err
+}
+
+const detachStateChangesFromTeamStates = `-- name: DetachStateChangesFromTeamStates :exec
+UPDATE issue_state_changes sc SET from_state_id = NULL
+WHERE sc.org_id = $1
+  AND sc.from_state_id IN (SELECT ws.id FROM workflow_states ws WHERE ws.org_id = $1 AND ws.team_id = $2)
+`
+
+type DetachStateChangesFromTeamStatesParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+}
+
+// scope: admin
+// ... and a row OUT of one of them keeps its to state and reads as a creation row.
+func (q *Queries) DetachStateChangesFromTeamStates(ctx context.Context, arg DetachStateChangesFromTeamStatesParams) error {
+	_, err := q.db.Exec(ctx, detachStateChangesFromTeamStates, arg.OrgID, arg.TeamID)
 	return err
 }
 
@@ -189,7 +337,7 @@ func (q *Queries) GetStateByTeamAndName(ctx context.Context, arg GetStateByTeamA
 }
 
 const getTeamByID = `-- name: GetTeamByID :one
-SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at FROM teams WHERE org_id = $1 AND id = $2
+SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode FROM teams WHERE org_id = $1 AND id = $2
   AND ($3::bool OR id = ANY($4::uuid[]))
 `
 
@@ -228,12 +376,28 @@ func (q *Queries) GetTeamByID(ctx context.Context, arg GetTeamByIDParams) (Team,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.AutoCloseDays,
+		&i.AutoArchiveMonths,
+		&i.CycleCooldownDays,
+		&i.CycleUpcomingCount,
+		&i.CycleAutoAdd,
+		&i.AutoCloseParent,
+		&i.AutoCloseChildren,
+		&i.CycleMeasure,
+		&i.DefaultEstimate,
+		&i.CycleLateHours,
+		&i.CycleWeekendDays,
+		&i.TriageEnabled,
+		&i.TriageRequirePriority,
+		&i.TriageMode,
+		&i.TriageRotation,
+		&i.TriageRulesMode,
 	)
 	return i, err
 }
 
 const getTeamByIDSystem = `-- name: GetTeamByIDSystem :one
-SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at FROM teams WHERE org_id = $1 AND id = $2
+SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode FROM teams WHERE org_id = $1 AND id = $2
 `
 
 type GetTeamByIDSystemParams struct {
@@ -265,12 +429,28 @@ func (q *Queries) GetTeamByIDSystem(ctx context.Context, arg GetTeamByIDSystemPa
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.AutoCloseDays,
+		&i.AutoArchiveMonths,
+		&i.CycleCooldownDays,
+		&i.CycleUpcomingCount,
+		&i.CycleAutoAdd,
+		&i.AutoCloseParent,
+		&i.AutoCloseChildren,
+		&i.CycleMeasure,
+		&i.DefaultEstimate,
+		&i.CycleLateHours,
+		&i.CycleWeekendDays,
+		&i.TriageEnabled,
+		&i.TriageRequirePriority,
+		&i.TriageMode,
+		&i.TriageRotation,
+		&i.TriageRulesMode,
 	)
 	return i, err
 }
 
 const getTeamByKey = `-- name: GetTeamByKey :one
-SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at FROM teams WHERE org_id = $1 AND key = $2
+SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode FROM teams WHERE org_id = $1 AND key = $2
   AND ($3::bool OR id = ANY($4::uuid[]))
 `
 
@@ -309,12 +489,28 @@ func (q *Queries) GetTeamByKey(ctx context.Context, arg GetTeamByKeyParams) (Tea
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.AutoCloseDays,
+		&i.AutoArchiveMonths,
+		&i.CycleCooldownDays,
+		&i.CycleUpcomingCount,
+		&i.CycleAutoAdd,
+		&i.AutoCloseParent,
+		&i.AutoCloseChildren,
+		&i.CycleMeasure,
+		&i.DefaultEstimate,
+		&i.CycleLateHours,
+		&i.CycleWeekendDays,
+		&i.TriageEnabled,
+		&i.TriageRequirePriority,
+		&i.TriageMode,
+		&i.TriageRotation,
+		&i.TriageRulesMode,
 	)
 	return i, err
 }
 
 const getTeamByKeySystem = `-- name: GetTeamByKeySystem :one
-SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at FROM teams WHERE org_id = $1 AND key = $2
+SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode FROM teams WHERE org_id = $1 AND key = $2
 `
 
 type GetTeamByKeySystemParams struct {
@@ -345,6 +541,22 @@ func (q *Queries) GetTeamByKeySystem(ctx context.Context, arg GetTeamByKeySystem
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.AutoCloseDays,
+		&i.AutoArchiveMonths,
+		&i.CycleCooldownDays,
+		&i.CycleUpcomingCount,
+		&i.CycleAutoAdd,
+		&i.AutoCloseParent,
+		&i.AutoCloseChildren,
+		&i.CycleMeasure,
+		&i.DefaultEstimate,
+		&i.CycleLateHours,
+		&i.CycleWeekendDays,
+		&i.TriageEnabled,
+		&i.TriageRequirePriority,
+		&i.TriageMode,
+		&i.TriageRotation,
+		&i.TriageRulesMode,
 	)
 	return i, err
 }
@@ -367,7 +579,7 @@ func (q *Queries) InsertIssueCounter(ctx context.Context, arg InsertIssueCounter
 
 const insertTeam = `-- name: InsertTeam :one
 INSERT INTO teams (org_id, key, name, description) VALUES ($1, $2, $3, $4)
-RETURNING id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at
+RETURNING id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode
 `
 
 type InsertTeamParams struct {
@@ -403,6 +615,65 @@ func (q *Queries) InsertTeam(ctx context.Context, arg InsertTeamParams) (Team, e
 		&i.CycleRollover,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ArchivedAt,
+		&i.AutoCloseDays,
+		&i.AutoArchiveMonths,
+		&i.CycleCooldownDays,
+		&i.CycleUpcomingCount,
+		&i.CycleAutoAdd,
+		&i.AutoCloseParent,
+		&i.AutoCloseChildren,
+		&i.CycleMeasure,
+		&i.DefaultEstimate,
+		&i.CycleLateHours,
+		&i.CycleWeekendDays,
+		&i.TriageEnabled,
+		&i.TriageRequirePriority,
+		&i.TriageMode,
+		&i.TriageRotation,
+		&i.TriageRulesMode,
+	)
+	return i, err
+}
+
+const insertTeamState = `-- name: InsertTeamState :one
+INSERT INTO workflow_states (org_id, team_id, name, type, color, description, position)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, org_id, team_id, name, type, color, description, position, created_at, archived_at
+`
+
+type InsertTeamStateParams struct {
+	OrgID       uuid.UUID
+	TeamID      uuid.UUID
+	Name        string
+	Type        string
+	Color       string
+	Description string
+	Position    float64
+}
+
+// scope: admin
+func (q *Queries) InsertTeamState(ctx context.Context, arg InsertTeamStateParams) (WorkflowState, error) {
+	row := q.db.QueryRow(ctx, insertTeamState,
+		arg.OrgID,
+		arg.TeamID,
+		arg.Name,
+		arg.Type,
+		arg.Color,
+		arg.Description,
+		arg.Position,
+	)
+	var i WorkflowState
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.TeamID,
+		&i.Name,
+		&i.Type,
+		&i.Color,
+		&i.Description,
+		&i.Position,
+		&i.CreatedAt,
 		&i.ArchivedAt,
 	)
 	return i, err
@@ -493,7 +764,7 @@ func (q *Queries) ListTeamStates(ctx context.Context, arg ListTeamStatesParams) 
 }
 
 const listTeams = `-- name: ListTeams :many
-SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at FROM teams WHERE org_id = $1 AND archived_at IS NULL
+SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode FROM teams WHERE org_id = $1 AND archived_at IS NULL
   AND ($2::bool OR id = ANY($3::uuid[]))
 ORDER BY key
 `
@@ -533,6 +804,22 @@ func (q *Queries) ListTeams(ctx context.Context, arg ListTeamsParams) ([]Team, e
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ArchivedAt,
+			&i.AutoCloseDays,
+			&i.AutoArchiveMonths,
+			&i.CycleCooldownDays,
+			&i.CycleUpcomingCount,
+			&i.CycleAutoAdd,
+			&i.AutoCloseParent,
+			&i.AutoCloseChildren,
+			&i.CycleMeasure,
+			&i.DefaultEstimate,
+			&i.CycleLateHours,
+			&i.CycleWeekendDays,
+			&i.TriageEnabled,
+			&i.TriageRequirePriority,
+			&i.TriageMode,
+			&i.TriageRotation,
+			&i.TriageRulesMode,
 		); err != nil {
 			return nil, err
 		}
@@ -545,7 +832,7 @@ func (q *Queries) ListTeams(ctx context.Context, arg ListTeamsParams) ([]Team, e
 }
 
 const listTeamsSystem = `-- name: ListTeamsSystem :many
-SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at FROM teams WHERE org_id = $1 AND archived_at IS NULL ORDER BY key
+SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode FROM teams WHERE org_id = $1 AND archived_at IS NULL ORDER BY key
 `
 
 // scope: system
@@ -577,6 +864,22 @@ func (q *Queries) ListTeamsSystem(ctx context.Context, orgID uuid.UUID) ([]Team,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ArchivedAt,
+			&i.AutoCloseDays,
+			&i.AutoArchiveMonths,
+			&i.CycleCooldownDays,
+			&i.CycleUpcomingCount,
+			&i.CycleAutoAdd,
+			&i.AutoCloseParent,
+			&i.AutoCloseChildren,
+			&i.CycleMeasure,
+			&i.DefaultEstimate,
+			&i.CycleLateHours,
+			&i.CycleWeekendDays,
+			&i.TriageEnabled,
+			&i.TriageRequirePriority,
+			&i.TriageMode,
+			&i.TriageRotation,
+			&i.TriageRulesMode,
 		); err != nil {
 			return nil, err
 		}
@@ -605,7 +908,7 @@ func (q *Queries) LockOrgDefaultTeam(ctx context.Context, id uuid.UUID) (*uuid.U
 }
 
 const lockTeam = `-- name: LockTeam :one
-SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at FROM teams WHERE org_id = $1 AND id = $2 FOR NO KEY UPDATE
+SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode FROM teams WHERE org_id = $1 AND id = $2 FOR NO KEY UPDATE
 `
 
 type LockTeamParams struct {
@@ -637,12 +940,28 @@ func (q *Queries) LockTeam(ctx context.Context, arg LockTeamParams) (Team, error
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.AutoCloseDays,
+		&i.AutoArchiveMonths,
+		&i.CycleCooldownDays,
+		&i.CycleUpcomingCount,
+		&i.CycleAutoAdd,
+		&i.AutoCloseParent,
+		&i.AutoCloseChildren,
+		&i.CycleMeasure,
+		&i.DefaultEstimate,
+		&i.CycleLateHours,
+		&i.CycleWeekendDays,
+		&i.TriageEnabled,
+		&i.TriageRequirePriority,
+		&i.TriageMode,
+		&i.TriageRotation,
+		&i.TriageRulesMode,
 	)
 	return i, err
 }
 
 const lockTeamForDelete = `-- name: LockTeamForDelete :one
-SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at FROM teams WHERE org_id = $1 AND id = $2 FOR UPDATE
+SELECT id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode FROM teams WHERE org_id = $1 AND id = $2 FOR UPDATE
 `
 
 type LockTeamForDeleteParams struct {
@@ -675,8 +994,58 @@ func (q *Queries) LockTeamForDelete(ctx context.Context, arg LockTeamForDeletePa
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.AutoCloseDays,
+		&i.AutoArchiveMonths,
+		&i.CycleCooldownDays,
+		&i.CycleUpcomingCount,
+		&i.CycleAutoAdd,
+		&i.AutoCloseParent,
+		&i.AutoCloseChildren,
+		&i.CycleMeasure,
+		&i.DefaultEstimate,
+		&i.CycleLateHours,
+		&i.CycleWeekendDays,
+		&i.TriageEnabled,
+		&i.TriageRequirePriority,
+		&i.TriageMode,
+		&i.TriageRotation,
+		&i.TriageRulesMode,
 	)
 	return i, err
+}
+
+const lockTeamStates = `-- name: LockTeamStates :many
+
+SELECT id FROM workflow_states WHERE org_id = $1 AND team_id = $2 ORDER BY id FOR UPDATE
+`
+
+type LockTeamStatesParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+}
+
+// LAUN-408 (decisions-T134): workflow state admin writes. Every query takes org_id and team_id.
+// scope: admin
+// One lock for every state write of a team: the type minimum, the in-use counts and the order need a stable
+// set. FOR UPDATE conflicts with the KEY SHARE an issue write holds on its state row (issues_state_fk).
+func (q *Queries) LockTeamStates(ctx context.Context, arg LockTeamStatesParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, lockTeamStates, arg.OrgID, arg.TeamID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const nextIssueNumber = `-- name: NextIssueNumber :one
@@ -726,25 +1095,86 @@ func (q *Queries) SetTeamAnchorStates(ctx context.Context, arg SetTeamAnchorStat
 	return err
 }
 
+const setTeamStatePosition = `-- name: SetTeamStatePosition :exec
+UPDATE workflow_states SET position = $4 WHERE org_id = $1 AND team_id = $2 AND id = $3 AND position <> $4
+`
+
+type SetTeamStatePositionParams struct {
+	OrgID    uuid.UUID
+	TeamID   uuid.UUID
+	ID       uuid.UUID
+	Position float64
+}
+
+// scope: admin
+func (q *Queries) SetTeamStatePosition(ctx context.Context, arg SetTeamStatePositionParams) error {
+	_, err := q.db.Exec(ctx, setTeamStatePosition,
+		arg.OrgID,
+		arg.TeamID,
+		arg.ID,
+		arg.Position,
+	)
+	return err
+}
+
+const shareLockWorkflowState = `-- name: ShareLockWorkflowState :one
+SELECT id, org_id, team_id, name, type, color, description, position, created_at, archived_at FROM workflow_states WHERE org_id = $1 AND id = $2 FOR KEY SHARE
+`
+
+type ShareLockWorkflowStateParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// scope: resolved
+// An issue write that sets a state holds FOR KEY SHARE on it until commit. It waits for a state admin write
+// (LockTeamStates, FOR UPDATE) and, under READ COMMITTED, re-reads the row after it, so an archive that committed
+// first is seen (LAUN-408, decisions-T134 #6).
+func (q *Queries) ShareLockWorkflowState(ctx context.Context, arg ShareLockWorkflowStateParams) (WorkflowState, error) {
+	row := q.db.QueryRow(ctx, shareLockWorkflowState, arg.OrgID, arg.ID)
+	var i WorkflowState
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.TeamID,
+		&i.Name,
+		&i.Type,
+		&i.Color,
+		&i.Description,
+		&i.Position,
+		&i.CreatedAt,
+		&i.ArchivedAt,
+	)
+	return i, err
+}
+
 const updateTeamSettings = `-- name: UpdateTeamSettings :one
 UPDATE teams
 SET name = $3, description = $4, cycles_enabled = $5, cycle_length_days = $6, cycle_start_weekday = $7,
-    cycle_start_time = $8, cycle_timezone = $9, cycle_rollover = $10, updated_at = now()
+    cycle_start_time = $8, cycle_timezone = $9, cycle_rollover = $10, default_state_id = $11,
+    cycle_cooldown_days = $12, cycle_upcoming_count = $13, cycle_auto_add = $14,
+    auto_close_parent = $15, auto_close_children = $16, updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at
+RETURNING id, org_id, key, name, description, default_state_id, review_state_id, testing_state_id, cycles_enabled, cycle_length_days, cycle_start_weekday, cycle_start_time, cycle_timezone, cycle_rollover, created_at, updated_at, archived_at, auto_close_days, auto_archive_months, cycle_cooldown_days, cycle_upcoming_count, cycle_auto_add, auto_close_parent, auto_close_children, cycle_measure, default_estimate, cycle_late_hours, cycle_weekend_days, triage_enabled, triage_require_priority, triage_mode, triage_rotation, triage_rules_mode
 `
 
 type UpdateTeamSettingsParams struct {
-	OrgID             uuid.UUID
-	ID                uuid.UUID
-	Name              string
-	Description       string
-	CyclesEnabled     bool
-	CycleLengthDays   int32
-	CycleStartWeekday int16
-	CycleStartTime    pgtype.Time
-	CycleTimezone     string
-	CycleRollover     bool
+	OrgID              uuid.UUID
+	ID                 uuid.UUID
+	Name               string
+	Description        string
+	CyclesEnabled      bool
+	CycleLengthDays    int32
+	CycleStartWeekday  int16
+	CycleStartTime     pgtype.Time
+	CycleTimezone      string
+	CycleRollover      bool
+	DefaultStateID     *uuid.UUID
+	CycleCooldownDays  int32
+	CycleUpcomingCount int32
+	CycleAutoAdd       bool
+	AutoCloseParent    bool
+	AutoCloseChildren  bool
 }
 
 // scope: admin
@@ -760,6 +1190,12 @@ func (q *Queries) UpdateTeamSettings(ctx context.Context, arg UpdateTeamSettings
 		arg.CycleStartTime,
 		arg.CycleTimezone,
 		arg.CycleRollover,
+		arg.DefaultStateID,
+		arg.CycleCooldownDays,
+		arg.CycleUpcomingCount,
+		arg.CycleAutoAdd,
+		arg.AutoCloseParent,
+		arg.AutoCloseChildren,
 	)
 	var i Team
 	err := row.Scan(
@@ -779,6 +1215,67 @@ func (q *Queries) UpdateTeamSettings(ctx context.Context, arg UpdateTeamSettings
 		&i.CycleRollover,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ArchivedAt,
+		&i.AutoCloseDays,
+		&i.AutoArchiveMonths,
+		&i.CycleCooldownDays,
+		&i.CycleUpcomingCount,
+		&i.CycleAutoAdd,
+		&i.AutoCloseParent,
+		&i.AutoCloseChildren,
+		&i.CycleMeasure,
+		&i.DefaultEstimate,
+		&i.CycleLateHours,
+		&i.CycleWeekendDays,
+		&i.TriageEnabled,
+		&i.TriageRequirePriority,
+		&i.TriageMode,
+		&i.TriageRotation,
+		&i.TriageRulesMode,
+	)
+	return i, err
+}
+
+const updateTeamState = `-- name: UpdateTeamState :one
+UPDATE workflow_states SET name = $4, color = $5, description = $6, archived_at = $8, position = $7
+WHERE org_id = $1 AND team_id = $2 AND id = $3
+RETURNING id, org_id, team_id, name, type, color, description, position, created_at, archived_at
+`
+
+type UpdateTeamStateParams struct {
+	OrgID       uuid.UUID
+	TeamID      uuid.UUID
+	ID          uuid.UUID
+	Name        string
+	Color       string
+	Description string
+	Position    float64
+	ArchivedAt  *time.Time
+}
+
+// scope: admin
+func (q *Queries) UpdateTeamState(ctx context.Context, arg UpdateTeamStateParams) (WorkflowState, error) {
+	row := q.db.QueryRow(ctx, updateTeamState,
+		arg.OrgID,
+		arg.TeamID,
+		arg.ID,
+		arg.Name,
+		arg.Color,
+		arg.Description,
+		arg.Position,
+		arg.ArchivedAt,
+	)
+	var i WorkflowState
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.TeamID,
+		&i.Name,
+		&i.Type,
+		&i.Color,
+		&i.Description,
+		&i.Position,
+		&i.CreatedAt,
 		&i.ArchivedAt,
 	)
 	return i, err

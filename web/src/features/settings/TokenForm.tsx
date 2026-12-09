@@ -1,8 +1,15 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ApiError } from '../../api/errors';
-import { useCreateToken } from '../../api/queries';
+import { useCreateToken, useTeams } from '../../api/queries';
 import type { CreatedToken } from '../../api/types';
 import { waitText } from './tokenText';
+import {
+  allTeamsAccess,
+  PICK_A_TEAM,
+  TeamAccessField,
+  teamAccessError,
+  type TeamAccessValue,
+} from './TeamAccessField';
 import styles from './settings.module.css';
 import ui from '../../styles/ui.module.css';
 
@@ -19,7 +26,7 @@ export interface Owner {
   isAgent: boolean;
 }
 
-type Field = 'name' | 'days';
+type Field = 'name' | 'days' | 'teams';
 type Access = 'read' | 'write';
 
 export function TokenForm({
@@ -43,6 +50,7 @@ export function TokenForm({
   onCancel?: () => void;
 }) {
   const createToken = useCreateToken();
+  const teams = useTeams();
   const self = owners[0]!;
   const [owner, setOwner] = useState(initialOwner);
   const isAgent = owners.find((o) => o.username === owner)?.isAgent ?? false;
@@ -53,6 +61,9 @@ export function TokenForm({
   const [days, setDays] = useState<string | null>(null);
   const accessValue: Access = access ?? (isAgent ? 'write' : 'read');
   const daysValue = days ?? DEFAULT_DAYS[isAgent ? 'agent' : 'person'];
+  // Optional team limit (LAUN-300, decisions-T67): "All teams" is no limit; the token still never sees more
+  // than its owner. It is fixed when the token is made.
+  const [limit, setLimit] = useState<TeamAccessValue>(allTeamsAccess);
   const [errors, setErrors] = useState<Partial<Record<Field, string>>>({});
   const [banner, setBanner] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -61,7 +72,15 @@ export function TokenForm({
   // Move focus after the error is on screen (state updates are batched, so the DOM is not ready in the handler).
   useEffect(() => {
     if (!focusField) return;
-    document.getElementById(`${idPrefix}-${focusField}`)?.focus();
+    const el = document.getElementById(
+      focusField === 'teams' ? `${idPrefix}-limit-teams` : `${idPrefix}-${focusField}`,
+    );
+    // The team limit is a fieldset: focus its first team box, else its first radio.
+    (el instanceof HTMLFieldSetElement
+      ? (el.querySelector<HTMLInputElement>('input[type="checkbox"]') ??
+        el.querySelector<HTMLInputElement>('input'))
+      : el
+    )?.focus();
     setFocusField(null);
   }, [focusField, idPrefix]);
 
@@ -77,6 +96,7 @@ export function TokenForm({
     if (n.length < 1 || [...n].length > 200) return fail('name', NAME_RULE);
     const d = Number(daysValue);
     if (!/^\d+$/.test(daysValue.trim()) || d < 1 || d > MAX_DAYS) return fail('days', DAYS_RULE);
+    if (limit.teamAccess === 'selected' && limit.teams.length === 0) return fail('teams', PICK_A_TEAM);
     setErrors({});
     setBusy(true);
     try {
@@ -84,6 +104,7 @@ export function TokenForm({
         name: n,
         scopes: accessValue === 'write' ? ['read', 'write'] : ['read'],
         expiresInDays: d,
+        ...(limit.teamAccess === 'selected' ? { teams: limit.teams } : {}),
         ...(owner !== self.username ? { user: owner } : {}),
       });
       onIssued(created);
@@ -97,7 +118,17 @@ export function TokenForm({
   // Server text never reaches the screen: a 400 maps to a field and its fixed rule, and every other
   // failure gets a fixed text. The 201 body is the only place the secret travels.
   function handleError(err: unknown) {
-    if (!(err instanceof ApiError)) setBanner('Something went wrong. Try again.');
+    const teamErr = teamAccessError(err);
+    if (teamErr) {
+      fail('teams', teamErr.text);
+      // A picked team is gone: read the teams again and drop the stale ticks.
+      if (teamErr.gone) {
+        void teams.refetch().then((r) => {
+          const keys = new Set((r.data ?? []).map((t) => t.key));
+          setLimit((v) => ({ ...v, teams: v.teams.filter((k) => keys.has(k)) }));
+        });
+      }
+    } else if (!(err instanceof ApiError)) setBanner('Something went wrong. Try again.');
     else if (err.status === 400 && err.message.startsWith('name')) fail('name', NAME_RULE);
     else if (err.status === 400 && err.message.includes('expiresInDays')) fail('days', DAYS_RULE);
     else if (err.status === 400) setBanner('The server did not accept this token. Check the fields.');
@@ -205,6 +236,18 @@ export function TokenForm({
         </span>
       </div>
 
+      <TeamAccessField
+        idPrefix={`${idPrefix}-limit`}
+        value={limit}
+        onChange={setLimit}
+        error={errors.teams}
+        legend="Teams this token can see"
+        hints={{
+          all: 'Sees the teams its owner sees.',
+          selected:
+            'Sees only the ticked teams, and only if its owner sees them. You cannot change them later: make a new token.',
+        }}
+      />
       {banner && (
         <p role="alert" className={`${ui.banner} ${ui.errorBanner}`}>
           {banner}

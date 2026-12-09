@@ -4,6 +4,7 @@ import { useOrgSlug } from '../../api/org';
 import { useOrgDetail, useTeams, useUpdateOrg } from '../../api/queries';
 import type { Org, Team } from '../../api/types';
 import { Spinner } from '../../ui/States';
+import { ExportSection } from './ExportSection';
 import { FixedError } from './FixedError';
 import { OrgLogoField } from './OrgLogoField';
 import { SettingsCard, SettingsPage, SettingsSection } from './SettingsParts';
@@ -75,6 +76,20 @@ export function OrganisationPage() {
             <OrgLogoField org={org.data} />
           </SettingsSection>
         )}
+        {org.data && (
+          <SettingsSection
+            title="Initiatives"
+            description="Group projects under a goal. This only shows or hides the Initiatives page in the sidebar. The API stays on."
+          >
+            <InitiativesSwitch org={org.data} />
+          </SettingsSection>
+        )}
+        <SettingsSection
+          title="Export data"
+          description="Download the issues, comments, projects and cycles that you can see."
+        >
+          <ExportSection />
+        </SettingsSection>
       </div>
     </SettingsPage>
   );
@@ -233,6 +248,39 @@ function OrgForm({ slug, org, teams }: { slug: string; org: Org; teams: readonly
           </p>
         </div>
       </form>
+    </SettingsCard>
+  );
+}
+
+/** LAUN-271: the sidebar switch (decisions-T99 #26). It saves at once; a display setting, not a permission. */
+function InitiativesSwitch({ org }: { org: Org }) {
+  const update = useUpdateOrg();
+  const [banner, setBanner] = useState<string | null>(null);
+  return (
+    <SettingsCard padded>
+      {banner && (
+        <p role="alert" className={styles.problem}>
+          {banner}
+        </p>
+      )}
+      <button
+        type="button"
+        role="switch"
+        aria-checked={org.initiativesEnabled}
+        aria-disabled={update.isPending || undefined}
+        className={ui.switchBtn}
+        onClick={() => {
+          if (update.isPending) return;
+          setBanner(null);
+          update.mutate(
+            { initiativesEnabled: !org.initiativesEnabled },
+            { onError: (e) => setBanner(saveErrorText(e)) },
+          );
+        }}
+      >
+        <span className={ui.switchTrack} aria-hidden="true" />
+        Show Initiatives in the sidebar
+      </button>
     </SettingsCard>
   );
 }

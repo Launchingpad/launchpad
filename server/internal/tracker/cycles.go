@@ -224,21 +224,34 @@ func maintainTeamCyclesTx(ctx context.Context, tx pgx.Tx, q *dbq.Queries, orgID,
 		}
 	case err != nil:
 		return run, nil, fmt.Errorf("last cycle: %w", err)
-	case opts.restart && !cad.End(last.EndsAt).After(now):
+	case opts.restart && !cad.End(cad.NextStart(last.EndsAt)).After(now):
 		// Turned back on after more than one whole missed cycle: start
 		// the chain again at the current cycle (realigned to the cadence),
 		// so no back-dated empty cycles are made. Open issues walk only the
 		// cycles that already existed, then land in the current one.
 		start := cad.FirstStart(now)
-		if start.Before(last.EndsAt) {
-			start = last.EndsAt
+		if first := cad.NextStart(last.EndsAt); start.Before(first) {
+			start = first
 		}
 		if last, err = insert(last.Number+1, start); err != nil {
 			return run, nil, err
 		}
 	}
 	for !last.StartsAt.After(now) && run.Created < opts.maxCreate {
-		next, err := insert(last.Number+1, last.EndsAt)
+		next, err := insert(last.Number+1, cad.NextStart(last.EndsAt))
+		if err != nil {
+			return run, nil, err
+		}
+		last = next
+	}
+	// The planning window (LAUN-268): keep UpcomingCount cycles that start
+	// after now. Lowering the count never deletes a cycle.
+	upcoming, err := q.CountUpcomingCycles(ctx, dbq.CountUpcomingCyclesParams{OrgID: orgID, TeamID: teamID, Now: now})
+	if err != nil {
+		return run, nil, fmt.Errorf("count upcoming cycles: %w", err)
+	}
+	for ; upcoming < int64(team.CycleUpcomingCount) && run.Created < opts.maxCreate; upcoming++ {
+		next, err := insert(last.Number+1, cad.NextStart(last.EndsAt))
 		if err != nil {
 			return run, nil, err
 		}
@@ -265,6 +278,13 @@ func maintainTeamCyclesTx(ctx context.Context, tx pgx.Tx, q *dbq.Queries, orgID,
 		}
 	}
 
+	// 2b. Late completions (LAUN-363, decisions-T132 #2).
+	if team.CycleLateHours > 0 {
+		if err := countLateCompletions(ctx, q, orgID, team, now, &run, &evs); err != nil {
+			return run, nil, err
+		}
+	}
+
 	// 3. Today's snapshot of the current cycle.
 	cur, err := q.CurrentCycle(ctx, dbq.CurrentCycleParams{OrgID: orgID, TeamID: teamID, Now: now})
 	switch {
@@ -277,6 +297,81 @@ func maintainTeamCyclesTx(ctx context.Context, tx pgx.Tx, q *dbq.Queries, orgID,
 		}
 	}
 	return run, evs, nil
+}
+
+// countLateCompletions moves an issue that was rolled over from a cycle that
+// closed at most team.CycleLateHours ago, and completed after the close, back
+// into the old cycle, and adds it to the old cycle's final snapshot row (an
+// incremental update, never a recount), so the cycle's score and velocity count
+// the work (decisions-T132 #2). Each moved
+// issue gets a cycle activity row (source system) and an issue.updated event
+// with reason "late_completion"; events go in evs for the caller to emit last.
+func countLateCompletions(ctx context.Context, q *dbq.Queries, orgID uuid.UUID, team dbq.Team,
+	now time.Time, run *CycleRun, evs *[]events.Event) error {
+	since := now.Add(-time.Duration(team.CycleLateHours) * time.Hour)
+	done, err := q.ListRecentlyCompletedCycles(ctx, dbq.ListRecentlyCompletedCyclesParams{OrgID: orgID, TeamID: team.ID, Since: since})
+	if err != nil {
+		return fmt.Errorf("recently completed cycles: %w", err)
+	}
+	for _, c := range done {
+		next, err := q.NextCycleAfter(ctx, dbq.NextCycleAfterParams{OrgID: orgID, TeamID: team.ID, After: c.EndsAt})
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cycle after %d: %w", c.Number, err)
+		}
+		moved, err := q.ListLateCompletions(ctx, dbq.ListLateCompletionsParams{OrgID: orgID, FromCycleID: c.ID, ToCycleID: next.ID,
+			ClosedAt: &c.EndsAt, GraceHours: team.CycleLateHours})
+		if err != nil {
+			return fmt.Errorf("late completions of cycle %d: %w", c.Number, err)
+		}
+		if len(moved) == 0 {
+			continue
+		}
+		from, err := snapCycle(ctx, q, orgID, &next.ID)
+		if err != nil {
+			return err
+		}
+		to, err := snapCycle(ctx, q, orgID, &c.ID)
+		if err != nil {
+			return err
+		}
+		// The old cycle's final row is updated, not recounted (decisions-T132 #2).
+		day, err := q.LatestCycleSnapshotDate(ctx, dbq.LatestCycleSnapshotDateParams{OrgID: orgID, CycleID: c.ID})
+		hasFinal := err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("final snapshot date: %w", err)
+		}
+		for _, m := range moved {
+			if err := insertActivity(ctx, q, orgID, m.ID, nil, "system", activityRow{ActCycle, from, to}); err != nil {
+				return err
+			}
+			if hasFinal {
+				var pts int64
+				switch {
+				case m.Estimate != nil:
+					pts = int64(*m.Estimate)
+				case team.DefaultEstimate != nil:
+					pts = int64(*team.DefaultEstimate)
+				}
+				st, err := q.LateCompletionStateType(ctx, dbq.LateCompletionStateTypeParams{OrgID: orgID, IssueID: m.ID, ClosedAt: c.EndsAt})
+				if err != nil {
+					return fmt.Errorf("state at close: %w", err)
+				}
+				if err := q.AddLateCompletionToSnapshot(ctx, dbq.AddLateCompletionToSnapshotParams{OrgID: orgID, CycleID: c.ID,
+					SnapshotDate: day, Points: pts, StateType: st}); err != nil {
+					return fmt.Errorf("final snapshot: %w", err)
+				}
+			}
+			*evs = append(*evs, events.Event{Type: events.IssueUpdated, EntityType: "issue", EntityID: m.ID,
+				Payload: map[string]any{"id": m.ID, "identifier": Identifier(team.Key, m.Number),
+					"changes": []string{"cycleId"}, "version": m.Version,
+					"fromCycleId": next.ID, "toCycleId": c.ID, "reason": "late_completion",
+					"teamId": team.ID}})
+		}
+	}
+	return nil
 }
 
 // completeCycleTx completes one cycle c whose successor is next: the final
@@ -337,6 +432,37 @@ func completeCycleTx(ctx context.Context, q *dbq.Queries, orgID uuid.UUID, team 
 	}
 	*evs = append(*evs, events.Event{Type: events.CycleCompleted, EntityType: "cycle", EntityID: c.ID, ActorID: actor, Payload: payload})
 	return nil
+}
+
+// autoAddCycle is the auto-add rule (LAUN-268, decisions-T70 #7): an issue that
+// enters a started or completed state with no cycle joins its team's CURRENT
+// cycle, when the team has cycles and cycle_auto_add on and such a cycle exists
+// (during a cooldown there is none, and the issue stays out). It returns the
+// cycle id to set, or nil for no change. It takes no lock: it only reads, and the
+// issue write that follows holds the cycle row by its foreign key like any
+// manual assignment.
+func (s *Service) autoAddCycle(ctx context.Context, q *dbq.Queries, orgID, teamID uuid.UUID, fromType, stateType string) (*uuid.UUID, error) {
+	// Only a change of state TYPE counts (decisions-T70 #7): started to started
+	// (In Progress to In Review) does not re-add an issue that left its cycle.
+	// fromType is empty for a new issue.
+	if fromType == stateType || (stateType != "started" && stateType != "completed") {
+		return nil, nil
+	}
+	team, err := q.GetTeamByIDSystem(ctx, dbq.GetTeamByIDSystemParams{OrgID: orgID, ID: teamID})
+	if err != nil {
+		return nil, fmt.Errorf("auto-add team: %w", err)
+	}
+	if !team.CyclesEnabled || !team.CycleAutoAdd || team.ArchivedAt != nil {
+		return nil, nil
+	}
+	cur, err := q.CurrentCycle(ctx, dbq.CurrentCycleParams{OrgID: orgID, TeamID: teamID, Now: s.now()})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("auto-add cycle: %w", err)
+	}
+	return &cur.ID, nil
 }
 
 // upsertSnapshot writes (or rewrites) one day of a cycle and counts it in
@@ -531,6 +657,27 @@ type UpdateTeamInput struct {
 	CycleStartTime    httpx.Opt[string] `json:"cycleStartTime"`
 	CycleTimezone     httpx.Opt[string] `json:"cycleTimezone"`
 	CycleRollover     httpx.Opt[bool]   `json:"cycleRollover"`
+	// CycleMeasure is "issues" or "points" (LAUN-307, decisions-T83).
+	CycleMeasure httpx.Opt[string] `json:"cycleMeasure"`
+	// DefaultEstimate (null is off), CycleLateHours and CycleWeekendDays are the
+	// LAUN-363 settings (decisions-T132).
+	DefaultEstimate  httpx.Opt[int]   `json:"defaultEstimate"`
+	CycleLateHours   httpx.Opt[int]   `json:"cycleLateHours"`
+	CycleWeekendDays httpx.Opt[[]int] `json:"cycleWeekendDays"`
+	// Sub-issue automation (LAUN-259, decisions-T74).
+	AutoCloseParent   httpx.Opt[bool] `json:"autoCloseParent"`
+	AutoCloseChildren httpx.Opt[bool] `json:"autoCloseChildren"`
+	// The schedule options of LAUN-268 (decisions-T70).
+	CycleCooldownDays  httpx.Opt[int]  `json:"cycleCooldownDays"`
+	CycleUpcomingCount httpx.Opt[int]  `json:"cycleUpcomingCount"`
+	CycleAutoAdd       httpx.Opt[bool] `json:"cycleAutoAdd"`
+	// DefaultStateID is the state a new issue of the team starts in when the
+	// create call names none (LAUN-343, decisions-T51). It must be an active
+	// state of this team.
+	DefaultStateID httpx.Opt[uuid.UUID] `json:"defaultStateId"`
+	// The team automations (LAUN-257, decisions-T80): null turns one off.
+	AutoCloseDays     httpx.Opt[int] `json:"autoCloseDays"`
+	AutoArchiveMonths httpx.Opt[int] `json:"autoArchiveMonths"`
 }
 
 func notNull[T any](o httpx.Opt[T], field string) error {
@@ -550,7 +697,11 @@ func (s *Service) UpdateTeam(ctx context.Context, org *auth.Org, p *auth.Princip
 		notNull(in.Name, "name"), notNull(in.Description, "description"),
 		notNull(in.CyclesEnabled, "cyclesEnabled"), notNull(in.CycleLengthDays, "cycleLengthDays"),
 		notNull(in.CycleStartWeekday, "cycleStartWeekday"), notNull(in.CycleStartTime, "cycleStartTime"),
-		notNull(in.CycleTimezone, "cycleTimezone"), notNull(in.CycleRollover, "cycleRollover"),
+		notNull(in.CycleTimezone, "cycleTimezone"), notNull(in.CycleRollover, "cycleRollover"), notNull(in.CycleMeasure, "cycleMeasure"),
+		notNull(in.CycleLateHours, "cycleLateHours"), notNull(in.CycleWeekendDays, "cycleWeekendDays"),
+		notNull(in.AutoCloseParent, "autoCloseParent"), notNull(in.AutoCloseChildren, "autoCloseChildren"),
+		notNull(in.DefaultStateID, "defaultStateId"), notNull(in.CycleCooldownDays, "cycleCooldownDays"),
+		notNull(in.CycleUpcomingCount, "cycleUpcomingCount"), notNull(in.CycleAutoAdd, "cycleAutoAdd"),
 	} {
 		if err != nil {
 			return Team{}, err
@@ -574,7 +725,9 @@ func (s *Service) UpdateTeam(ctx context.Context, org *auth.Org, p *auth.Princip
 		}
 		next := dbq.UpdateTeamSettingsParams{OrgID: org.ID, ID: cur.ID, Name: cur.Name, Description: cur.Description,
 			CyclesEnabled: cur.CyclesEnabled, CycleLengthDays: cur.CycleLengthDays, CycleStartWeekday: cur.CycleStartWeekday,
-			CycleStartTime: cur.CycleStartTime, CycleTimezone: cur.CycleTimezone, CycleRollover: cur.CycleRollover}
+			CycleStartTime: cur.CycleStartTime, CycleTimezone: cur.CycleTimezone, CycleRollover: cur.CycleRollover, DefaultStateID: cur.DefaultStateID,
+			AutoCloseParent: cur.AutoCloseParent, AutoCloseChildren: cur.AutoCloseChildren,
+			CycleCooldownDays: cur.CycleCooldownDays, CycleUpcomingCount: cur.CycleUpcomingCount, CycleAutoAdd: cur.CycleAutoAdd}
 		var changes []string
 		if in.Name.Set {
 			n := strings.TrimSpace(in.Name.V)
@@ -645,12 +798,91 @@ func (s *Service) UpdateTeam(ctx context.Context, org *auth.Org, p *auth.Princip
 		if in.CycleRollover.Set && in.CycleRollover.V != cur.CycleRollover {
 			next.CycleRollover, changes = in.CycleRollover.V, append(changes, "cycleRollover")
 		}
+		if in.AutoCloseParent.Set && in.AutoCloseParent.V != cur.AutoCloseParent {
+			next.AutoCloseParent, changes = in.AutoCloseParent.V, append(changes, "autoCloseParent")
+		}
+		if in.AutoCloseChildren.Set && in.AutoCloseChildren.V != cur.AutoCloseChildren {
+			next.AutoCloseChildren, changes = in.AutoCloseChildren.V, append(changes, "autoCloseChildren")
+		}
+		if in.CycleCooldownDays.Set {
+			n := in.CycleCooldownDays.V
+			if n < 0 || n > maxCycleCooldownDays {
+				return httpx.Invalid("cycleCooldownDays must be 0-%d", maxCycleCooldownDays)
+			}
+			if int32(n) != cur.CycleCooldownDays {
+				next.CycleCooldownDays, changes = int32(n), append(changes, "cycleCooldownDays")
+			}
+		}
+		if in.CycleUpcomingCount.Set {
+			n := in.CycleUpcomingCount.V
+			if n < 1 || n > maxCycleUpcoming {
+				return httpx.Invalid("cycleUpcomingCount must be 1-%d", maxCycleUpcoming)
+			}
+			if int32(n) != cur.CycleUpcomingCount {
+				next.CycleUpcomingCount, changes = int32(n), append(changes, "cycleUpcomingCount")
+			}
+		}
+		if in.CycleAutoAdd.Set && in.CycleAutoAdd.V != cur.CycleAutoAdd {
+			next.CycleAutoAdd, changes = in.CycleAutoAdd.V, append(changes, "cycleAutoAdd")
+		}
+		if in.DefaultStateID.Set {
+			// An active state of THIS team. Another team's or another org's
+			// state is a body reference: 400, never 404.
+			st, err := q.GetStateByID(ctx, dbq.GetStateByIDParams{OrgID: org.ID, ID: in.DefaultStateID.V, AllTeams: scopeAll, TeamIds: scopeIDs})
+			if err != nil || st.TeamID != cur.ID || st.ArchivedAt != nil {
+				return httpx.Invalid("defaultStateId must be an active state of this team")
+			}
+			if st.Type == "triage" && !cur.TriageEnabled {
+				// LAUN-283: new issues start here; a Triage default would refuse every create.
+				return httpx.Invalid("defaultStateId cannot be a Triage state while Triage is off for team %s", cur.Key)
+			}
+			if cur.DefaultStateID == nil || *cur.DefaultStateID != st.ID {
+				id := st.ID
+				next.DefaultStateID, changes = &id, append(changes, "defaultStateId")
+			}
+		}
+		measure := cur.CycleMeasure
+		if in.CycleMeasure.Set {
+			if in.CycleMeasure.V != "issues" && in.CycleMeasure.V != "points" {
+				return httpx.Invalid("cycleMeasure must be issues or points")
+			}
+			if in.CycleMeasure.V != cur.CycleMeasure {
+				measure, changes = in.CycleMeasure.V, append(changes, "cycleMeasure")
+			}
+		}
+		planning, planChanges, err := applyCyclePlanningInput(cur, in.DefaultEstimate, in.CycleLateHours, in.CycleWeekendDays)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, planChanges...)
+		autoDays, autoMonths, autoChanges, err := applyAutomationInput(cur, in.AutoCloseDays, in.AutoArchiveMonths)
+		if err != nil {
+			return err
+		}
+		changes = append(changes, autoChanges...)
 		if len(changes) == 0 {
 			return nil
 		}
 		updated, err := q.UpdateTeamSettings(ctx, next)
 		if err != nil {
 			return fmt.Errorf("update team: %w", err)
+		}
+		if len(autoChanges) > 0 {
+			if err := q.UpdateTeamAutomation(ctx, dbq.UpdateTeamAutomationParams{OrgID: org.ID, ID: cur.ID,
+				AutoCloseDays: autoDays, AutoArchiveMonths: autoMonths}); err != nil {
+				return fmt.Errorf("update team automation: %w", err)
+			}
+		}
+		if measure != cur.CycleMeasure {
+			if err := q.UpdateTeamCycleMeasure(ctx, dbq.UpdateTeamCycleMeasureParams{OrgID: org.ID, ID: cur.ID, CycleMeasure: measure}); err != nil {
+				return fmt.Errorf("update team cycle measure: %w", err)
+			}
+		}
+		if len(planChanges) > 0 {
+			planning.OrgID, planning.ID = org.ID, cur.ID
+			if err := q.UpdateTeamCyclePlanning(ctx, planning); err != nil {
+				return fmt.Errorf("update team cycle planning: %w", err)
+			}
 		}
 		var evs []events.Event
 		if updated.CyclesEnabled {
@@ -700,8 +932,12 @@ func (s *Service) SetClock(now func() time.Time) { s.now = now }
 // team has chat services (LAUN-209). Everything
 // else that hangs on the team (states, labels, cycles, follows, notification
 // settings, product links) goes by foreign key; no issue is ever deleted.
-func (s *Service) DeleteTeam(ctx context.Context, org *auth.Org, p *auth.Principal, ref string) error {
-	return database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+//
+// It returns how many old identifiers (LAUN-256, issues that moved out of the
+// team) stopped resolving with it (decisions-T93 #37).
+func (s *Service) DeleteTeam(ctx context.Context, org *auth.Org, p *auth.Principal, ref string) (int, error) {
+	var ended int
+	err := database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 		// The webhook guard's lock first (decisions-T20 #65, entry 7): the
 		// team's repositories lose their team with it (ON DELETE SET NULL).
@@ -716,7 +952,18 @@ func (s *Service) DeleteTeam(ctx context.Context, org *auth.Org, p *auth.Princip
 		if err := lockTeamCycles(ctx, tx, t.ID); err != nil {
 			return err
 		}
-		// Lock order (decisions-T26 #6): cycle lock, rank lock, org row (NO KEY
+		// LAUN-418: the team's recurring schedules next, BEFORE the rank lock. The
+		// recurring job holds a schedule row and then takes the rank lock, so
+		// taking the rank lock first and meeting the schedule row in the cascade
+		// deadlocked (40P01). A schedule PATCH also takes its schedule row first
+		// and the team row after it (UpdateRecurringIssue), so the two never wait
+		// on each other. Do not take the team row before this point: a path that
+		// holds the rank lock and then the team row (workflow states, releases)
+		// would then deadlock with this delete.
+		if _, err := q.LockTeamRecurringIssues(ctx, dbq.LockTeamRecurringIssuesParams{OrgID: org.ID, TeamID: t.ID}); err != nil {
+			return fmt.Errorf("lock team schedules: %w", err)
+		}
+		// Lock order (decisions-T26 #6): cycle lock, schedules, rank lock, org row (NO KEY
 		// UPDATE), team row. Every issue create and move takes the rank lock
 		// first, so none can run between the issue count and the delete.
 		if err := rankLock(ctx, tx, t.ID); err != nil {
@@ -761,6 +1008,49 @@ func (s *Service) DeleteTeam(ctx context.Context, org *auth.Org, p *auth.Princip
 		if svcs > 0 {
 			return inUse("team %s still has %d chat service(s); move or remove them first", cur.Key, svcs)
 		}
+		// LAUN-271 (decisions-T99 #5): an initiative led by the team keeps it. The FK has no SET NULL
+		// (that would make a restricted initiative org-wide); the team row lock conflicts with the KEY SHARE
+		// an initiative insert takes.
+		inits, err := q.CountInitiativesOfTeam(ctx, dbq.CountInitiativesOfTeamParams{OrgID: org.ID, TeamID: &cur.ID})
+		if err != nil {
+			return fmt.Errorf("count team initiatives: %w", err)
+		}
+		if inits > 0 {
+			return inUse("team %s still leads %d initiative(s); move or remove them first", cur.Key, inits)
+		}
+		// LAUN-302 (decisions-T100 #2): a document on the team or on one of its
+		// cycles is never deleted by the team's delete. A document insert holds
+		// KEY SHARE on the team row, which the row lock above conflicts with.
+		docs, err := q.CountTeamDocuments(ctx, dbq.CountTeamDocumentsParams{OrgID: org.ID, TeamID: &cur.ID})
+		if err != nil {
+			return fmt.Errorf("count team documents: %w", err)
+		}
+		if docs > 0 {
+			return inUse("team %s still has %d document(s) (its own or its cycles'); move them to another parent first (PATCH the document)", cur.Key, docs)
+		}
+		// LAUN-312 (decisions-T90 #5): so does a team that has outbound webhooks.
+		hooks, err := q.CountTeamOutboundWebhooks(ctx, dbq.CountTeamOutboundWebhooksParams{OrgID: org.ID, TeamID: cur.ID})
+		if err != nil {
+			return fmt.Errorf("count team webhooks: %w", err)
+		}
+		if hooks > 0 {
+			return inUse("team %s still has %d webhook(s); move or remove them first", cur.Key, hooks)
+		}
+		aliases, err := q.CountIssueAliasesForTeams(ctx, dbq.CountIssueAliasesForTeamsParams{OrgID: org.ID, TeamIds: []uuid.UUID{cur.ID}})
+		if err != nil {
+			return fmt.Errorf("count team aliases: %w", err)
+		}
+		ended = 0
+		for _, a := range aliases {
+			ended += int(a.N)
+		}
+		// The state history of issues that moved out names this team's states.
+		if err := q.DeleteStateChangesIntoTeamStates(ctx, dbq.DeleteStateChangesIntoTeamStatesParams{OrgID: org.ID, TeamID: cur.ID}); err != nil {
+			return fmt.Errorf("delete team state changes: %w", err)
+		}
+		if err := q.DetachStateChangesFromTeamStates(ctx, dbq.DetachStateChangesFromTeamStatesParams{OrgID: org.ID, TeamID: cur.ID}); err != nil {
+			return fmt.Errorf("detach team state changes: %w", err)
+		}
 		if err := q.DeleteTeam(ctx, dbq.DeleteTeamParams{OrgID: org.ID, ID: cur.ID}); err != nil {
 			return fmt.Errorf("delete team: %w", err)
 		}
@@ -771,4 +1061,5 @@ func (s *Service) DeleteTeam(ctx context.Context, org *auth.Org, p *auth.Princip
 			ActorID: &p.UserID, Payload: map[string]any{"id": cur.ID, "key": cur.Key}}, events.ScopeTeams(cur.ID))
 		return err
 	})
+	return ended, err
 }

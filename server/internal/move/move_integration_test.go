@@ -46,6 +46,9 @@ func keysFrom(t *testing.T, settings, backup byte) move.Keys {
 	if k.Slack, err = platform.NewSlackKeyring(sm); err != nil {
 		t.Fatal(err)
 	}
+	if k.Webhook, err = platform.NewWebhookKeyring(sm); err != nil {
+		t.Fatal(err)
+	}
 	if k.Backup, err = platform.NewBackupKeyring(bm); err != nil {
 		t.Fatal(err)
 	}
@@ -54,19 +57,22 @@ func keysFrom(t *testing.T, settings, backup byte) move.Keys {
 
 // Plaintext secrets the seed seals. The no-secret-in-logs test greps for them.
 const (
-	secSMTP      = "smtp-password-PLAINTEXT-1"
-	secPostmark  = "postmark-token-PLAINTEXT-2"
-	secGitToken  = "git-api-token-PLAINTEXT-3"
-	secGitHook   = "git-webhook-secret-PLAINTEXT-4"
-	secGitNext   = "git-webhook-next-PLAINTEXT-5"
-	secChat      = "https://hooks.slack.example.com/services/PLAINTEXT-6"
-	secChat2     = "https://hooks.slack.example.com/services/PLAINTEXT-7"
-	secPersonal  = "https://hooks.slack.example.com/services/PLAINTEXT-8"
-	secRelayURL  = "https://relay.example.com/PLAINTEXT-9"
-	secRelaySec  = "relay-bearer-PLAINTEXT-10"
-	secDevice    = "device-token-PLAINTEXT-11"
-	secBackupDst = `{"secretKey":"backup-dest-PLAINTEXT-12"}`
-	secSigning   = "signing-private-PLAINTEXT-13"
+	secSMTP        = "smtp-password-PLAINTEXT-1"
+	secPostmark    = "postmark-token-PLAINTEXT-2"
+	secGitToken    = "git-api-token-PLAINTEXT-3"
+	secGitHook     = "git-webhook-secret-PLAINTEXT-4"
+	secGitNext     = "git-webhook-next-PLAINTEXT-5"
+	secChat        = "https://hooks.slack.example.com/services/PLAINTEXT-6"
+	secChat2       = "https://hooks.slack.example.com/services/PLAINTEXT-7"
+	secPersonal    = "https://hooks.slack.example.com/services/PLAINTEXT-8"
+	secWebhookURL  = "https://receiver.example.com/PLAINTEXT-14"
+	secWebhookSec  = "whsec_PLAINTEXT-15"
+	secWebhookPrev = "whsec_PLAINTEXT-16"
+	secRelayURL    = "https://relay.example.com/PLAINTEXT-9"
+	secRelaySec    = "relay-bearer-PLAINTEXT-10"
+	secDevice      = "device-token-PLAINTEXT-11"
+	secBackupDst   = `{"secretKey":"backup-dest-PLAINTEXT-12"}`
+	secSigning     = "signing-private-PLAINTEXT-13"
 )
 
 type world struct {
@@ -84,6 +90,7 @@ type world struct {
 	gitID     uuid.UUID
 	deviceID  uuid.UUID
 	pwhID     uuid.UUID
+	owhID     uuid.UUID
 	teamID    uuid.UUID
 	sessionTk string
 }
@@ -146,6 +153,20 @@ func newWorld(t *testing.T) *world {
 		t.Fatal(err)
 	}
 
+	// Triage rules (LAUN-282) with a label condition and an added label: the round trip copies both tables.
+	var trLabel uuid.UUID
+	if err := pool.QueryRow(ctx, `INSERT INTO labels (org_id, name) VALUES ($1, 'triage-bug') RETURNING id`, d.OrgID).Scan(&trLabel); err != nil {
+		t.Fatal(err)
+	}
+	prio := 2
+	if _, err := svc.SetTriageRules(ctx, org1, chenP, testdb.TeamKey, tracker.TriageRulesInput{Rules: &[]tracker.TriageRuleInput{{
+		Name:  "move rule",
+		Match: tracker.TriageMatch{LabelIDs: []uuid.UUID{trLabel}, Priorities: []int{1, 2}, Unassigned: true},
+		Set:   tracker.TriageSet{AssigneeID: &w.chen, Priority: &prio, AddLabelIDs: []uuid.UUID{trLabel}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Attachment files (bigger than one frame) and an org avatar.
 	ctx30, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -169,6 +190,29 @@ func newWorld(t *testing.T) *world {
 	}
 	exec(t, pool, `UPDATE orgs SET avatar_key = $2, avatar_content_type = 'image/png', avatar_version = 1 WHERE id = $1`, d.OrgID, avKey)
 	_ = is3
+	// LAUN-361: a recorded cycle join time (an old one) must cross unchanged.
+	exec(t, pool, `INSERT INTO cycles (org_id, team_id, number, starts_at, ends_at)
+		VALUES ($1, $2, 1, '2026-01-05', '2026-01-19')`, d.OrgID, w.teamID)
+	exec(t, pool, `UPDATE issues SET cycle_id = (SELECT id FROM cycles WHERE org_id = $1) WHERE id = $2`, d.OrgID, is1.ID)
+	// An UPDATE cannot set the time (the trigger owns it), so write it with the trigger off.
+	exec(t, pool, `ALTER TABLE issues DISABLE TRIGGER issues_cycle_added_at_trg`)
+	exec(t, pool, `UPDATE issues SET cycle_added_at = '2026-01-07 10:00:00+00' WHERE id = $1`, is1.ID)
+	exec(t, pool, `ALTER TABLE issues ENABLE TRIGGER issues_cycle_added_at_trg`)
+
+	// LAUN-271: initiatives with a lead team, a project link, a label, a link and a document resource, and a
+	// self parent_id (the column is reserved for LAUN-273, so the bundle must carry it and its foreign key).
+	var projID, labelID, docID, parentID, childID uuid.UUID
+	var statusID uuid.UUID
+	mustScan(t, pool, `INSERT INTO project_statuses (org_id, kind, name, color, position) VALUES ($1, 'started', 'Going', '#336699', 1) RETURNING id`, []any{d.OrgID}, &statusID)
+	mustScan(t, pool, `INSERT INTO projects (org_id, name, status_id, state) VALUES ($1, 'Goal project', $2, 'started') RETURNING id`, []any{d.OrgID, statusID}, &projID)
+	mustScan(t, pool, `INSERT INTO project_labels (org_id, name) VALUES ($1, 'Area') RETURNING id`, []any{d.OrgID}, &labelID)
+	mustScan(t, pool, `INSERT INTO documents (org_id, title, slug) VALUES ($1, 'Spec doc', 'spec-doc') RETURNING id`, []any{d.OrgID}, &docID)
+	mustScan(t, pool, `INSERT INTO initiatives (org_id, name, team_id, created_by) VALUES ($1, 'Parent goal', (SELECT id FROM teams WHERE org_id = $1 ORDER BY key LIMIT 1), $2) RETURNING id`, []any{d.OrgID, w.chen}, &parentID)
+	mustScan(t, pool, `INSERT INTO initiatives (org_id, name, parent_id, owner_id, target_date, emoji) VALUES ($1, 'Child goal', $2, $3, '2027-01-31', 'x') RETURNING id`, []any{d.OrgID, parentID, w.chen}, &childID)
+	exec(t, pool, `INSERT INTO initiative_projects (org_id, initiative_id, project_id) VALUES ($1, $2, $3)`, d.OrgID, childID, projID)
+	exec(t, pool, `INSERT INTO initiative_label_assignments (org_id, initiative_id, label_id) VALUES ($1, $2, $3)`, d.OrgID, childID, labelID)
+	exec(t, pool, `INSERT INTO initiative_resources (org_id, initiative_id, label, url) VALUES ($1, $2, 'Spec', 'https://example.com/spec')`, d.OrgID, childID)
+	exec(t, pool, `INSERT INTO initiative_resources (org_id, initiative_id, label, document_id) VALUES ($1, $2, 'Doc', $3)`, d.OrgID, childID, docID)
 
 	// Sealed secrets, every ring.
 	k := w.keys
@@ -198,6 +242,18 @@ func newWorld(t *testing.T) *world {
 	pscope := "pwh." + d.OrgID.String() + "." + w.chen.String() + "." + w.pwhID.String()
 	exec(t, pool, `INSERT INTO personal_webhooks (id, org_id, user_id, name, kind, host, webhook_enc, seal_scope) VALUES ($1, $2, $3, 'mine', 'slack', 'hooks.slack.example.com', $4, $5)`,
 		w.pwhID, d.OrgID, w.chen, k.Slack.SealFor(platform.PersonalColWebhook, pscope, []byte(secPersonal)), pscope)
+
+	// An outbound webhook (LAUN-312, decisions-T90 #26), on, with a rotation overlap,
+	// a delivery and a cursor: the webhook travels re-sealed and off; the rest does not travel.
+	w.owhID = uuid.New()
+	oscope := "owh." + d.OrgID.String() + "." + w.owhID.String()
+	exec(t, pool, `INSERT INTO outbound_webhooks (id, org_id, team_id, name, host, url_enc, secret_enc, secret_prev_enc, secret_prev_until, seal_scope, enabled)
+		VALUES ($1, $2, $3, 'recv', 'receiver.example.com', $4, $5, $6, now() + interval '1 hour', $7, true)`,
+		w.owhID, d.OrgID, w.teamID, k.Webhook.SealFor(platform.WebhookColURL, oscope, []byte(secWebhookURL)),
+		k.Webhook.SealFor(platform.WebhookColSecret, oscope, []byte(secWebhookSec)),
+		k.Webhook.SealFor(platform.WebhookColSecretPrev, oscope, []byte(secWebhookPrev)), oscope)
+	exec(t, pool, `INSERT INTO outbound_webhook_deliveries (org_id, webhook_id, event_seq, event_type) VALUES ($1, $2, 1, 'issue.created')`, d.OrgID, w.owhID)
+	exec(t, pool, `INSERT INTO webhook_cursors (org_id, last_seq) VALUES ($1, 1)`, d.OrgID)
 
 	exec(t, pool, `INSERT INTO push_relays (org_id, url_enc, secret_enc, host) VALUES ($1, $2, $3, 'relay.example.com')`,
 		d.OrgID, k.Push.SealFor(platform.PushColRelayURL, d.OrgID.String(), []byte(secRelayURL)),
@@ -365,6 +421,25 @@ func TestRoundTrip(t *testing.T) {
 			t.Errorf("table %s differs: %d rows %s vs %d rows %s", tb.Name, n1, h1, n2, h2)
 		}
 	}
+	// LAUN-271: the initiative rows, the self parent and the links came across (the table loop above compares
+	// every row; this names what a regression would lose).
+	var nInit, nParent, nLinks, nLabels, nRes int
+	if err := tg.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM initiatives), (SELECT count(parent_id) FROM initiatives),
+		(SELECT count(*) FROM initiative_projects), (SELECT count(*) FROM initiative_label_assignments),
+		(SELECT count(*) FROM initiative_resources)`).Scan(&nInit, &nParent, &nLinks, &nLabels, &nRes); err != nil ||
+		nInit != 2 || nParent != 1 || nLinks != 1 || nLabels != 1 || nRes != 2 {
+		t.Fatalf("initiatives on target: %d initiatives, %d parents, %d links, %d labels, %d resources, %v", nInit, nParent, nLinks, nLabels, nRes, err)
+	}
+	// The triage rules and their label rows came across (the loop above compares every row).
+	var nRules, nRuleLabels int
+	if err := tg.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM triage_rules), (SELECT count(*) FROM triage_rule_labels)`).Scan(&nRules, &nRuleLabels); err != nil || nRules != 1 || nRuleLabels != 2 {
+		t.Fatalf("triage rules on target: %d rules, %d label rows, %v", nRules, nRuleLabels, err)
+	}
+	// The cycle join time is the exported one, not the import time (the trigger keeps an explicit value).
+	var joined string
+	if err := tg.pool.QueryRow(ctx, `SELECT to_char(cycle_added_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') FROM issues WHERE cycle_added_at IS NOT NULL`).Scan(&joined); err != nil || !strings.HasPrefix(joined, "2026-01-07 10:00:00") {
+		t.Fatalf("cycle_added_at after import: %q %v", joined, err)
+	}
 	// Two orgs came across, with their cycle columns.
 	var norgs, withDefault int
 	if err := tg.pool.QueryRow(ctx, `SELECT count(*), count(default_team_id) FROM orgs`).Scan(&norgs, &withDefault); err != nil || norgs != 2 {
@@ -437,6 +512,26 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectOpen(t, "personal", secPersonal, blob, func(b []byte) ([]byte, error) { return nk.Slack.OpenFor(platform.PersonalColWebhook, pscope, b) }, nil)
+	var ou, osec, op []byte
+	var oscope string
+	var oenabled bool
+	if err := tg.pool.QueryRow(ctx, `SELECT url_enc, secret_enc, secret_prev_enc, seal_scope, enabled FROM outbound_webhooks WHERE id = $1`, w.owhID).Scan(&ou, &osec, &op, &oscope, &oenabled); err != nil {
+		t.Fatal(err)
+	}
+	expectOpen(t, "webhook url", secWebhookURL, ou, func(b []byte) ([]byte, error) { return nk.Webhook.OpenFor(platform.WebhookColURL, oscope, b) },
+		func(b []byte) ([]byte, error) { return ok.Webhook.OpenFor(platform.WebhookColURL, oscope, b) })
+	expectOpen(t, "webhook secret", secWebhookSec, osec, func(b []byte) ([]byte, error) { return nk.Webhook.OpenFor(platform.WebhookColSecret, oscope, b) },
+		func(b []byte) ([]byte, error) { return ok.Webhook.OpenFor(platform.WebhookColSecret, oscope, b) })
+	expectOpen(t, "webhook previous secret", secWebhookPrev, op, func(b []byte) ([]byte, error) { return nk.Webhook.OpenFor(platform.WebhookColSecretPrev, oscope, b) }, nil)
+	if oenabled {
+		t.Error("an imported webhook is on: two installs would deliver the same events")
+	}
+	for _, tbl := range []string{"outbound_webhook_deliveries", "webhook_cursors"} {
+		var n int
+		if err := tg.pool.QueryRow(ctx, `SELECT count(*) FROM `+tbl).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s travelled: %d rows (%v)", tbl, n, err)
+		}
+	}
 	var u, s []byte
 	if err := tg.pool.QueryRow(ctx, `SELECT url_enc, secret_enc FROM push_relays WHERE org_id = $1`, w.d.OrgID).Scan(&u, &s); err != nil {
 		t.Fatal(err)
@@ -763,7 +858,7 @@ func TestNoSecretsInLogs(t *testing.T) {
 	if logs.Len() == 0 {
 		t.Fatal("expected some log lines")
 	}
-	secrets := []string{pass, strings.ReplaceAll(pass, "-", ""), secSMTP, secPostmark, secGitToken, secGitHook, secGitNext, secChat, secChat2, secPersonal,
+	secrets := []string{pass, strings.ReplaceAll(pass, "-", ""), secSMTP, secPostmark, secGitToken, secGitHook, secGitNext, secChat, secChat2, secPersonal, secWebhookURL, secWebhookSec, secWebhookPrev,
 		secRelayURL, secRelaySec, secDevice, "backup-dest-PLAINTEXT-12", secSigning, w.d.Chen, w.d.Claude, w.sessionTk, "PLAINTEXT"}
 	for _, s := range secrets {
 		if strings.Contains(out, s) {

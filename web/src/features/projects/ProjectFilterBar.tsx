@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMembers, useProducts, useTeams } from '../../api/queries';
+import { useMembers, useMyPrefs, useProducts, useTeams } from '../../api/queries';
+import { personHint, personName } from '../../lib/prefs';
 import { useProjectLabels } from '../../api/projectLabels';
 import { LabelDot } from '../../ui/LabelPill';
-import { Avatar } from '../../ui/Avatar';
-import { IconSearch } from '../../ui/Icons';
+import { PersonAvatar } from '../../ui/PersonName';
+import { IconSearch, PriorityIcon } from '../../ui/Icons';
+import { PRIORITIES, priorityLabel } from '../../lib/priority';
 import { PickerPopover, type PickerOption } from '../../ui/Picker';
 import { productTeamsTitle, teamKeysShort } from '../../ui/teamKeys';
 import ui from '../../styles/ui.module.css';
@@ -12,9 +14,11 @@ import { ProjectStatusIcon } from './ProjectStatusIcon';
 import {
   activeProjectFilters,
   COLUMNS,
+  DEPENDENCY_FILTERS,
   emptyProjectFilters,
   SORT_LABEL,
   type ColumnId,
+  type DependencyFilter,
   type ProjectFilters,
   type SortDir,
   type SortKey,
@@ -73,13 +77,14 @@ export function ProjectFilterBar({
   const toggle = <T extends string>(list: T[], v: T): T[] =>
     list.includes(v) ? list.filter((x) => x !== v) : [...list, v];
 
+  const nameDisplay = useMyPrefs().nameDisplay;
   const leadOptions: PickerOption[] = [
     { id: 'none', label: 'No lead' },
     ...(members.data ?? []).map((m) => ({
       id: m.username,
-      label: m.name,
-      hint: m.username,
-      icon: <Avatar name={m.name} username={m.username} />,
+      label: personName(m, nameDisplay),
+      hint: personHint(m, nameDisplay),
+      icon: <PersonAvatar person={m} />,
     })),
   ];
   const leadLabel = filters.lead
@@ -137,6 +142,42 @@ export function ProjectFilterBar({
         onSelect={(o) => onFilters({ ...filters, states: toggle(filters.states, o.id) })}
       />
       <PickerPopover
+        ariaLabel="Filter by priority"
+        display={summary(
+          'Priority',
+          filters.priorities.map((v) => priorityLabel(v)),
+        )}
+        options={PRIORITIES.map((p) => ({
+          id: String(p.value),
+          label: p.label,
+          icon: <PriorityIcon priority={p.value} />,
+        }))}
+        selected={filters.priorities.map(String)}
+        multi
+        onSelect={(o) => {
+          const v = Number(o.id);
+          onFilters({
+            ...filters,
+            priorities: filters.priorities.includes(v)
+              ? filters.priorities.filter((x) => x !== v)
+              : [...filters.priorities, v],
+          });
+        }}
+      />
+      <PickerPopover
+        ariaLabel="Filter by dependencies"
+        display={summary(
+          'Dependencies',
+          filters.dependencies.map((k) => DEPENDENCY_FILTERS.find((o) => o.id === k)?.label ?? k),
+        )}
+        options={DEPENDENCY_FILTERS.map((o) => ({ id: o.id, label: o.label }))}
+        selected={filters.dependencies}
+        multi
+        onSelect={(o) =>
+          onFilters({ ...filters, dependencies: toggle(filters.dependencies, o.id as DependencyFilter) })
+        }
+      />
+      <PickerPopover
         ariaLabel="Filter by lead"
         display={leadLabel ? `Lead: ${leadLabel}` : 'Lead'}
         options={leadOptions}
@@ -170,6 +211,14 @@ export function ProjectFilterBar({
           onSelect={(o) => onFilters({ ...filters, labels: toggle(filters.labels, o.id) })}
         />
       )}
+      <button
+        type="button"
+        className={`${ui.btn} ${ui.ghost}`}
+        aria-pressed={!!filters.staleUpdates}
+        onClick={() => onFilters({ ...filters, staleUpdates: filters.staleUpdates ? undefined : true })}
+      >
+        {filters.staleUpdates ? 'Stale updates: on' : 'Stale updates'}
+      </button>
       {n > 0 && (
         <button
           type="button"

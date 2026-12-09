@@ -20,7 +20,7 @@ var (
 	CloudCheckEvents  = []string{"repo:commit_status_created", "repo:commit_status_updated"}
 
 	DCEvents       = []string{"pr:opened", "pr:from_ref_updated", "pr:modified", "pr:merged", "pr:declined"}
-	DCReviewEvents = []string{"pr:reviewer:approved", "pr:reviewer:unapproved", "pr:reviewer:needs_work"}
+	DCReviewEvents = []string{"pr:reviewer:approved", "pr:reviewer:unapproved", "pr:reviewer:needs_work", "pr:reviewer:updated"}
 	// DCCheckEvents is Data Center's build status event. UNVERIFIED name: when
 	// the host refuses the hook with a 400, EnsureHook tries again without it.
 	DCCheckEvents = []string{"repo:build_status"}
@@ -53,7 +53,20 @@ func (c *Client) eventsFor(spec scm.HookSpec, checks bool) []string {
 // renamed slug (T17 #15).
 type callFn func(ctx context.Context, method, suffix string, q url.Values, body any) (*gitapi.Response, error)
 
+// callOptFn is callFn with call options (a diff read raises the body cap).
+type callOptFn func(ctx context.Context, method, suffix string, q url.Values, body any, opt gitapi.CallOptions) (*gitapi.Response, error)
+
 func (c *Client) callFor(repo scm.RepoRef) callFn {
+	cf := c.callForWith(repo)
+	if cf == nil {
+		return nil
+	}
+	return func(ctx context.Context, method, suffix string, q url.Values, body any) (*gitapi.Response, error) {
+		return cf(ctx, method, suffix, q, body, gitapi.CallOptions{})
+	}
+}
+
+func (c *Client) callForWith(repo scm.RepoRef) callOptFn {
 	if c.cloud {
 		id := repo.ID
 		if id == "" {
@@ -63,16 +76,16 @@ func (c *Client) callFor(repo scm.RepoRef) callFn {
 		if !ok {
 			return nil
 		}
-		return func(ctx context.Context, method, suffix string, q url.Values, body any) (*gitapi.Response, error) {
-			return c.c.Do(ctx, method, base+suffix, q, body)
+		return func(ctx context.Context, method, suffix string, q url.Values, body any, opt gitapi.CallOptions) (*gitapi.Response, error) {
+			return c.c.DoWith(ctx, method, base+suffix, q, body, opt)
 		}
 	}
 	key, slug, id, ok := parseDCID(repo.ID)
 	if !ok {
 		return nil
 	}
-	return func(ctx context.Context, method, suffix string, q url.Values, body any) (*gitapi.Response, error) {
-		resp, err := c.c.Do(ctx, method, dcBase(key, slug)+suffix, q, body)
+	return func(ctx context.Context, method, suffix string, q url.Values, body any, opt gitapi.CallOptions) (*gitapi.Response, error) {
+		resp, err := c.c.DoWith(ctx, method, dcBase(key, slug)+suffix, q, body, opt)
 		if !gitapi.Is404(err) {
 			return resp, err
 		}
@@ -81,7 +94,7 @@ func (c *Client) callFor(repo scm.RepoRef) callFn {
 		if lerr != nil || now == "" || now == slug {
 			return nil, err
 		}
-		return c.c.Do(ctx, method, dcBase(key, now)+suffix, q, body)
+		return c.c.DoWith(ctx, method, dcBase(key, now)+suffix, q, body, opt)
 	}
 }
 

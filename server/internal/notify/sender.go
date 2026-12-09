@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/url"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -34,6 +35,8 @@ const (
 	QuietWindow = 2 * time.Minute
 	// MaxHold: ... but never longer than this after its OLDEST row.
 	MaxHold = 10 * time.Minute
+	// DigestMaxRows is the most due rows one digest mail takes (T97 #14).
+	DigestMaxRows = 200
 	// MaxMailsPerPass is the most mails (groups) one pass claims.
 	MaxMailsPerPass = 50
 	// DueRowLimit bounds the rows one pass reads.
@@ -105,6 +108,9 @@ type SendResult struct {
 	Skipped   int  // rows skipped (any reason but expired)
 	Retried   int  // rows that failed and wait for a retry
 	Dead      int  // rows that failed the last time
+	Held      int  // rows held for a digest slot or a quiet window (LAUN-295)
+	Digests   int  // digest mails sent (counted in Mails too)
+	BadZone   int  // people whose stored zone did not load, decided as send now (T97 #7)
 }
 
 // Run sends at boot and every interval until ctx ends. A panic is recovered
@@ -128,11 +134,12 @@ func (s *Sender) Run(ctx context.Context, interval time.Duration) {
 		}
 		// One line per pass with counts: never an address, a subject or a body.
 		attrs := []any{"mails", res.Mails, "rows_sent", res.Sent, "skipped", res.Skipped,
-			"retry", res.Retried, "dead", res.Dead, "expired", res.Expired, "recovered", res.Recovered}
+			"retry", res.Retried, "dead", res.Dead, "expired", res.Expired, "recovered", res.Recovered,
+			"digests", res.Digests, "held", res.Held, "bad_zone", res.BadZone}
 		switch {
 		case res.Retried+res.Dead > 0:
 			s.log.WarnContext(ctx, "notification sender: some mail failed", attrs...)
-		case res.Mails+res.Skipped+res.Expired+res.Recovered > 0:
+		case res.Mails+res.Skipped+res.Expired+res.Recovered+res.Held > 0:
 			s.log.InfoContext(ctx, "notification sender", attrs...)
 		}
 	}
@@ -152,7 +159,10 @@ func (s *Sender) Run(ctx context.Context, interval time.Duration) {
 // group is the rows of one recipient and one issue that go out as one mail.
 type group struct {
 	org, recipient, issue uuid.UUID
-	project               uuid.UUID // set for a project notification (issue is Nil then)
+	project               uuid.UUID // set for a project notification (issue is Nil then, but for a follow of an issue event)
+	follow                bool      // a project_follow group (LAUN-277): its own mail, never mixed with a reminder
+	pulse                 bool      // a pulse_summary (LAUN-296): no issue, no project, one mail per row
+	digest                bool      // the rows of one recipient across issues, one digest mail (T97)
 	rows                  []dbq.ListDueNotificationEmailsRow
 	batch                 uuid.UUID
 }
@@ -210,10 +220,11 @@ func (s *Sender) RunOnce(ctx context.Context) (SendResult, error) {
 	if !s.mailer.Ready() {
 		return res, nil
 	}
-	groups, err := s.claim(ctx, now)
+	groups, held, badZone, err := s.claim(ctx, now)
 	if err != nil {
 		return res, fmt.Errorf("claim: %w", err)
 	}
+	res.Held, res.BadZone = held, badZone
 	var errs []error
 	for i := range groups {
 		if ctx.Err() != nil {
@@ -226,42 +237,129 @@ func (s *Sender) RunOnce(ctx context.Context) (SendResult, error) {
 	return res, errors.Join(errs...)
 }
 
-// claim finds the groups whose quiet window is over, and marks their rows
-// sending, in one transaction. A group with a retry that is due is ready at
-// once. A group keeps the batch id its rows already have (a retry sends
-// under the same Message-ID), else gets a new one.
-func (s *Sender) claim(ctx context.Context, now time.Time) ([]group, error) {
+// claim finds the groups that are ready and marks their rows sending, in one
+// transaction. Each due row is first decided by the person's schedule (T97
+// #7): ordinary immediate mail, a digest row, or held until a slot or the end
+// of a quiet window (the held count is returned). A group with a retry that is
+// due is ready at once. A group keeps the batch id its rows already have (a
+// retry sends under the same Message-ID), else gets a new one.
+func (s *Sender) claim(ctx context.Context, now time.Time) ([]group, int, int, error) {
 	var out []group
+	held, badZone := 0, 0
 	err := database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
-		out = nil
+		out, held, badZone = nil, 0, 0
 		q := s.q.WithTx(tx)
 		rows, err := q.ListDueNotificationEmails(ctx, dbq.ListDueNotificationEmailsParams{Now: now, MaxRows: DueRowLimit})
 		if err != nil {
 			return err
 		}
-		var groups []group
+		type person struct{ org, user uuid.UUID }
+		// A hold is written only if the row's hold is still the one read (a
+		// concurrent settings change that released it is never overwritten).
+		type hold struct {
+			org    uuid.UUID
+			until  time.Time
+			old    time.Time
+			hasOld bool
+		}
+		scheds := map[person]Schedule{}
+		var immediate []dbq.ListDueNotificationEmailsRow
+		var digestOrder []person
+		digestRows := map[person][]dbq.ListDueNotificationEmailsRow{}
+		var holdOrder []hold
+		holds := map[hold][]uuid.UUID{}
 		for _, r := range rows {
+			p := person{r.OrgID, r.RecipientID}
+			sc, ok := scheds[p]
+			if !ok {
+				sc = DefaultSchedule
+				us, err := q.GetNotificationUserSettings(ctx, dbq.GetNotificationUserSettingsParams{OrgID: p.org, UserID: p.user})
+				switch {
+				case err == nil:
+					if sc, err = withPreferredZone(ctx, q, p.user, scheduleFromRow(us)); err != nil {
+						return err
+					}
+				case !errors.Is(err, pgx.ErrNoRows):
+					return err
+				}
+				sc = sc.Prepared()
+				if sc.BadZone() {
+					badZone++
+				}
+				scheds[p] = sc
+			}
+			d := sc.Decide(now, r.CreatedAt, r.HoldUntil != nil, digestKind(r.Kind))
+			switch d.Action {
+			case SendDigest:
+				if _, ok := digestRows[p]; !ok {
+					digestOrder = append(digestOrder, p)
+				}
+				digestRows[p] = append(digestRows[p], r)
+			case Hold:
+				h := hold{org: r.OrgID, until: d.Until.UTC().Truncate(time.Microsecond)}
+				if r.HoldUntil != nil {
+					h.old, h.hasOld = r.HoldUntil.UTC().Truncate(time.Microsecond), true
+				}
+				if _, ok := holds[h]; !ok {
+					holdOrder = append(holdOrder, h)
+				}
+				holds[h] = append(holds[h], r.ID)
+			default:
+				immediate = append(immediate, r)
+			}
+		}
+		for _, h := range holdOrder {
+			n, err := q.HoldNotificationEmails(ctx, dbq.HoldNotificationEmailsParams{OrgID: h.org, Until: h.until, OldHold: oldPtr(h.old, h.hasOld), Ids: holds[h]})
+			if err != nil {
+				return err
+			}
+			held += int(n)
+		}
+
+		var cands []group
+		for _, p := range digestOrder {
+			rs := digestRows[p]
+			// Oldest first; the cap leaves the rest due for the next digest.
+			sort.SliceStable(rs, func(i, j int) bool { return rs[i].CreatedAt.Before(rs[j].CreatedAt) })
+			if len(rs) > DigestMaxRows {
+				rs = rs[:DigestMaxRows]
+			}
+			cands = append(cands, group{org: p.org, recipient: p.user, rows: rs, digest: true})
+		}
+		var groups []group
+		for _, r := range immediate {
 			if n := len(groups); n > 0 {
 				last := &groups[n-1]
-				if last.org == r.OrgID && last.recipient == r.RecipientID && last.issue == derefID(r.IssueID) && last.project == derefID(r.ProjectID) {
+				if last.org == r.OrgID && last.recipient == r.RecipientID && last.issue == derefID(r.IssueID) && last.project == derefID(r.ProjectID) && last.follow == (r.Kind == string(EventProjectFollow)) && !last.pulse && r.Kind != string(EventPulseSummary) {
 					last.rows = append(last.rows, r)
 					continue
 				}
 			}
-			groups = append(groups, group{org: r.OrgID, recipient: r.RecipientID, issue: derefID(r.IssueID), project: derefID(r.ProjectID), rows: []dbq.ListDueNotificationEmailsRow{r}})
+			groups = append(groups, group{org: r.OrgID, recipient: r.RecipientID, issue: derefID(r.IssueID), project: derefID(r.ProjectID), follow: r.Kind == string(EventProjectFollow), pulse: r.Kind == string(EventPulseSummary), rows: []dbq.ListDueNotificationEmailsRow{r}})
 		}
 		for _, g := range groups {
+			if ready(g.rows, now) {
+				cands = append(cands, g)
+			}
+		}
+		for _, g := range cands {
 			if len(out) >= MaxMailsPerPass {
 				break
 			}
-			if !ready(g.rows, now) {
-				continue
-			}
 			g.batch = uuid.New()
-			for _, r := range g.rows {
-				if r.BatchID != nil {
-					g.batch = *r.BatchID
-					break
+			if g.digest {
+				// A digest keeps a batch id only when EVERY row has the same one (a pure
+				// retry of the same mail). A digest whose rows changed since a failed
+				// attempt is a different mail and gets a new Message-ID (T97 #13).
+				if id := commonBatch(g.rows); id != nil {
+					g.batch = *id
+				}
+			} else {
+				for _, r := range g.rows {
+					if r.BatchID != nil {
+						g.batch = *r.BatchID
+						break
+					}
 				}
 			}
 			b := g.batch
@@ -272,7 +370,7 @@ func (s *Sender) claim(ctx context.Context, now time.Time) ([]group, error) {
 		}
 		return nil
 	})
-	return out, err
+	return out, held, badZone, err
 }
 
 // ready: a retry is due, or the newest row is older than the quiet window,
@@ -338,6 +436,12 @@ func (s *Sender) sendGroup(ctx context.Context, g *group, res *SendResult) error
 		return skip(all, "unproven")
 	case s.baseURL == "":
 		return skip(all, "no_base_url")
+	}
+	if g.pulse {
+		return s.sendPulseGroup(ctx, g, res, *rec.Email, skip)
+	}
+	if g.digest {
+		return s.sendDigest(ctx, g, res, *rec.Email, skip)
 	}
 	if g.project != uuid.Nil {
 		return s.sendProjectGroup(ctx, g, res, *rec.Email, skip)
@@ -484,11 +588,28 @@ func (s *Sender) transmit(ctx, rctx context.Context, g *group, keep []rowDecisio
 	return nil
 }
 
+// actorLabel is a person's name as a recipient's names setting says: the username in "username" mode, the full
+// name otherwise, each falling back to the other when empty.
+func actorLabel(mode, name, username string) string {
+	name, username = strings.TrimSpace(name), strings.TrimSpace(username)
+	if mode == "username" {
+		if username != "" {
+			return username
+		}
+		return name
+	}
+	if name != "" {
+		return name
+	}
+	return username
+}
+
 // rowData is the ids a notification row holds (decisions-T13 #6).
 type rowData struct {
 	From    *uuid.UUID `json:"fromStateId"`
 	To      *uuid.UUID `json:"toStateId"`
 	Comment *uuid.UUID `json:"commentId"`
+	Outcome string     `json:"outcome"`
 }
 
 // target is one {event, teamId} of an unsubscribe token (#8, #25).
@@ -520,12 +641,20 @@ func (s *Sender) build(ctx context.Context, g *group, keep []rowDecision, issue 
 	}
 	actors := map[uuid.UUID]string{}
 	if len(actorIDs) > 0 {
+		// The recipient's names setting (LAUN-375, decisions-T127 #1): the full name by default, the username
+		// when the recipient chose it; the other form when the chosen one is empty. No row: the default.
+		mode := "full"
+		if up, err := s.q.GetUserPreferences(ctx, g.recipient); err == nil {
+			mode = up.NameDisplay
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return login.Message{}, err
+		}
 		us, err := s.q.ListUserNamesByIDs(ctx, actorIDs)
 		if err != nil {
 			return login.Message{}, err
 		}
 		for _, u := range us {
-			actors[u.ID] = u.Name
+			actors[u.ID] = actorLabel(mode, u.Name, u.Username)
 		}
 	}
 	states := map[uuid.UUID]string{}
@@ -543,6 +672,9 @@ func (s *Sender) build(ctx context.Context, g *group, keep []rowDecision, issue 
 	kinds := map[Event]bool{}
 	for i, k := range keep {
 		it := mail.Item{Kind: k.row.Kind}
+		if k.row.Kind == string(EventChangeRequest) && ValidOutcome(datas[i].Outcome) {
+			it.Outcome = datas[i].Outcome
+		}
 		if k.row.ActorID != nil {
 			it.Actor = actors[*k.row.ActorID]
 		}
@@ -574,7 +706,7 @@ func (s *Sender) build(ctx context.Context, g *group, keep []rowDecision, issue 
 	// The primary kind: the first by precedence (#22).
 	var targets []target
 	primary := ""
-	for _, e := range []Event{EventMention, EventAssigned, EventComment, EventStateChange, EventNewIssue} {
+	for _, e := range []Event{EventMention, EventAssigned, EventComment, EventStateChange, EventNewIssue, EventChangeRequest} {
 		if !kinds[e] {
 			continue
 		}
@@ -673,6 +805,26 @@ func (s *Sender) sendProjectGroup(ctx context.Context, g *group, res *SendResult
 	if !sees {
 		return skip(all, SkipAccessRemoved)
 	}
+	// A follow of an issue event names the issue: it must exist, and the
+	// recipient must still see its team (T20 #63), so no identifier of an
+	// issue the person cannot see is ever sent.
+	var issueRow dbq.GetMailIssueRow
+	if g.follow && g.issue != uuid.Nil {
+		issueRow, err = s.q.GetMailIssue(ctx, dbq.GetMailIssueParams{OrgID: g.org, ID: g.issue})
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (issueRow.IssueArchivedAt != nil || issueRow.TeamArchivedAt != nil)) {
+			return skip(all, "disabled")
+		}
+		if err != nil {
+			return fmt.Errorf("issue: %w", err)
+		}
+		seesTeam, err := s.q.MailRecipientSeesTeam(ctx, dbq.MailRecipientSeesTeamParams{OrgID: g.org, UserID: g.recipient, TeamID: issueRow.TeamID})
+		if err != nil {
+			return fmt.Errorf("access: %w", err)
+		}
+		if !seesTeam {
+			return skip(all, SkipAccessRemoved)
+		}
+	}
 	prefs, settings, err := s.loadPrefs(ctx, g)
 	if err != nil {
 		return err
@@ -709,17 +861,117 @@ func (s *Sender) sendProjectGroup(ctx context.Context, g *group, res *SendResult
 	if err != nil {
 		return fmt.Errorf("rate capped count: %w", err)
 	}
-	token, err := s.newToken(ctx, g, []target{{Event: string(EventProjectUpdateDue)}}, now)
+	slug := url.PathEscape(proj.OrgSlug)
+	projectURL := s.baseURL + "/" + slug + "/projects/" + g.project.String()
+	var out mail.Rendered
+	var token string
+	if g.follow {
+		token, err = s.newToken(ctx, g, []target{{Event: string(EventProjectFollow)}}, now)
+		if err != nil {
+			return fmt.Errorf("build: %w", err)
+		}
+		in := mail.ProjectFollowInput{ProjectName: proj.Name, ProjectURL: projectURL,
+			SettingsURL: s.baseURL + "/" + slug + "/settings/notifications", UnsubscribeURL: s.baseURL + "/unsubscribe/" + token,
+			NotEmailed: int(notEmailed)}
+		if g.issue != uuid.Nil {
+			ident := fmt.Sprintf("%s-%d", issueRow.TeamKey, issueRow.Number)
+			in.IssueIdent, in.IssueURL = ident, s.baseURL+"/"+slug+"/issue/"+url.PathEscape(ident)
+		}
+		for _, k := range keep {
+			var d struct {
+				What      string `json:"what"`
+				StateType string `json:"stateType"`
+			}
+			_ = json.Unmarshal(k.row.Data, &d) // a bad row falls back to the generic sentence
+			in.Events = append(in.Events, mail.ProjectFollowEvent{What: d.What, StateType: d.StateType})
+		}
+		out = mail.BuildProjectFollow(in)
+	} else {
+		token, err = s.newToken(ctx, g, []target{{Event: string(EventProjectUpdateDue)}}, now)
+		if err != nil {
+			return fmt.Errorf("build: %w", err)
+		}
+		out = mail.BuildProjectDue(mail.ProjectDueInput{
+			ProjectName:    proj.Name,
+			ProjectURL:     projectURL,
+			SettingsURL:    s.baseURL + "/" + slug + "/settings/notifications",
+			UnsubscribeURL: s.baseURL + "/unsubscribe/" + token,
+			NotEmailed:     int(notEmailed),
+		})
+	}
+	host := "launchpad.invalid"
+	if u, err := url.Parse(s.baseURL); err == nil && u.Hostname() != "" {
+		host = u.Hostname()
+	}
+	msg := login.Message{
+		To: to, Subject: out.Subject, Text: out.Text, HTML: out.HTML,
+		Headers: map[string]string{
+			"Message-ID":            "<" + g.batch.String() + "@" + host + ">",
+			"List-Unsubscribe":      "<" + s.baseURL + "/api/v1/notifications/unsubscribe/" + token + ">",
+			"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+		},
+	}
+	return s.transmit(ctx, rctx, g, keep, msg, now, res)
+}
+
+// sendPulseGroup sends one Pulse summary (LAUN-296, decisions-T87 #13). The row
+// names no project and no issue, so there is no access check: the counts were
+// made with the person's access at the due time and the mail holds counts and
+// links only. The settings are read again now.
+func (s *Sender) sendPulseGroup(ctx context.Context, g *group, res *SendResult, to string,
+	skip func([]uuid.UUID, string) error) error {
+	rctx, cancel := recordCtx(ctx)
+	defer cancel()
+	now := s.now()
+	all := g.ids()
+	prefs, settings, err := s.loadPrefs(ctx, g)
+	if err != nil {
+		return err
+	}
+	var keep []rowDecision
+	var off []uuid.UUID
+	for _, r := range g.rows {
+		got := Resolve(prefs, nil, Event(r.Kind), settings)
+		if !got.Email.On {
+			off = append(off, r.ID)
+			continue
+		}
+		keep = append(keep, rowDecision{row: r, source: got.Email.Source})
+	}
+	if err := skip(off, "disabled"); err != nil {
+		return err
+	}
+	if len(keep) == 0 {
+		return nil
+	}
+	since := now.Add(-RateWindow)
+	sent, err := s.q.CountRecentMailBatches(ctx, dbq.CountRecentMailBatchesParams{OrgID: g.org, RecipientID: g.recipient, Since: &since})
+	if err != nil {
+		return fmt.Errorf("rate count: %w", err)
+	}
+	if sent >= RateCap {
+		return skip(all, "rate_cap")
+	}
+	slug, err := s.q.GetMailOrgSlug(ctx, g.org)
+	if err != nil {
+		return fmt.Errorf("org: %w", err)
+	}
+	var d struct {
+		Updates  int  `json:"updates"`
+		Projects int  `json:"projects"`
+		Weekly   bool `json:"weekly"`
+	}
+	_ = json.Unmarshal(keep[0].row.Data, &d) // a bad row gives the generic sentence
+	token, err := s.newToken(ctx, g, []target{{Event: string(EventPulseSummary)}}, now)
 	if err != nil {
 		return fmt.Errorf("build: %w", err)
 	}
-	slug := url.PathEscape(proj.OrgSlug)
-	out := mail.BuildProjectDue(mail.ProjectDueInput{
-		ProjectName:    proj.Name,
-		ProjectURL:     s.baseURL + "/" + slug + "/projects/" + g.project.String(),
-		SettingsURL:    s.baseURL + "/" + slug + "/settings/notifications",
+	esc := url.PathEscape(slug)
+	out := mail.BuildPulseSummary(mail.PulseSummaryInput{
+		Updates: d.Updates, Projects: d.Projects, Weekly: d.Weekly,
+		PulseURL:       s.baseURL + "/" + esc + "/pulse",
+		SettingsURL:    s.baseURL + "/" + esc + "/settings/notifications",
 		UnsubscribeURL: s.baseURL + "/unsubscribe/" + token,
-		NotEmailed:     int(notEmailed),
 	})
 	host := "launchpad.invalid"
 	if u, err := url.Parse(s.baseURL); err == nil && u.Hostname() != "" {
@@ -734,4 +986,34 @@ func (s *Sender) sendProjectGroup(ctx context.Context, g *group, res *SendResult
 		},
 	}
 	return s.transmit(ctx, rctx, g, keep, msg, now, res)
+}
+
+func oldPtr(t time.Time, ok bool) *time.Time {
+	if !ok {
+		return nil
+	}
+	return &t
+}
+
+// commonBatch is the batch id every row of rows has, or nil.
+func commonBatch(rows []dbq.ListDueNotificationEmailsRow) *uuid.UUID {
+	var id *uuid.UUID
+	for _, r := range rows {
+		if r.BatchID == nil || (id != nil && *id != *r.BatchID) {
+			return nil
+		}
+		id = r.BatchID
+	}
+	return id
+}
+
+// digestKind says whether the digest renders a row of this kind. Any other
+// kind (no issue and no project, from a later ticket) takes the single-mail
+// path (T97 #26).
+func digestKind(kind string) bool {
+	switch Event(kind) {
+	case EventAssigned, EventMention, EventComment, EventStateChange, EventNewIssue, EventProjectUpdateDue, EventProjectFollow:
+		return true
+	}
+	return false
 }

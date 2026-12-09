@@ -1,14 +1,36 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { PersonAvatar, PersonName } from '../../ui/PersonName';
 import { useQueryClient } from '@tanstack/react-query';
 import { keys } from '../../api/keys';
 import { useOrgSlug } from '../../api/org';
-import { useCreateComment, useDeleteComment, useEditComment } from '../../api/queries';
+import { useNavigate } from 'react-router-dom';
+import { isSubmitKey, personName } from '../../lib/prefs';
+import { useEmoticons } from '../../lib/emoticons';
+import {
+  useMyPrefs,
+  useCreateComment,
+  useDeleteComment,
+  useEditComment,
+  useIssueFromComment,
+} from '../../api/queries';
+import { useResolveThread } from '../../api/documentVersions';
 import { ApiError, errorMessage } from '../../api/errors';
 import type { Comment } from '../../api/types';
-import { relativeTime, fullDate } from '../../lib/time';
+import { relativeTime, fullDate, useDisplayFormats } from '../../lib/time';
 import { uuid } from '../../lib/uuid';
+import {
+  commentDraftKey,
+  pendingCommentDeleteKey,
+  readDraft,
+  removeDraft,
+  writeDraft,
+} from '../../lib/drafts';
+import { useCommentDraftSync } from './useCommentDraft';
 import { Markdown } from '../../lib/markdown';
 import { Avatar } from '../../ui/Avatar';
+import { Menu } from '../../ui/Menu';
+import { useMarkdownTools } from '../../ui/MarkdownTools';
+import { ReactionBar } from '../../ui/ReactionBar';
 import { useAuthedSession } from '../auth/session';
 import ui from '../../styles/ui.module.css';
 import styles from './issues.module.css';
@@ -46,8 +68,44 @@ export function Compose({
   label: string;
 }) {
   const create = useCreateComment(identifier);
-  const [text, setText] = useState('');
+  // LAUN-266: an unsent top-level comment is kept in this browser per person, org and issue (lib/drafts.ts).
+  // A reply or an edit is short and keeps nothing.
+  const org = useOrgSlug();
+  const userId = useAuthedSession().user.id;
+  const draftKey = parentId || !userId ? undefined : commentDraftKey(userId, org, identifier);
+  const { submitKey, convertEmoticons } = useMyPrefs(); // LAUN-297: Enter or Cmd/Ctrl+Enter sends; LAUN-354: emoticons
+  const [text, setText] = useState(() => readDraft<string>(draftKey) ?? '');
+  const setBody = (v: string) => {
+    if (failed.current) {
+      key.current = uuid();
+      failed.current = false;
+    }
+    setText(v);
+  };
+  const emo = useEmoticons(convertEmoticons, setBody);
+  const composeRef = useRef<HTMLTextAreaElement>(null);
+  // LAUN-290: the toolbar and the slash menu write through the same setter, so a retry key and the draft see them.
+  const md = useMarkdownTools({
+    value: text,
+    setValue: setBody,
+    inputRef: composeRef,
+    isSubmit: (e) => isSubmitKey(e.nativeEvent, submitKey),
+  });
   const [error, setError] = useState<string | null>(null);
+  // LAUN-351: the server copy (decisions-T113), so the comment follows the person to another device.
+  const draftSync = useCommentDraftSync(
+    identifier,
+    draftKey,
+    userId ? pendingCommentDeleteKey(userId, org) : undefined,
+    text,
+    setText,
+  );
+  // Also covers text that a file drop appends.
+  useEffect(() => {
+    if (!draftKey) return;
+    if (text.trim()) writeDraft(draftKey, text);
+    else removeDraft(draftKey);
+  }, [draftKey, text]);
   const key = useRef(uuid());
   const failed = useRef(false);
   async function submit() {
@@ -58,6 +116,8 @@ export function Compose({
       key.current = uuid();
       failed.current = false;
       setText('');
+      removeDraft(draftKey);
+      draftSync.sent();
       onDone?.();
     } catch (e) {
       failed.current = true; // a retry of the SAME text may reuse the key; changed text may not
@@ -75,26 +135,27 @@ export function Compose({
       <label className="sr-only" htmlFor={`compose-${parentId ?? 'root'}`}>
         {label}
       </label>
+      {md.toolbar}
       <textarea
         id={`compose-${parentId ?? 'root'}`}
+        ref={composeRef}
         className={ui.textarea}
         placeholder={label}
         value={text}
         autoFocus={autoFocus}
-        onChange={(e) => {
-          if (failed.current) {
-            key.current = uuid();
-            failed.current = false;
-          }
-          setText(e.target.value);
-        }}
+        onChange={emo.onChange}
+        onSelect={md.onSelect}
+        {...md.inputProps}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+          if (md.onKeyDown(e)) return;
+          if (emo.onKeyDown(e)) return;
+          if (isSubmitKey(e.nativeEvent, submitKey)) {
             e.preventDefault();
             void submit();
           }
         }}
       />
+      {md.menu}
       {error && (
         <p role="alert" className={`${ui.banner} ${ui.errorBanner}`}>
           {error}
@@ -122,10 +183,17 @@ export function Compose({
  * A top-level comment is a card in the Activity timeline (LAUN-48): a gutter cell for the line, then the
  * card. A reply keeps the plain nested item.
  */
-function ItemShell({ card, children }: { card?: boolean; children: ReactNode }) {
-  if (!card) return <li className={styles.comment}>{children}</li>;
+function ItemShell({ card, id, children }: { card?: boolean; id: string; children: ReactNode }) {
+  // tabIndex -1: a deep link moves focus here (it is not in the tab order).
+  // The id is the anchor of "Copy link" (#comment-<id>); :target marks it (LAUN-261).
+  if (!card)
+    return (
+      <li id={`comment-${id}`} tabIndex={-1} className={styles.comment}>
+        {children}
+      </li>
+    );
   return (
-    <li className={detail.commentItem}>
+    <li id={`comment-${id}`} tabIndex={-1} className={detail.commentItem}>
       <span className={detail.gutter} aria-hidden="true" />
       <div className={detail.card}>{children}</div>
     </li>
@@ -144,6 +212,7 @@ export function CommentItem({
   agents?: Set<string>;
   card?: boolean;
 }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const { user } = useAuthedSession();
   const { c } = node;
   const [mode, setMode] = useState<'view' | 'edit' | 'reply' | 'delete'>('view');
@@ -151,7 +220,39 @@ export function CommentItem({
   const [error, setError] = useState<string | null>(null);
   const edit = useEditComment(identifier);
   const del = useDeleteComment(identifier);
+  const resolve = useResolveThread(identifier, 'issue');
+  const fromComment = useIssueFromComment();
+  const navigate = useNavigate();
+  const fromKey = useRef(uuid());
+  const [shown, setShown] = useState(false); // a resolved thread is folded until shown (T60 #6)
+  const [copied, setCopied] = useState(false);
   const mine = c.author?.id === user.id;
+  const resolved = !!c.resolvedAt;
+  const hash = `#comment-${c.id}`;
+  // A thread resolved (here or elsewhere) starts folded again; a reopened one has nothing to fold.
+  useEffect(() => setShown(false), [resolved]);
+  // A deep link opens the folded thread, scrolls to the comment and moves focus to it. It is applied
+  // once per hash: a refetch (a new node) or a later fold by the reader does not apply it again.
+  const applied = useRef<string | null>(null);
+  useEffect(() => {
+    const h = window.location.hash;
+    if (!h || applied.current === h) return;
+    const self = h === hash;
+    if (!self && !(card && hasReply(node, h))) return;
+    applied.current = h;
+    setShown(true);
+    if (self) {
+      const el = document.getElementById(`comment-${c.id}`);
+      el?.scrollIntoView?.({ block: 'center' });
+      el?.focus({ preventScroll: true });
+    }
+  }, [hash, c.id, card, node]);
+  const replyCount = countReplies(node);
+  const { nameDisplay, convertEmoticons } = useMyPrefs();
+  const emoEdit = useEmoticons(convertEmoticons, setDraft);
+  const editRef = useRef<HTMLTextAreaElement>(null);
+  const mdEdit = useMarkdownTools({ value: draft, setValue: setDraft, inputRef: editRef });
+  const authorName = personName(c.author, nameDisplay) || 'Deleted user';
   // A task-box click shows at once; kept until the refetched comment carries the same text.
   // `base` is the stored body it was made from: a different stored body (ours landed, or another
   // edit arrived) ends it, whatever the server kept. It also ends when the save settles.
@@ -164,16 +265,86 @@ export function CommentItem({
   }, [c.body, pending]);
   const shownBody = pending?.text ?? c.body;
 
+  async function makeIssue(asSubIssue: boolean) {
+    setError(null);
+    try {
+      const is = await fromComment.mutateAsync({ id: c.id, asSubIssue, idempotencyKey: fromKey.current });
+      fromKey.current = uuid();
+      navigate(`/${org}/issue/${is.identifier}`);
+    } catch (err) {
+      fromKey.current = uuid();
+      setError(errorMessage(err));
+    }
+  }
+  async function copyLink() {
+    const url = `${window.location.origin}/${org}/issue/${identifier}${hash}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError('Could not copy the link.');
+    }
+  }
+  async function setResolved(next: boolean) {
+    setError(null);
+    try {
+      await resolve.mutateAsync({ commentId: c.id, resolved: next });
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  // A resolved thread folds into one line (decisions-T60 #6).
+  if (card && resolved && !shown) {
+    return (
+      <ItemShell card id={c.id}>
+        <div className={detail.resolvedLine}>
+          <span>
+            Resolved by {c.resolvedBy?.name ?? 'a deleted user'} · {c.author?.name ?? 'Deleted user'}'s
+            thread, {replyCount === 1 ? '1 reply' : `${replyCount} replies`}
+          </span>
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.ghost}`}
+            aria-expanded="false"
+            onClick={() => setShown(true)}
+          >
+            Show
+          </button>
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.ghost}`}
+            disabled={resolve.isPending}
+            onClick={() => void setResolved(false)}
+          >
+            Reopen
+          </button>
+        </div>
+        {error && (
+          <p role="alert" className={`${ui.banner} ${ui.errorBanner}`}>
+            {error}
+          </p>
+        )}
+      </ItemShell>
+    );
+  }
+
   return (
-    <ItemShell card={card}>
+    <ItemShell card={card} id={c.id}>
       <div className={styles.commentHead}>
-        <Avatar name={c.author?.name ?? '?'} username={c.author?.username} />
-        <strong>{c.author?.name ?? 'Deleted user'}</strong>
+        {c.author ? <PersonAvatar person={c.author} /> : <Avatar name="?" />}
+        <strong>
+          <PersonName person={c.author} fallback="Deleted user" />
+        </strong>
         {c.author && agents?.has(c.author.id) && <span className={ui.hint}>via agent</span>}
         <time dateTime={c.createdAt} title={fullDate(c.createdAt)} className={ui.hint}>
           {relativeTime(c.createdAt)}
         </time>
         {c.editedAt && <span className={ui.hint}>(edited)</span>}
+        {card && resolved && (
+          <span className={ui.hint}>Resolved by {c.resolvedBy?.name ?? 'a deleted user'}</span>
+        )}
       </div>
       {mode === 'edit' ? (
         <form
@@ -191,13 +362,22 @@ export function CommentItem({
           <label className="sr-only" htmlFor={`edit-${c.id}`}>
             Edit comment
           </label>
+          {mdEdit.toolbar}
           <textarea
             id={`edit-${c.id}`}
+            ref={editRef}
             className={ui.textarea}
             value={draft}
             autoFocus
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={emoEdit.onChange}
+            onSelect={mdEdit.onSelect}
+            {...mdEdit.inputProps}
+            onKeyDown={(e) => {
+              if (mdEdit.onKeyDown(e)) return;
+              void emoEdit.onKeyDown(e);
+            }}
           />
+          {mdEdit.menu}
           {error && (
             <p role="alert" className={`${ui.banner} ${ui.errorBanner}`}>
               {error}
@@ -250,18 +430,53 @@ export function CommentItem({
           }
         />
       )}
+      {mode !== 'edit' && (
+        <ReactionBar target={{ kind: 'comment', id: c.id }} groups={c.reactions} label="Comment reactions" />
+      )}
       {mode === 'view' && (
         <div className={styles.commentActions}>
           {!card && (
             <button
               type="button"
               className={`${ui.btn} ${ui.ghost}`}
-              aria-label={`Reply to ${c.author?.name ?? 'Deleted user'}`}
+              aria-label={`Reply to ${authorName}`}
               onClick={() => setMode('reply')}
             >
               Reply
             </button>
           )}
+          {card && (
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.ghost}`}
+              disabled={resolve.isPending}
+              onClick={() => void setResolved(!resolved)}
+            >
+              {resolved ? 'Reopen' : 'Resolve'}
+            </button>
+          )}
+          {card && resolved && (
+            <button
+              type="button"
+              className={`${ui.btn} ${ui.ghost}`}
+              aria-expanded="true"
+              onClick={() => setShown(false)}
+            >
+              Fold
+            </button>
+          )}
+          <Menu
+            label="More comment actions"
+            align="right"
+            hideChevron
+            trigger={<span aria-hidden="true">···</span>}
+            triggerClassName={`${ui.btn} ${ui.ghost}`}
+            items={[
+              { label: 'Create issue from comment', onSelect: () => void makeIssue(false) },
+              { label: 'Create sub-issue from comment', onSelect: () => void makeIssue(true) },
+              { label: copied ? 'Link copied' : 'Copy link', onSelect: () => void copyLink() },
+            ]}
+          />
           {mine && (
             <>
               <button
@@ -338,7 +553,7 @@ export function CommentItem({
         <button
           type="button"
           className={detail.replyRow}
-          aria-label={`Leave a reply to ${c.author?.name ?? 'Deleted user'}`}
+          aria-label={`Leave a reply to ${authorName}`}
           onClick={() => setMode('reply')}
         >
           Leave a reply…
@@ -346,4 +561,14 @@ export function CommentItem({
       )}
     </ItemShell>
   );
+}
+
+/** Every reply below a node, at any depth. */
+function countReplies(n: Node): number {
+  return n.children.reduce((sum, ch) => sum + 1 + countReplies(ch), 0);
+}
+
+/** Whether the hash `#comment-<id>` names a reply below the node. */
+function hasReply(n: Node, hash: string): boolean {
+  return n.children.some((ch) => hash === `#comment-${ch.c.id}` || hasReply(ch, hash));
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useBackupDestinations, useDestinationActions } from '../../../api/backups';
 import type { BackupDestination, BackupDestinationType } from '../../../api/types';
-import { fullDate, relativeTime } from '../../../lib/time';
+import { fullDate, relativeTime, useDisplayFormats } from '../../../lib/time';
 import { Dialog } from '../../../ui/Dialog';
 import { SkeletonRows } from '../../../ui/States';
 import { FixedError } from '../FixedError';
@@ -40,6 +40,7 @@ export function BackupDestinations({
   signingPublicSet: boolean;
   keysSaved: boolean;
 }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const q = useBackupDestinations();
   const actions = useDestinationActions();
   const [dialog, setDialog] = useState<{ editId: string | null } | null>(null);

@@ -596,6 +596,10 @@ func TestMRState_Backfill(t *testing.T) {
 		hostPR(4242, 3, i3.Identifier, "done", false, 3),
 		fork, desc,
 	}}
+	// A change request URL must be on the connection's host (LAUN-243): here the fake host.
+	for _, pr := range h.pulls[4242] {
+		pr["html_url"] = strings.Replace(pr["html_url"].(string), "https://github.example.com", h.Srv.URL, 1)
+	}
 	path := g.path(gi.ID, "/repos/"+repo.ID.String()+"/backfill")
 	var out tracker.BackfillResult
 	g.must(http.StatusOK, g.do("POST", path, g.chen, nil)).json(t, &out)
@@ -629,7 +633,7 @@ func TestMRState_Backfill(t *testing.T) {
 		pr["title"], pr["body"] = i6.Identifier+": open", ""
 		pr["head"].(map[string]any)["ref"] = "chen/" + strings.ToLower(i6.Identifier) + "-x"
 		pr["head"].(map[string]any)["sha"] = fmt.Sprintf("%040d", 1)
-		pr["html_url"] = "https://github.example.com/acme/repo-4242/pull/1"
+		pr["html_url"] = h.Srv.URL + "/acme/repo-4242/pull/1"
 		pr["updated_at"] = "2026-10-20T09:01:00Z"
 		m["repository"].(map[string]any)["full_name"] = "acme/repo-4242"
 	})

@@ -55,7 +55,7 @@ func TestNotifySettings_Defaults(t *testing.T) {
 		t.Fatalf("view %+v", v)
 	}
 	want := map[string][2]string{"assigned": {"on", "on"}, "mention": {"on", "on"}, "comment": {"on", "on"},
-		"state_change": {"off", "on"}, "new_issue": {"off", "on"}, "project_update_due": {"on", "on"}}
+		"state_change": {"off", "on"}, "new_issue": {"off", "on"}, "project_update_due": {"on", "on"}, "change_request": {"off", "on"}, "project_follow": {"off", "on"}, "pulse_summary": {"off", "on"}}
 	if len(v.Events) != len(want) {
 		t.Fatalf("events %d", len(v.Events))
 	}
@@ -66,7 +66,7 @@ func TestNotifySettings_Defaults(t *testing.T) {
 		if g.Default.Email != w[0] || g.Default.Inbox != w[1] || g.Global.Email != nil || g.Global.Inbox != nil {
 			t.Fatalf("%s: %+v", ev, g)
 		}
-		if ev == "project_update_due" { // no team level (LAUN-196)
+		if ev == "project_update_due" || ev == "project_follow" || ev == "pulse_summary" { // no team level (LAUN-196, LAUN-277, LAUN-296)
 			if len(g.Teams) != 0 {
 				t.Fatalf("%s teams %+v", ev, g.Teams)
 			}
@@ -290,6 +290,9 @@ func TestNotify_AgentsAndScopes(t *testing.T) {
 		{"PUT", nsTeam, map[string]any{}},
 		{"PUT", folPath, nil},
 		{"DELETE", folPath, nil},
+		{"GET", "/api/v1/orgs/orbit/me/project-follows", nil},
+		{"PUT", "/api/v1/orgs/orbit/me/projects/" + uuid.NewString() + "/follow", nil},
+		{"DELETE", "/api/v1/orgs/orbit/me/projects/" + uuid.NewString() + "/follow", nil},
 		{"GET", sp, nil},
 		{"PUT", sp, map[string]any{"subscribed": true}},
 		{"DELETE", sp, nil},
@@ -300,7 +303,7 @@ func TestNotify_AgentsAndScopes(t *testing.T) {
 			t.Fatalf("agent %s %s: %d %s", rt.method, rt.path, r.status, r.body)
 		}
 	}
-	if n := e.countRows(`SELECT count(*) FROM team_follows`) + e.countRows(`SELECT count(*) FROM issue_subscriptions`) +
+	if n := e.countRows(`SELECT count(*) FROM team_follows`) + e.countRows(`SELECT count(*) FROM project_follows`) + e.countRows(`SELECT count(*) FROM issue_subscriptions`) +
 		e.countRows(`SELECT count(*) FROM notification_settings`); n != 0 {
 		t.Fatalf("an agent wrote %d rows", n)
 	}
@@ -361,7 +364,7 @@ func TestNotify_CrossOrg(t *testing.T) {
 			t.Fatalf("%s %s: %d %s", rt.method, rt.path, r.status, r.body)
 		}
 	}
-	if n := e.countRows(`SELECT count(*) FROM team_follows`) + e.countRows(`SELECT count(*) FROM issue_subscriptions`) +
+	if n := e.countRows(`SELECT count(*) FROM team_follows`) + e.countRows(`SELECT count(*) FROM project_follows`) + e.countRows(`SELECT count(*) FROM issue_subscriptions`) +
 		e.countRows(`SELECT count(*) FROM notification_settings`); n != 0 {
 		t.Fatalf("a cross-org call wrote %d rows", n)
 	}
@@ -415,4 +418,105 @@ func TestNotify_WebSessionAndIdempotency(t *testing.T) {
 	if n := e.countRows(`SELECT count(*) FROM notification_settings`); n != 1 {
 		t.Fatalf("rows after a replay: %d", n)
 	}
+}
+
+// TestNotifySettings_DeliveryAndQuietHours: LAUN-295 (decisions-T97). The mode,
+// the digest hour, the zone and the quiet window ride on the settings PUT; the
+// merged result is checked as a whole; a refused PUT writes nothing; an agent
+// is 403; another org's settings are separate.
+func TestNotifySettings_DeliveryAndQuietHours(t *testing.T) {
+	e := newEnv(t)
+	v := e.settings(e.chen)
+	if v.Delivery != "immediate" || v.DigestHour != nil || v.TimeZone != nil || v.QuietHours != nil {
+		t.Fatalf("defaults %+v", v)
+	}
+	bad := []struct {
+		name string
+		body map[string]any
+	}{
+		{"hourly needs a zone", map[string]any{"delivery": "hourly"}},
+		{"daily needs an hour", map[string]any{"delivery": "daily", "timeZone": "Europe/London"}},
+		{"unknown zone", map[string]any{"delivery": "hourly", "timeZone": "Mars/Olympus"}},
+		{"unknown mode", map[string]any{"delivery": "weekly", "timeZone": "Europe/London"}},
+		{"hour out of range", map[string]any{"delivery": "daily", "digestHour": 24, "timeZone": "Europe/London"}},
+		{"quiet needs a zone", map[string]any{"quietHours": map[string]any{"start": "22:00", "end": "07:00", "days": []int{1}}}},
+		{"quiet start equals end", map[string]any{"timeZone": "Europe/London", "quietHours": map[string]any{"start": "22:00", "end": "22:00", "days": []int{1}}}},
+		{"quiet bad time", map[string]any{"timeZone": "Europe/London", "quietHours": map[string]any{"start": "25:00", "end": "07:00", "days": []int{1}}}},
+		{"quiet no days", map[string]any{"timeZone": "Europe/London", "quietHours": map[string]any{"start": "22:00", "end": "07:00", "days": []int{}}}},
+	}
+	for _, c := range bad {
+		r := e.do("PUT", nsPath, e.chen, c.body)
+		if r.status != 400 || r.errCode(t) != "validation_failed" {
+			t.Fatalf("%s: %d %s", c.name, r.status, r.body)
+		}
+	}
+	if n := e.countRows(`SELECT count(*) FROM notification_user_settings`); n != 0 {
+		t.Fatalf("a refused PUT wrote %d rows", n)
+	}
+	var out notify.View
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{
+		"delivery": "daily", "digestHour": 8, "timeZone": "America/New_York",
+		"quietHours": map[string]any{"start": "22:00", "end": "07:00", "days": []int{0, 1, 2, 3, 4}},
+	})).json(t, &out)
+	if out.Delivery != "daily" || out.DigestHour == nil || *out.DigestHour != 8 || out.TimeZone == nil || *out.TimeZone != "America/New_York" ||
+		out.QuietHours == nil || out.QuietHours.Start != "22:00" || len(out.QuietHours.Days) != 5 {
+		t.Fatalf("view %+v", out)
+	}
+	if again := e.settings(e.chen); again.Delivery != "daily" || again.QuietHours == nil {
+		t.Fatalf("GET %+v", again)
+	}
+	// A second window (LAUN-379): own days; it needs the first; null removes it; removing the first removes it too.
+	w2 := map[string]any{"start": "23:00", "end": "09:00", "days": []int{5, 6}}
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"quietHours2": w2}))
+	if v := e.settings(e.chen); v.QuietHours2 == nil || v.QuietHours2.Start != "23:00" || len(v.QuietHours2.Days) != 2 || v.QuietHours == nil {
+		t.Fatalf("second window %+v", v)
+	}
+	if r := e.do("PUT", nsPath, e.chen, map[string]any{"quietHours2": map[string]any{"start": "09:00", "end": "09:00", "days": []int{1}}}); r.status != 400 {
+		t.Fatalf("equal times: %d %s", r.status, r.body)
+	}
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"quietHours2": nil}))
+	if v := e.settings(e.chen); v.QuietHours2 != nil || v.QuietHours == nil {
+		t.Fatalf("second window removed %+v", v)
+	}
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"quietHours2": w2}))
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"quietHours": nil}))
+	if v := e.settings(e.chen); v.QuietHours != nil || v.QuietHours2 != nil {
+		t.Fatalf("first removed, second stays %+v", v)
+	}
+	if r := e.do("PUT", nsPath, e.chen, map[string]any{"quietHours2": w2}); r.status != 400 || r.errCode(t) != "validation_failed" {
+		t.Fatalf("second without first: %d %s", r.status, r.body)
+	}
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"quietHours": map[string]any{"start": "22:00", "end": "07:00", "days": []int{0, 1, 2, 3, 4}}}))
+	// The other switches are left alone by a PUT that names only the schedule.
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"emailEnabled": false}))
+	if again := e.settings(e.chen); again.EmailEnabled || again.Delivery != "daily" {
+		t.Fatalf("GET %+v", again)
+	}
+	// null resets one field; the zone stays while the mode needs it.
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"quietHours": nil}))
+	r := e.do("PUT", nsPath, e.chen, map[string]any{"timeZone": nil})
+	if r.status != 400 || r.errCode(t) != "validation_failed" {
+		t.Fatalf("zone cleared while daily: %d %s", r.status, r.body)
+	}
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"delivery": nil, "timeZone": nil}))
+	if v := e.settings(e.chen); v.Delivery != "immediate" || v.TimeZone != nil || v.QuietHours != nil {
+		t.Fatalf("after reset %+v", v)
+	}
+	// An agent token is 403, with the schedule body too.
+	r = e.do("PUT", nsPath, e.claude, map[string]any{"delivery": "hourly", "timeZone": "Europe/London"})
+	if r.status != 403 || r.errCode(t) != "forbidden" {
+		t.Fatalf("agent: %d %s", r.status, r.body)
+	}
+	// Another org keeps its own schedule (the row is per person AND org).
+	e.must(200, e.do("PUT", nsPath, e.chen, map[string]any{"delivery": "hourly", "timeZone": "Europe/London"}))
+	acmeID := e.newOrg("acme", "ACM")
+	chenID := e.user("chen").ID
+	e.addMember(acmeID, chenID, "member")
+	free, _ := e.newToken(chenID, tokenOpts{})
+	var av notify.View
+	e.must(200, e.do("GET", "/api/v1/orgs/acme/me/notification-settings", free, nil)).json(t, &av)
+	if av.Delivery != "immediate" || av.TimeZone != nil {
+		t.Fatalf("acme view %+v", av)
+	}
+	e.must(404, e.do("GET", "/api/v1/orgs/nope/me/notification-settings", e.chen, nil))
 }

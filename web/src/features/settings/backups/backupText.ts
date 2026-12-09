@@ -197,7 +197,7 @@ export const BANNERS: Record<BackupStatus['banners'][number], { text: string; le
   },
   no_recent_dump: {
     level: 'warn',
-    text: 'No local database dump finished in the last 36 hours.',
+    text: 'No local database dump finished in the last 36 hours. Dumps come from the backup service of the Docker Compose stack. A CapRover install has none: see "Backups" in docs/caprover.md.',
   },
   backup_stale: {
     level: 'error',

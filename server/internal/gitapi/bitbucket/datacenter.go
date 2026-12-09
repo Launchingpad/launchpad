@@ -197,6 +197,10 @@ type dcPR struct {
 	Reviewers *[]struct {
 		Approved bool   `json:"approved"`
 		Status   string `json:"status"`
+		User     struct {
+			Slug string `json:"slug"`
+			Name string `json:"name"`
+		} `json:"user"`
 	} `json:"reviewers"`
 	FromRef dcPRRef `json:"fromRef"`
 	ToRef   dcPRRef `json:"toRef"`
@@ -236,8 +240,16 @@ func (p dcPR) change() scm.Change {
 		UpdatedAt: updated,
 	}
 	if p.Reviewers != nil {
-		ch.ReviewKnown = true
+		ch.ReviewKnown, ch.ReviewersKnown = true, true
 		for _, r := range *p.Reviewers {
+			h := r.User.Slug
+			if h == "" {
+				h = r.User.Name
+			}
+			answered := r.Approved || strings.EqualFold(r.Status, "APPROVED") || strings.EqualFold(r.Status, "NEEDS_WORK")
+			if h != "" && !answered {
+				ch.Reviewers = append(ch.Reviewers, h)
+			}
 			switch {
 			case strings.EqualFold(r.Status, "NEEDS_WORK"):
 				ch.Review = scm.ReviewChangesRequested

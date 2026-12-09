@@ -66,6 +66,7 @@ describe('agent form: team access', () => {
     await user.click(screen.getByRole('radio', { name: 'Selected teams' }));
     const checks = await screen.findByRole('group', { name: 'Teams' });
     expect(within(checks).getAllByRole('checkbox')).toHaveLength(2);
+    expect(screen.getByText(/^Guest: sees only the teams ticked here/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Create agent' }));
     expect(await screen.findByText('Pick at least one team, or choose All teams.')).toBeInTheDocument();
     expect(screen.getByRole('group', { name: 'Team access' })).toHaveAttribute(

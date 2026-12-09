@@ -46,6 +46,7 @@ const proj = (id: string, name: string, over: Partial<Project> = {}): Project =>
     avatarUrl: null,
     emoji: null,
     issueCounts: { total: 0, scope: 0, done: 0, started: 0, canceled: 0 },
+    dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
     ...over,
   });
 

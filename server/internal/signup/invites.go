@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"devops/internal/audit"
 	"devops/internal/auth"
 	"devops/internal/database"
 	"devops/internal/dbq"
@@ -209,6 +210,11 @@ func (s *Service) CreateInvite(ctx context.Context, org *auth.Org, p *auth.Princ
 		if err != nil {
 			return fmt.Errorf("insert invite: %w", err)
 		}
+		// The audit row commits with the invite (decisions-T126 #1).
+		if err := audit.Write(ctx, q, audit.Entry{OrgID: &org.ID, Action: audit.InviteCreated, ActorID: &uid,
+			Via: audit.ViaFromKind(p.TokenKind), SubjectType: audit.SubjectInvite, SubjectID: &row.ID}); err != nil {
+			return err
+		}
 		if access != tracker.TeamAccessSelected {
 			return nil
 		}
@@ -276,10 +282,23 @@ var errNoInvite = httpx.NotFound("invite")
 
 // RevokeInvite is DELETE /orgs/{org}/invites/{id}. Revoking twice is fine;
 // an accepted invite is 409 (remove the member instead).
+// Only the call that revoked it writes the audit row; a repeat writes none.
 func (s *Service) RevokeInvite(ctx context.Context, org *auth.Org, p *auth.Principal, id uuid.UUID) error {
 	q := dbq.New(s.pool)
 	uid := p.UserID
-	row, err := q.RevokeOrgInvite(ctx, dbq.RevokeOrgInviteParams{OrgID: org.ID, ID: id, RevokedBy: &uid})
+	var row dbq.OrgInvite
+	// The audit row commits with the revoke; a repeat revokes nothing and
+	// writes nothing (decisions-T126 #1).
+	err := database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		tq := dbq.New(tx)
+		var err error
+		row, err = tq.RevokeOrgInvite(ctx, dbq.RevokeOrgInviteParams{OrgID: org.ID, ID: id, RevokedBy: &uid})
+		if err != nil {
+			return err
+		}
+		return audit.Write(ctx, tq, audit.Entry{OrgID: &org.ID, Action: audit.InviteRevoked, ActorID: &uid, Via: audit.ViaFromKind(p.TokenKind),
+			SubjectType: audit.SubjectInvite, SubjectID: &row.ID})
+	})
 	if err == nil {
 		s.log.InfoContext(ctx, "audit: invite revoked", "org", org.Slug, "actor", p.Username, "invite", row.ID)
 		return nil
@@ -426,7 +445,9 @@ func (s *Service) AcceptInvite(ctx context.Context, client string, in AcceptInpu
 		if err := q.SetInviteAcceptedBy(ctx, dbq.SetInviteAcceptedByParams{ID: inv.ID, AcceptedBy: &uid}); err != nil {
 			return fmt.Errorf("record invite acceptance: %w", err)
 		}
-		return nil
+		// The audit row commits with the acceptance (decisions-T126 #1).
+		return audit.Write(ctx, q, audit.Entry{OrgID: &org.ID, Action: audit.InviteAccepted, ActorID: &uid, Via: audit.ViaSystem,
+			SubjectType: audit.SubjectInvite, SubjectID: &inv.ID})
 	})
 	if err != nil {
 		return login.Session{}, AcceptResponse{}, err

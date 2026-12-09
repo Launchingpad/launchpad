@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -126,7 +127,12 @@ type CreateProjectInput struct {
 	TargetDate  string   `json:"targetDate"`
 	Teams       []string `json:"teams"` // keys or ids
 	LabelIDs    []string `json:"labelIds"`
-	Emoji       string   `json:"emoji"` // one emoji as the icon (LAUN-232); empty means none
+	Emoji       string   `json:"emoji"`    // one emoji as the icon (LAUN-232); empty means none
+	Priority    *int     `json:"priority"` // 1 urgent to 4 low; null or 0 means none (LAUN-275)
+	// TemplateID starts the project from a project template (LAUN-278): the
+	// fields the request leaves out come from the template, and its preset
+	// milestones and issues are made in the same transaction.
+	TemplateID *uuid.UUID `json:"templateId"`
 }
 
 // CreateProject creates a project and emits project.created.
@@ -159,9 +165,26 @@ func (s *Service) CreateProject(ctx context.Context, org *auth.Org, p *auth.Prin
 	if err != nil {
 		return Project{}, err
 	}
+	prio, err := normalizeProjectPriority(in.Priority)
+	if err != nil {
+		return Project{}, err
+	}
 	var id uuid.UUID
 	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
+		in, emoji, start, target := in, emoji, start, target
+		var tpl *ProjectTemplate
+		if in.TemplateID != nil {
+			t, err := s.getProjectTemplate(ctx, q, org, *in.TemplateID, true)
+			if err != nil {
+				return asInvalid(err, "unknown templateId")
+			}
+			tpl = &t
+			in, emoji, start, target, err = s.applyProjectTemplate(ctx, q, tpl, in, emoji, start, target)
+			if err != nil {
+				return err
+			}
+		}
 		var lead *uuid.UUID
 		if in.Lead != "" {
 			l, err := resolveMember(ctx, q, org.ID, p, in.Lead, "lead")
@@ -169,6 +192,13 @@ func (s *Service) CreateProject(ctx context.Context, org *auth.Org, p *auth.Prin
 				return err
 			}
 			lead = &l
+		} else if tpl != nil && tpl.LeadID != nil {
+			// A lead who left or was deactivated is dropped, not an error (decisions-T98 #10).
+			if m, err := q.ProjectTemplateMember(ctx, dbq.ProjectTemplateMemberParams{OrgID: org.ID, UserID: *tpl.LeadID}); err == nil && !m.Deactivated {
+				lead = tpl.LeadID
+			} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("template lead: %w", err)
+			}
 		}
 		teams, err := resolveTeams(ctx, q, org, in.Teams)
 		if err != nil {
@@ -187,10 +217,17 @@ func (s *Service) CreateProject(ctx context.Context, org *auth.Org, p *auth.Prin
 		if err != nil {
 			return err
 		}
+		// Lock order (decisions-T98 #13): the rank lock of every issue team in team
+		// id order, before the first row of the project is written.
+		if tpl != nil {
+			if err := lockTemplateIssueTeams(ctx, tx, tpl); err != nil {
+				return err
+			}
+		}
 		started, completed, canceled := projectTimestamps(st.Kind, s.now(), nil, nil, nil)
 		row, err := q.InsertProject(ctx, dbq.InsertProjectParams{OrgID: org.ID, Name: name, Description: in.Description,
 			Content: in.Content, State: st.Kind, StatusID: st.ID, LeadID: lead, StartDate: start, TargetDate: target,
-			StartedAt: started, CompletedAt: completed, CanceledAt: canceled, Emoji: emoji})
+			StartedAt: started, CompletedAt: completed, CanceledAt: canceled, Emoji: emoji, Priority: prio})
 		if err != nil {
 			return fmt.Errorf("insert project: %w", err)
 		}
@@ -209,9 +246,22 @@ func (s *Service) CreateProject(ctx context.Context, org *auth.Org, p *auth.Prin
 		if err != nil {
 			return err
 		}
-		_, err = events.Emit(ctx, q, org.ID, events.Event{Type: events.ProjectCreated, EntityType: "project", EntityID: id,
-			ActorID: &p.UserID, Payload: map[string]any{"id": id, "name": name}}, scope)
-		return err
+		evs := []pendingEvent{{ev: events.Event{Type: events.ProjectCreated, EntityType: "project", EntityID: id,
+			ActorID: &p.UserID, Payload: map[string]any{"id": id, "name": name}}, scope: scope}}
+		if tpl != nil {
+			more, err := s.instantiateProjectTemplate(ctx, tx, org, p, tpl, id, scope)
+			if err != nil {
+				return err
+			}
+			evs = append(evs, more...)
+		}
+		// Every event is the last thing the transaction writes, in creation order.
+		for _, e := range evs {
+			if err := e.emit(ctx, q, org.ID); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return Project{}, err
@@ -237,6 +287,8 @@ type UpdateProjectInput struct {
 	LabelIDs       httpx.Opt[[]string]  `json:"labelIds"`
 	// Emoji is one emoji as the icon (LAUN-232); "" or null clears it.
 	Emoji httpx.Opt[string] `json:"emoji"`
+	// Priority is 1 urgent to 4 low; 0 or null clears it (LAUN-275).
+	Priority httpx.Opt[int] `json:"priority"`
 }
 
 // UpdateProject applies a partial update under the row lock, with optional
@@ -259,7 +311,7 @@ func (s *Service) UpdateProject(ctx context.Context, org *auth.Org, p *auth.Prin
 		}
 		next := dbq.UpdateProjectParams{OrgID: org.ID, ID: id, Name: cur.Name, Description: cur.Description,
 			Content: cur.Content, State: cur.State, StatusID: cur.StatusID, LeadID: cur.LeadID, StartDate: cur.StartDate, TargetDate: cur.TargetDate,
-			StartedAt: cur.StartedAt, CompletedAt: cur.CompletedAt, CanceledAt: cur.CanceledAt, Emoji: cur.Emoji}
+			StartedAt: cur.StartedAt, CompletedAt: cur.CompletedAt, CanceledAt: cur.CanceledAt, Emoji: cur.Emoji, Priority: cur.Priority}
 		var changes []string
 		if in.Name.Set {
 			if in.Name.Null {
@@ -359,6 +411,19 @@ func (s *Service) UpdateProject(ctx context.Context, org *auth.Org, p *auth.Prin
 				next.Emoji, changes = e, append(changes, "emoji")
 			}
 		}
+		if in.Priority.Set {
+			var np *int
+			if !in.Priority.Null {
+				np = &in.Priority.V
+			}
+			pr, err := normalizeProjectPriority(np)
+			if err != nil {
+				return err
+			}
+			if !eqPtr(pr, cur.Priority) {
+				next.Priority, changes = pr, append(changes, "priority")
+			}
+		}
 		teamsChanged := false
 		if in.Teams.Set {
 			want := []uuid.UUID{}
@@ -440,7 +505,8 @@ func (s *Service) UpdateProject(ctx context.Context, org *auth.Org, p *auth.Prin
 
 // DeleteProject removes a project (LAUN-191, decisions-T26-delete.md). Its
 // issues and documents stay with a null project_id; its milestones and team
-// links go (foreign keys). The avatar object is removed after the commit.
+// links go (foreign keys). DetachProjectIssues clears project_id and milestone_id and bumps
+// version and updated_at first (LAUN-414); DetachProjectDocuments does the same for documents (LAUN-419). The avatar object is removed after the commit.
 func (s *Service) DeleteProject(ctx context.Context, org *auth.Org, p *auth.Principal, id uuid.UUID) error {
 	scopeAll, scopeIDs := org.Access.Args()
 	var avatarKey *string
@@ -454,6 +520,12 @@ func (s *Service) DeleteProject(ctx context.Context, org *auth.Org, p *auth.Prin
 		scope, err := projectEventScope(ctx, q, org.ID, id)
 		if err != nil {
 			return err
+		}
+		if err := q.DetachProjectIssues(ctx, dbq.DetachProjectIssuesParams{OrgID: org.ID, ProjectID: &id}); err != nil {
+			return fmt.Errorf("delete project: detach issues: %w", err)
+		}
+		if err := q.DetachProjectDocuments(ctx, dbq.DetachProjectDocumentsParams{OrgID: org.ID, ProjectID: &id}); err != nil {
+			return fmt.Errorf("delete project: detach documents: %w", err)
 		}
 		if err := q.DeleteProject(ctx, dbq.DeleteProjectParams{OrgID: org.ID, ID: id}); err != nil {
 			return fmt.Errorf("delete project: %w", err)
@@ -523,7 +595,7 @@ func replaceProjectTeams(ctx context.Context, q *dbq.Queries, org *auth.Org, pro
 const projectSelectTmpl = `/* scope: project */
 SELECT p.id, p.name, p.description, %s, p.state, ps.id, ps.name, ps.kind, ps.color, p.lead_id, u.username, u.name, p.start_date, p.target_date,
        p.version, p.created_at, p.updated_at, p.started_at, p.completed_at, p.canceled_at, p.archived_at,
-       p.avatar_version, (p.avatar_key IS NOT NULL), p.update_frequency, p.update_weekday, p.update_hour, p.emoji
+       p.avatar_version, (p.avatar_key IS NOT NULL), p.update_frequency, p.update_weekday, p.update_hour, p.emoji, p.priority
 FROM projects p
 LEFT JOIN users u ON u.id = p.lead_id
 JOIN project_statuses ps ON ps.org_id = p.org_id AND ps.id = p.status_id
@@ -541,7 +613,7 @@ func scanProject(row pgx.Row, truncate bool) (Project, error) {
 	var start, target *time.Time
 	err := row.Scan(&pr.ID, &pr.Name, &pr.Description, &pr.Content, &pr.State, &pr.Status.ID, &pr.Status.Name, &pr.Status.Kind, &pr.Status.Color, &leadID, &leadUser, &leadName,
 		&start, &target, &pr.Version, &pr.CreatedAt, &pr.UpdatedAt, &pr.StartedAt, &pr.CompletedAt, &pr.CanceledAt, &pr.ArchivedAt,
-		&pr.avatarVersion, &pr.hasAvatar, &pr.UpdateSchedule.Frequency, &pr.UpdateSchedule.Weekday, &pr.UpdateSchedule.Hour, &pr.Emoji)
+		&pr.avatarVersion, &pr.hasAvatar, &pr.UpdateSchedule.Frequency, &pr.UpdateSchedule.Weekday, &pr.UpdateSchedule.Hour, &pr.Emoji, &pr.Priority)
 	if err != nil {
 		return pr, err
 	}
@@ -550,6 +622,10 @@ func scanProject(row pgx.Row, truncate bool) (Project, error) {
 	}
 	pr.Lead = userRef(leadID, leadUser, leadName)
 	pr.StartDate, pr.TargetDate = formatDate(start), formatDate(target)
+	pr.PriorityLabel = "No priority"
+	if pr.Priority != nil {
+		pr.PriorityLabel = PriorityLabel(*pr.Priority)
+	}
 	pr.Teams = []TeamRef{}
 	return pr, nil
 }
@@ -625,6 +701,12 @@ func (s *Service) getProject(ctx context.Context, org *auth.Org, id uuid.UUID) (
 	if err := attachProjectCounts(ctx, s.q, org, items); err != nil {
 		return Project{}, err
 	}
+	if err := attachProjectDependencies(ctx, s, org, items); err != nil {
+		return Project{}, err
+	}
+	if err := s.attachUpdateOverdue(ctx, orgID, items); err != nil {
+		return Project{}, err
+	}
 	s.setProjectAvatarURLs(org.Slug, items)
 	return items[0], nil
 }
@@ -639,24 +721,81 @@ type ProjectFilter struct {
 	listQuery
 	States []string
 	Lead   string // username, "me" or "none"
+	// Member is a username or "me": the projects that person is a member of (LAUN-357).
+	Member string
 	Team   string // key or id
 	Label  string // a project label id or name; a group matches its labels too
 	Query  string
 	Full   bool
+	// Priorities holds 0 (none) and 1 to 4 (LAUN-275); a project matches any of them.
+	Priorities []int
+	// Dependency holds any, blocks, blockedBy and violated (LAUN-274); a project matches any of them.
+	Dependency []string
+	// StaleUpdates keeps only projects whose update is overdue (LAUN-280).
+	StaleUpdates bool
+	// InitiativeID limits the list to the projects linked to an initiative (LAUN-271). The caller
+	// resolved it with initiativeVisible; it is not a query parameter.
+	InitiativeID *uuid.UUID
+	// Initiative is the public ?initiative=<id> filter (LAUN-387): projects linked to that initiative. The
+	// initiative scope is part of the SQL, so a hidden or made-up id matches nothing (the empty list).
+	Initiative *uuid.UUID
+	// InitiativeDirect keeps only the projects linked to the initiative itself, not to its sub-initiatives
+	// (LAUN-273, T145 #7). It changes nothing without Initiative or InitiativeID.
+	InitiativeDirect bool
 }
 
 // ParseProjectFilter validates the GET /projects query string.
 func ParseProjectFilter(v url.Values) (ProjectFilter, error) {
-	lq, err := parseListQuery(v, "projects", "state", "lead", "team", "label", "query", "full")
+	lq, err := parseListQuery(v, "projects", "state", "lead", "team", "label", "query", "full", "priority", "dependency", "staleUpdates", "member", "initiative", "initiativeDirect")
 	if err != nil {
 		return ProjectFilter{}, err
 	}
-	f := ProjectFilter{listQuery: lq, States: splitList(v.Get("state")), Lead: v.Get("lead"),
+	f := ProjectFilter{listQuery: lq, States: splitList(v.Get("state")), Lead: v.Get("lead"), Member: strings.TrimSpace(v.Get("member")),
 		Team: strings.TrimSpace(v.Get("team")), Label: strings.TrimSpace(v.Get("label")), Query: strings.TrimSpace(v.Get("query"))}
 	if f.Full, err = parseBool(v.Get("full")); err != nil {
 		return f, httpx.Invalid("full must be true or false")
 	}
+	for _, it := range splitList(v.Get("priority")) {
+		n, err := strconv.Atoi(strings.TrimSpace(it))
+		if err != nil || n < 0 || n > 4 {
+			return f, httpx.Invalid("priority must be a list of 0 (none), 1 (urgent), 2 (high), 3 (medium) or 4 (low)")
+		}
+		f.Priorities = append(f.Priorities, n)
+	}
+	for _, it := range splitList(v.Get("dependency")) {
+		it = strings.TrimSpace(it)
+		if !slices.Contains([]string{"any", "blocks", "blockedBy", "violated"}, it) {
+			return f, httpx.Invalid("dependency must be a list of any, blocks, blockedBy or violated")
+		}
+		f.Dependency = append(f.Dependency, it)
+	}
+	if f.StaleUpdates, err = parseBool(v.Get("staleUpdates")); err != nil {
+		return f, httpx.Invalid("staleUpdates must be true or false")
+	}
+	if iv := strings.TrimSpace(v.Get("initiative")); iv != "" {
+		id, err := uuid.Parse(iv)
+		if err != nil {
+			return f, httpx.Invalid("initiative must be an initiative id")
+		}
+		f.Initiative = &id
+	}
+	if f.InitiativeDirect, err = parseBool(v.Get("initiativeDirect")); err != nil {
+		return f, httpx.Invalid("initiativeDirect must be true or false")
+	}
 	return f, nil
+}
+
+// normalizeProjectPriority maps the wire value to the stored one: null and 0
+// mean none (NULL); 1 to 4 are kept; anything else is a 400 (LAUN-275).
+func normalizeProjectPriority(v *int) (*int16, error) {
+	if v == nil || *v == 0 {
+		return nil, nil
+	}
+	p, err := validatePriority(*v)
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
 }
 
 // resolveStateFilter splits a GET /projects `state` list into kinds and status ids. An unknown item is a 400.
@@ -684,8 +823,91 @@ func (s *Service) resolveStateFilter(ctx context.Context, orgID uuid.UUID, items
 	return kinds, ids, nil
 }
 
+// StaleScanBatches is the most keyset batches one staleUpdates request scans
+// (a variable so a test can lower it).
+var StaleScanBatches = 10
+
 // ListProjects returns one keyset page, most recently updated first.
 func (s *Service) ListProjects(ctx context.Context, org *auth.Org, p *auth.Principal, f ProjectFilter) (httpx.Page[Project], error) {
+	key := func(pr Project) (time.Time, uuid.UUID) { return pr.UpdatedAt, pr.ID }
+	var page httpx.Page[Project]
+	if !f.StaleUpdates {
+		items, err := s.listProjectRows(ctx, org, p, f)
+		if err != nil {
+			return httpx.Page[Project]{}, err
+		}
+		page = pageOf(items, f.Limit, "projects", key)
+	} else {
+		// The overdue test needs the org zone and the last update, so it runs
+		// in Go: read keyset batches until the page is full, at most
+		// StaleScanBatches per request (LAUN-280, T71 #7). When the budget runs
+		// out the kept items so far are returned with a cursor from the LAST
+		// SCANNED project, so the client continues the scan.
+		var kept []Project
+		var lastScanned *Project
+		g := f
+		for n := 0; len(kept) <= f.Limit && n < StaleScanBatches; n++ {
+			items, err := s.listProjectRows(ctx, org, p, g)
+			if err != nil {
+				return httpx.Page[Project]{}, err
+			}
+			batch := items
+			if len(batch) > f.Limit {
+				batch = batch[:f.Limit]
+			}
+			if err := s.attachUpdateOverdue(ctx, org.ID, batch); err != nil {
+				return httpx.Page[Project]{}, err
+			}
+			for _, pr := range batch {
+				if pr.UpdateOverdue {
+					kept = append(kept, pr)
+				}
+			}
+			if len(items) <= f.Limit {
+				lastScanned = nil // the real end of the list
+				break
+			}
+			last := batch[len(batch)-1]
+			lastScanned = &last
+			g.Cursor = &cursor{OrderBy: "projects", At: last.UpdatedAt, ID: last.ID}
+		}
+		if len(kept) > f.Limit {
+			page = pageOf(kept, f.Limit, "projects", key)
+		} else {
+			page = httpx.Page[Project]{Items: kept}
+			if lastScanned != nil {
+				c := encodeCursor(cursor{OrderBy: "projects", At: lastScanned.UpdatedAt, ID: lastScanned.ID})
+				page.NextCursor = &c
+			}
+		}
+		if page.Items == nil {
+			page.Items = []Project{}
+		}
+	}
+	if err := attachProjectTeams(ctx, s.q, org, page.Items); err != nil {
+		return httpx.Page[Project]{}, err
+	}
+	if err := attachProjectLabels(ctx, s.q, org.ID, page.Items); err != nil {
+		return httpx.Page[Project]{}, err
+	}
+	if err := attachProjectCounts(ctx, s.q, org, page.Items); err != nil {
+		return httpx.Page[Project]{}, err
+	}
+	if err := attachProjectDependencies(ctx, s, org, page.Items); err != nil {
+		return httpx.Page[Project]{}, err
+	}
+	if !f.StaleUpdates {
+		if err := s.attachUpdateOverdue(ctx, org.ID, page.Items); err != nil {
+			return httpx.Page[Project]{}, err
+		}
+	}
+	s.setProjectAvatarURLs(org.Slug, page.Items)
+	return page, nil
+}
+
+// listProjectRows reads up to f.Limit+1 projects after f.Cursor, with no
+// teams, labels or counts attached.
+func (s *Service) listProjectRows(ctx context.Context, org *auth.Org, p *auth.Principal, f ProjectFilter) ([]Project, error) {
 	args := []any{org.ID}
 	arg := func(v any) string {
 		args = append(args, v)
@@ -699,7 +921,7 @@ func (s *Service) ListProjects(ctx context.Context, org *auth.Org, p *auth.Princ
 		// Each item is a kind, a status name or a status id (LAUN-195); a kind matches every status of it.
 		kinds, ids, err := s.resolveStateFilter(ctx, org.ID, f.States)
 		if err != nil {
-			return httpx.Page[Project]{}, err
+			return nil, err
 		}
 		where = append(where, "(p.state = ANY("+arg(kinds)+"::text[]) OR p.status_id = ANY("+arg(ids)+"::uuid[]))")
 	}
@@ -712,6 +934,14 @@ func (s *Service) ListProjects(ctx context.Context, org *auth.Org, p *auth.Princ
 	default:
 		where = append(where, "u.username = "+arg(strings.ToLower(f.Lead)))
 	}
+	switch m := strings.ToLower(f.Member); m {
+	case "":
+	case "me":
+		where = append(where, `/* scope: project */ EXISTS (SELECT 1 FROM project_members pm WHERE pm.org_id = p.org_id AND pm.project_id = p.id AND pm.user_id = `+arg(p.UserID)+`)`)
+	default:
+		where = append(where, `/* scope: project */ EXISTS (SELECT 1 FROM project_members pm JOIN users mu ON mu.id = pm.user_id
+			WHERE pm.org_id = p.org_id AND pm.project_id = p.id AND mu.username = `+arg(m)+`)`)
+	}
 	if f.Team != "" {
 		// Each branch adds its own argument: an argument added and then not
 		// used is a parameter Postgres cannot type (that was a 500 for
@@ -719,7 +949,7 @@ func (s *Service) ListProjects(ctx context.Context, org *auth.Org, p *auth.Princ
 		var cond string
 		if id, err := uuid.Parse(f.Team); err == nil {
 			if id, err = teamFilterID(ctx, s.q, org, id); err != nil {
-				return httpx.Page[Project]{}, err
+				return nil, err
 			}
 			cond = "t.id = " + arg(id)
 		} else {
@@ -744,6 +974,21 @@ func (s *Service) ListProjects(ctx context.Context, org *auth.Org, p *auth.Princ
 		where = append(where, `/* scope: project */ EXISTS (SELECT 1 FROM project_label_assignments pa JOIN project_labels l ON l.org_id = pa.org_id AND l.id = pa.label_id
 			WHERE pa.org_id = p.org_id AND pa.project_id = p.id AND `+cond+`)`)
 	}
+	// An initiative filter includes its sub-initiatives the caller sees, unless InitiativeDirect (T145 #7).
+	// The initiative must be one the caller sees (T99 #12), or nothing matches (LAUN-387).
+	if f.InitiativeID != nil {
+		where = append(where, initiativeProjectCond(org, *f.InitiativeID, f.InitiativeDirect, arg))
+	}
+	if f.Initiative != nil {
+		where = append(where, initiativeProjectCond(org, *f.Initiative, f.InitiativeDirect, arg))
+	}
+	if len(f.Priorities) > 0 {
+		// 0 means no priority (NULL).
+		where = append(where, "(COALESCE(p.priority, 0) = ANY("+arg(f.Priorities)+"::int[]))")
+	}
+	if len(f.Dependency) > 0 {
+		where = append(where, dependencyFilter(org, f.Dependency, arg))
+	}
 	if f.Query != "" {
 		where = append(where, "p.name ILIKE "+arg(likePattern(f.Query)))
 	}
@@ -757,24 +1002,13 @@ func (s *Service) ListProjects(ctx context.Context, org *auth.Org, p *auth.Princ
 	sql := sel + " WHERE " + strings.Join(where, " AND ") + " ORDER BY p.updated_at DESC, p.id DESC LIMIT " + arg(f.Limit+1)
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return httpx.Page[Project]{}, fmt.Errorf("list projects: %w", err)
+		return nil, fmt.Errorf("list projects: %w", err)
 	}
 	items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Project, error) { return scanProject(r, !f.Full) })
 	if err != nil {
-		return httpx.Page[Project]{}, fmt.Errorf("scan projects: %w", err)
+		return nil, fmt.Errorf("scan projects: %w", err)
 	}
-	page := pageOf(items, f.Limit, "projects", func(pr Project) (time.Time, uuid.UUID) { return pr.UpdatedAt, pr.ID })
-	if err := attachProjectTeams(ctx, s.q, org, page.Items); err != nil {
-		return httpx.Page[Project]{}, err
-	}
-	if err := attachProjectLabels(ctx, s.q, org.ID, page.Items); err != nil {
-		return httpx.Page[Project]{}, err
-	}
-	if err := attachProjectCounts(ctx, s.q, org, page.Items); err != nil {
-		return httpx.Page[Project]{}, err
-	}
-	s.setProjectAvatarURLs(org.Slug, page.Items)
-	return page, nil
+	return items, nil
 }
 
 // --- milestones ----------------------------------------------------------------
@@ -783,6 +1017,34 @@ func toMilestone(m dbq.Milestone) Milestone {
 	return Milestone{ID: m.ID, ProjectID: m.ProjectID, Name: m.Name, Description: m.Description,
 		TargetDate: formatDate(m.TargetDate), SortOrder: m.SortOrder, CreatedAt: m.CreatedAt,
 		UpdatedAt: m.UpdatedAt, ArchivedAt: m.ArchivedAt}
+}
+
+// attachMilestoneCounts fills IssueCounts for a batch with ONE grouped query
+// (LAUN-279). Only issues of teams org sees count (T20 #37).
+func attachMilestoneCounts(ctx context.Context, q *dbq.Queries, org *auth.Org, ms []Milestone) error {
+	if len(ms) == 0 {
+		return nil
+	}
+	ids := make([]uuid.UUID, len(ms))
+	idx := make(map[uuid.UUID]int, len(ms))
+	for i, m := range ms {
+		ids[i], idx[m.ID] = m.ID, i
+	}
+	all, tids := org.Access.Args()
+	rows, err := q.MilestoneIssueCounts(ctx, dbq.MilestoneIssueCountsParams{OrgID: org.ID, MilestoneIds: ids, AllTeams: all, TeamIds: tids})
+	if err != nil {
+		return fmt.Errorf("milestone issue counts: %w", err)
+	}
+	for _, r := range rows {
+		if r.MilestoneID == nil {
+			continue
+		}
+		if i, ok := idx[*r.MilestoneID]; ok {
+			ms[i].IssueCounts = IssueCounts{Total: r.Total, Scope: r.Total - r.Canceled, Done: r.Done,
+				Started: r.Started, Canceled: r.Canceled}
+		}
+	}
+	return nil
 }
 
 // CreateMilestoneInput is the POST /milestones body.
@@ -839,7 +1101,7 @@ func (s *Service) CreateMilestone(ctx context.Context, org *auth.Org, p *auth.Pr
 	if err != nil {
 		return Milestone{}, err
 	}
-	return toMilestone(out), nil
+	return toMilestone(out), nil // a new milestone has no issues
 }
 
 // UpdateMilestoneInput is the PATCH /milestones/{id} body. A milestone
@@ -925,7 +1187,16 @@ func (s *Service) UpdateMilestone(ctx context.Context, org *auth.Org, p *auth.Pr
 	if err != nil {
 		return Milestone{}, err
 	}
-	return toMilestone(out), nil
+	return s.withMilestoneCounts(ctx, org, out)
+}
+
+// withMilestoneCounts converts one row and fills its issue counts.
+func (s *Service) withMilestoneCounts(ctx context.Context, org *auth.Org, row dbq.Milestone) (Milestone, error) {
+	ms := []Milestone{toMilestone(row)}
+	if err := attachMilestoneCounts(ctx, s.q, org, ms); err != nil {
+		return Milestone{}, err
+	}
+	return ms[0], nil
 }
 
 // GetMilestone reads one milestone.
@@ -935,7 +1206,7 @@ func (s *Service) GetMilestone(ctx context.Context, org *auth.Org, id uuid.UUID)
 	if err != nil {
 		return Milestone{}, notFound(err, "milestone")
 	}
-	return toMilestone(m), nil
+	return s.withMilestoneCounts(ctx, org, m)
 }
 
 // MilestoneFilter is a parsed GET /milestones query.
@@ -990,6 +1261,9 @@ func (s *Service) ListMilestones(ctx context.Context, org *auth.Org, f Milestone
 	for i, m := range ms {
 		items[i] = toMilestone(m)
 	}
+	if err := attachMilestoneCounts(ctx, s.q, org, items); err != nil {
+		return httpx.Page[Milestone]{}, err
+	}
 	return pageOf(items, f.Limit, "milestones", func(m Milestone) (time.Time, uuid.UUID) { return m.UpdatedAt, m.ID }), nil
 }
 
@@ -1007,4 +1281,38 @@ func btoi(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// dependencyFilter is the GET /projects?dependency= condition (LAUN-274): a
+// project matches when it has an edge of one of the kinds whose OTHER end the
+// caller sees, so a hidden project never makes a visible one match.
+func dependencyFilter(org *auth.Org, kinds []string, arg func(any) string) string {
+	const violated = `(o.state NOT IN ('completed', 'canceled') AND p.state NOT IN ('completed', 'canceled')
+		AND bd.start_date IS NOT NULL AND br.target_date IS NOT NULL AND bd.start_date < br.target_date)`
+	// side: this project is the blocker (blocks) or the blocked one (blockedBy).
+	edge := func(blocker bool, extra string) string {
+		self, other := "d.blocker_id", "d.blocked_id"
+		br, bd := "p", "o"
+		if !blocker {
+			self, other = "d.blocked_id", "d.blocker_id"
+			br, bd = "o", "p"
+		}
+		cond := strings.NewReplacer("br.", br+".", "bd.", bd+".").Replace(extra)
+		return `/* scope: project */ EXISTS (SELECT 1 FROM project_dependencies d JOIN projects o ON o.org_id = d.org_id AND o.id = ` + other + `
+			WHERE d.org_id = p.org_id AND ` + self + ` = p.id AND ` + projectScope(org, "o", arg) + cond + `)`
+	}
+	var parts []string
+	for _, k := range kinds {
+		switch k {
+		case "blocks":
+			parts = append(parts, edge(true, ""))
+		case "blockedBy":
+			parts = append(parts, edge(false, ""))
+		case "any":
+			parts = append(parts, edge(true, ""), edge(false, ""))
+		case "violated":
+			parts = append(parts, edge(true, " AND "+violated), edge(false, " AND "+violated))
+		}
+	}
+	return "(" + strings.Join(parts, " OR ") + ")"
 }

@@ -61,6 +61,8 @@ func (f *teamFixture) addNotifyFixture(t *testing.T) {
 		testdb.MustExec(t, e.pool, `INSERT INTO notification_settings (org_id, user_id, team_id, event, email) VALUES ($1, $2, $3, 'comment', 'off')`,
 			e.orgID, f.restrictedID, team)
 	}
+	// LAUN-277: a follow of the hidden project, left behind by a later removal.
+	testdb.MustExec(t, e.pool, `INSERT INTO project_follows (org_id, user_id, project_id) VALUES ($1, $2, $3)`, e.orgID, f.restrictedID, f.hidden["project"])
 	testdb.MustExec(t, e.pool, `INSERT INTO issue_subscriptions (org_id, issue_id, user_id, state, reason)
 		SELECT i.org_id, i.id, $2, 'subscribed', 'manual' FROM issues i JOIN teams t ON t.id = i.team_id
 		WHERE i.org_id = $1 AND t.key || '-' || i.number = $3`, e.orgID, f.restrictedID, f.hidden["issue"])
@@ -146,6 +148,40 @@ var notifySamples = map[string]func(f *teamFixture) teamSample{
 	},
 	"DELETE /me/teams/{team}/follow": func(f *teamFixture) teamSample {
 		return f.path("DELETE", "/me/teams/HID/follow", "/me/teams/ZZZ/follow", "HID", "ZZZ", nil, f.ownRows("team_follows"))
+	},
+	// LAUN-296: Pulse. The feed leaves out the hidden project's update; the rest are the caller's own rows.
+	"GET /pulse": func(f *teamFixture) teamSample {
+		return teamSample{Method: "GET", Path: f.orgPath("/pulse?tab=recent")}
+	},
+	"GET /me/pulse": func(f *teamFixture) teamSample {
+		return teamSample{Method: "GET", Path: f.orgPath("/me/pulse")}
+	},
+	"PUT /me/pulse": func(f *teamFixture) teamSample {
+		return teamSample{Method: "PUT", Path: f.orgPath("/me/pulse"), Body: map[string]any{"sidebar": "badge"}}
+	},
+	"GET /me/project-follows": func(f *teamFixture) teamSample {
+		return teamSample{Method: "GET", Path: f.orgPath("/me/project-follows"), Check: func(b []byte) string {
+			var out notify.ProjectFollowList
+			if err := json.Unmarshal(b, &out); err != nil {
+				return err.Error()
+			}
+			for _, it := range out.Items {
+				if it.ProjectID.String() == f.hidden["project"] {
+					return "the list holds the follow of the hidden project"
+				}
+			}
+			return ""
+		}}
+	},
+	"PUT /me/projects/{project}/follow": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("PUT", "/me/projects/"+f.hidden["project"]+"/follow", "/me/projects/"+made+"/follow", f.hidden["project"], made,
+			map[string]any{"updates": false}, f.ownRows("project_follows"))
+	},
+	"DELETE /me/projects/{project}/follow": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("DELETE", "/me/projects/"+f.hidden["project"]+"/follow", "/me/projects/"+made+"/follow", f.hidden["project"], made,
+			nil, f.ownRows("project_follows"))
 	},
 	"GET /issues/{issue}/subscription": func(f *teamFixture) teamSample {
 		return f.issuePath("GET", "/subscription", "", nil, nil)

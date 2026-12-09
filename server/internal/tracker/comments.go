@@ -21,11 +21,17 @@ import (
 type CommentInput struct {
 	Body     string     `json:"body"`
 	ParentID *uuid.UUID `json:"parentId"` // POST only: reply to a comment on the same issue
+	// Quote (POST on a document only, not with parentId): the passage of the
+	// document this comment is about (LAUN-303).
+	Quote *string `json:"quote"`
 }
 
 func validateBody(b string) (string, error) {
 	if strings.TrimSpace(b) == "" || utf8.RuneCountInString(b) > 100_000 {
 		return "", httpx.Invalid("body must be 1-100000 characters")
+	}
+	if strings.ContainsRune(b, 0) {
+		return "", httpx.Invalid("body must not contain a NUL character")
 	}
 	return b, nil
 }
@@ -43,7 +49,10 @@ func (s *Service) listComments(ctx context.Context, q *dbq.Queries, orgID, issue
 			CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, EditedAt: r.EditedAt,
 		})
 	}
-	return out, nil
+	if err := attachIssueThreads(ctx, q, orgID, issueID, out); err != nil {
+		return nil, err
+	}
+	return out, attachCommentReactions(ctx, q, orgID, out)
 }
 
 // ListComments lists an issue's comments, oldest first.
@@ -55,9 +64,25 @@ func (s *Service) ListComments(ctx context.Context, org *auth.Org, issueRef stri
 	return s.listComments(ctx, s.q, org.ID, id)
 }
 
+// attachCommentReactions sets Reactions on every comment (never nil).
+func attachCommentReactions(ctx context.Context, q *dbq.Queries, orgID uuid.UUID, cs []Comment) error {
+	ids := make([]uuid.UUID, 0, len(cs))
+	for _, c := range cs {
+		ids = append(ids, c.ID)
+	}
+	set, err := loadReactions(ctx, q, orgID, nil, ids, nil)
+	if err != nil {
+		return err
+	}
+	for i := range cs {
+		cs[i].Reactions = set.forComment(cs[i].ID)
+	}
+	return nil
+}
+
 func toComment(c dbq.Comment, p *auth.Principal) Comment {
 	out := Comment{ID: c.ID, IssueID: c.IssueID, DocumentID: c.DocumentID, ParentID: c.ParentID, Body: c.Body,
-		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, EditedAt: c.EditedAt}
+		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, EditedAt: c.EditedAt, Reactions: []ReactionGroup{}}
 	if c.AuthorID != nil && *c.AuthorID == p.UserID {
 		out.Author = &UserRef{ID: p.UserID, Username: p.Username, Name: p.Name}
 	}
@@ -88,12 +113,23 @@ func (s *Service) createComment(ctx context.Context, org *auth.Org, p *auth.Prin
 	if err != nil {
 		return Comment{}, err
 	}
+	if in.Quote != nil {
+		if in.ParentID != nil {
+			return Comment{}, httpx.Invalid("a reply cannot have a quote")
+		}
+		if err := validateQuote(*in.Quote); err != nil {
+			return Comment{}, err
+		}
+	}
 	var out dbq.Comment
 	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 		target, err := resolve(q)
 		if err != nil {
 			return err
+		}
+		if in.Quote != nil && target.documentID == nil {
+			return httpx.Invalid("quote is only for a comment on a document")
 		}
 		if in.ParentID != nil {
 			// A reply joins a comment tree: serialise with tree deletes (see
@@ -135,6 +171,11 @@ func (s *Service) createComment(ctx context.Context, org *auth.Org, p *auth.Prin
 			}
 			return fmt.Errorf("insert comment: %w", err)
 		}
+		if in.Quote != nil {
+			if err := q.InsertCommentThread(ctx, dbq.InsertCommentThreadParams{OrgID: org.ID, CommentID: out.ID, Quote: in.Quote}); err != nil {
+				return fmt.Errorf("insert comment thread: %w", err)
+			}
+		}
 		scope, err := commentEventScope(ctx, q, org.ID, out.IssueID, out.DocumentID)
 		if err != nil {
 			return err
@@ -148,7 +189,9 @@ func (s *Service) createComment(ctx context.Context, org *auth.Org, p *auth.Prin
 	if err != nil {
 		return Comment{}, err
 	}
-	return toComment(out, p), nil
+	c := toComment(out, p)
+	c.Quote = in.Quote
+	return c, nil
 }
 
 // commentPayload is the event payload of a comment: its id and its target.
@@ -167,6 +210,9 @@ func (s *Service) UpdateComment(ctx context.Context, org *auth.Org, p *auth.Prin
 	scopeAll, scopeIDs := org.Access.Args()
 	if in.ParentID != nil {
 		return Comment{}, httpx.Invalid("parentId cannot be changed")
+	}
+	if in.Quote != nil {
+		return Comment{}, httpx.Invalid("quote cannot be changed")
 	}
 	body, err := validateBody(in.Body)
 	if err != nil {
@@ -198,7 +244,11 @@ func (s *Service) UpdateComment(ctx context.Context, org *auth.Org, p *auth.Prin
 	if err != nil {
 		return Comment{}, err
 	}
-	return toComment(out, p), nil
+	cs := []Comment{toComment(out, p)}
+	if err := attachCommentReactions(ctx, s.q, org.ID, cs); err != nil {
+		return Comment{}, err
+	}
+	return cs[0], nil
 }
 
 // DeleteComment removes a comment and, by FK cascade, every reply under it.

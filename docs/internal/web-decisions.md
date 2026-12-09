@@ -3778,3 +3778,83 @@ decisions-T46.
 7. **After success** the page reuses the copy-once token screen ("Restore is done", counts only when the server sent
    a summary) and then goes to `/<org>`, not to the first-run checklist.
 
+
+## Settings, Teams grouped by product (LAUN-327)
+
+1. The Teams table groups its rows the way the sidebar does (T18 #7, #8). It calls `buildGroups` from
+   `features/shell/sidebarGroups.ts`; there is no second implementation. One table, a header row per product (a
+   `th scope="colgroup"` with the name and the team count), then "Other teams" last.
+2. With no non-archived product with a team, or when the products read fails, the table is flat as before. An
+   archived product is not a group. A team in two products has a row under each; Rename, Delete and the Cycles
+   switch work on either row (they act on the team). The headers are static (no collapse). The list holds only the
+   teams the server returns, so a hidden team (T20) never shows.
+3. Only the header rows are new; they use existing tokens (`--surface`, `--text`, `--muted`).
+
+## Pre-filled create-issue links (LAUN-264)
+
+- Route `/:org/new` (`NewIssueRoute`) opens the New issue dialog with `CreateDefaults.prefill`, then replaces
+  itself with `/:org/issues`. No server change, no new API route.
+- Parameters: `title`, `description`, `team` (key), `status` (state name), `priority` (0 to 4 or a word),
+  `assignee` (username), `labels` (comma list of names), `project` (name or id), `cycle` (number or id).
+  Unknown names are ignored. `lib/prefill.ts` caps each value (title 255, description 4000, names 100, 10
+  labels) and strips control characters. A value is data: it fills a field or is compared with a list the
+  caller can already read; it is never rendered as HTML.
+- A value that does not match (hidden team, unknown person, label, state, project, cycle) sets nothing and
+  shows nothing, so a link cannot probe for names (T20: a hidden row looks missing). The team-bound values
+  (status, labels, project, cycle) apply only when the form holds the team of the link.
+- The command palette on an issue page has "Copy pre-filled link" (from the cached issue; ids for project and
+  cycle; no description). A template parameter waits for LAUN-255.
+- Signed out: `RequireAuth` keeps `pathname + search` in `state.from`, so login returns to the link with its
+  parameters. The dialog shows the notice "Filled in from a link. Check it before you create." (role status)
+  until the first edit or the first picker opens.
+- `assignee` (like status, labels, project, cycle) is dropped when the link's team is hidden or unknown.
+- Labels: ONE `labels` parameter is a comma list; two or more are one name each (commas kept); an empty extra
+  `labels=` is how a lone name with a comma is written. Bidi and zero-width characters are stripped.
+
+## Local drafts: unsent issue and comment (LAUN-266)
+
+Step one of the ticket: web only, no server change. The server copy, the Drafts page and the 6-month expiry
+are step two: `decisions-T62-issue-drafts.md`. Point 3 below still holds for the browser copy.
+
+1. Storage is the browser's `localStorage`, key `lp.draft.issue.<userId>.<org>` for the New issue dialog and
+   `lp.draft.comment.<userId>.<org>.<ISSUE-KEY>` for a top-level comment (`lib/drafts.ts`). One draft per person
+   and org for issues, one per issue for comments. A reply and a comment edit keep nothing (short, and they have
+   their own cancel).
+2. What is stored: text typed or properties picked, as names and ids (title, description, team key, status name,
+   priority, assignee username, label names, parent key, project id, cycle id, due date, estimate). Never a
+   token, session, CSRF value or file (queued files are lost on close, as before). Nothing is logged and nothing
+   goes to the server.
+3. Cleared at sign-out: `useClearSignedIn` calls `clearAllDrafts()` (every `lp.draft.` key, every person and
+   org). The user id in the key stops one person's draft reaching another person who signs in without a sign-out
+   (a shared tab, an expired session). A draft older than 30 days is dropped when read. Storage that is off or
+   full is ignored.
+4. Written at each change while the dialog is open, not once the issue exists. An empty form (no title and no
+   description) keeps no draft; properties alone are not a draft. Create (and Create more) removes the draft.
+   Closing with Esc or the X keeps it.
+5. Restore on open: title, description, priority, assignee, due date and estimate always; the team-bound
+   values (status, labels, parent, project, cycle) only when the draft's team is the team the form starts with.
+   A value the opener names (the page's team, a board lane's status, a sub-issue's parent, an assignee) wins over
+   the draft. A restored label, project or cycle that is not in the loaded list is dropped once (never sent).
+6. A pre-filled link (LAUN-264) neither reads nor writes the draft; the link's own notice shows and the draft
+   waits for the next plain open.
+7. Notice "Draft restored." with a "Discard draft" button (role status) shows until Discard or Create. Discard
+   empties the form (the opener's own team and properties stay) and removes the draft.
+8. Comment box: the top-level `Compose` is keyed by issue identifier, restores its draft and writes it in an
+   effect on the text (so text added by a file drop is kept too); Comment removes it.
+9. Agents: drafts are browser-local, so no agent route exists. When the server step comes, it follows the
+   per-user private row rules (no event, agents `403`, like preferences, `decisions-T42-themes.md`).
+
+## LAUN-326: Copy menu on board cards
+
+1. A board card has a small "Copy" menu button at the top right, beside the id (the select box is at the left).
+   It opens the shared `Menu` with "Copy link" (the absolute issue URL) and "Copy ID" (for example `LAUN-249`);
+   a toast says "Link copied", "ID copied" or "Could not copy". Board cards only; list rows are later work.
+2. It is hidden (opacity, still focusable) until the card is hovered or holds focus, or its menu is open; on a
+   screen 760px wide or less, or with no hover (`(hover: none)`, a touch tablet) it is always shown. Tab reveals it.
+   Esc closes the menu and returns focus to the button.
+3. It is a button, so the card's drag (`boardDrag`) and click forwarding (`onCardClick`) already skip it; it also
+   stops click propagation and sits above the title overlay (`.card button`, z-index 1). The panel is a `Floating`
+   portal on `<body>` (flips above the button when there is more room), so the column's `overflow-y: auto` cannot
+   clip it and no card can cover it.
+4. Copying goes through `lib/copyText.ts`: the async clipboard, then a hidden textarea with `execCommand('copy')`
+   for a plain-http self-host. Only existing tokens are used. Code: `CardCopyMenu.tsx`.

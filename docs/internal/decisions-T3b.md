@@ -165,7 +165,7 @@ tranche can change it on purpose. The routes and wire shapes are in
 
 ## Not done, left for later
 
-- No delete or edit of an attachment.
+- No edit of an attachment. (Delete came with LAUN-331: `decisions-T49-delete-attachments.md`.)
 - No sweep of abandoned uploads (#9).
 - No link de-duplication (#15).
 - No document attachments: `attachments.issue_id` is NOT NULL in 0001.

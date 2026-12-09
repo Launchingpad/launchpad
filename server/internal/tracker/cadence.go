@@ -23,10 +23,19 @@ type Cadence struct {
 	Weekday    time.Weekday
 	Hour, Min  int
 	Loc        *time.Location
+	// CooldownDays is the gap between the end of a cycle and the start of
+	// the next one (LAUN-268, decisions-T70): whole local days, 0 for none.
+	CooldownDays int
 }
 
 // maxCycleLengthDays is the teams_cycle_length_check bound.
 const maxCycleLengthDays = 56
+
+// The teams_cycle_cooldown_check and teams_cycle_upcoming_check bounds.
+const (
+	maxCycleCooldownDays = 28
+	maxCycleUpcoming     = 6
+)
 
 // LoadZone loads an IANA zone. "" and "Local" are refused: the server's
 // own zone is not a team setting.
@@ -51,7 +60,8 @@ func cadenceOf(t dbq.Team) (Cadence, error) {
 		return Cadence{}, fmt.Errorf("team %s cadence: length %d days", t.Key, t.CycleLengthDays)
 	}
 	h, m := clockOf(t.CycleStartTime)
-	return Cadence{LengthDays: int(t.CycleLengthDays), Weekday: time.Weekday(t.CycleStartWeekday), Hour: h, Min: m, Loc: loc}, nil
+	return Cadence{LengthDays: int(t.CycleLengthDays), Weekday: time.Weekday(t.CycleStartWeekday), Hour: h, Min: m, Loc: loc,
+		CooldownDays: int(t.CycleCooldownDays)}, nil
 }
 
 // clockOf splits a time-of-day column into hour and minute (seconds are
@@ -110,6 +120,21 @@ func (c Cadence) End(start time.Time) time.Time {
 		e = start.Add(time.Duration(c.LengthDays) * 24 * time.Hour)
 	}
 	return e
+}
+
+// NextStart is where the cycle after one that ends at prevEnd starts: the end
+// itself with no cooldown (the chain is contiguous), else CooldownDays local
+// days later at the cadence's Hour:Min.
+func (c Cadence) NextStart(prevEnd time.Time) time.Time {
+	if c.CooldownDays <= 0 {
+		return prevEnd
+	}
+	l := prevEnd.In(c.Loc)
+	s := c.at(l.Year(), l.Month(), l.Day()+c.CooldownDays)
+	if !s.After(prevEnd) {
+		s = prevEnd.Add(time.Duration(c.CooldownDays) * 24 * time.Hour)
+	}
+	return s
 }
 
 // LocalDate is the team-local calendar date of t, as midnight UTC (the

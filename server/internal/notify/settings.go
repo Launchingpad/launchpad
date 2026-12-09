@@ -120,6 +120,16 @@ type View struct {
 	Push           PushInfo    `json:"push"`
 	Follows        []uuid.UUID `json:"follows"`
 	Events         []EventView `json:"events"`
+	// Delivery is the email mode: immediate, hourly or daily (LAUN-295, T97).
+	Delivery string `json:"delivery"`
+	// DigestHour is the local hour of the daily digest; null when none is stored.
+	DigestHour *int `json:"digestHour"`
+	// TimeZone is the IANA zone the digest hour and the quiet hours are read in; null when none.
+	TimeZone *string `json:"timeZone"`
+	// QuietHours is the window with no email, push or personal webhook; null when none.
+	QuietHours *QuietHours `json:"quietHours"`
+	// QuietHours2 is the second window, with its own weekdays (LAUN-379, T129); null when none.
+	QuietHours2 *QuietHours `json:"quietHours2"`
 }
 
 // EventInput sets the stored values of one event: "on", "off", or null to
@@ -166,6 +176,15 @@ type SettingsInput struct {
 	EmailEnabled   httpx.Opt[bool]       `json:"emailEnabled"`
 	IncludeExcerpt httpx.Opt[bool]       `json:"includeExcerpt"`
 	Events         map[string]EventInput `json:"events"`
+	// Delivery, DigestHour, TimeZone and QuietHours (LAUN-295, T97): an absent
+	// field is left, null resets it (delivery to immediate).
+	Delivery   httpx.Opt[string]     `json:"delivery"`
+	DigestHour httpx.Opt[int]        `json:"digestHour"`
+	TimeZone   httpx.Opt[string]     `json:"timeZone"`
+	QuietHours httpx.Opt[QuietHours] `json:"quietHours"`
+	// QuietHours2 is the second window (LAUN-379, T129): absent leaves it, null removes it.
+	// Removing quietHours removes it too.
+	QuietHours2 httpx.Opt[QuietHours] `json:"quietHours2"`
 }
 
 // TeamSettingsInput is the PUT /me/notification-settings/teams/{team} body.
@@ -252,7 +271,23 @@ func (s *Service) view(ctx context.Context, q *dbq.Queries, org *auth.Org, userI
 	if err != nil {
 		return View{}, fmt.Errorf("push devices: %w", err)
 	}
+	row, err := q.GetNotificationUserSettings(ctx, dbq.GetNotificationUserSettingsParams{OrgID: orgID, UserID: userID})
+	sched := DefaultSchedule
+	var digestHour *int
+	var zone *string
+	switch {
+	case err == nil:
+		sched = scheduleFromRow(row)
+		if row.DigestHour != nil {
+			h := int(*row.DigestHour)
+			digestHour = &h
+		}
+		zone = row.TimeZone
+	case !errors.Is(err, pgx.ErrNoRows):
+		return View{}, fmt.Errorf("read notification schedule: %w", err)
+	}
 	v := View{EmailEnabled: prefs.EmailEnabled, IncludeExcerpt: prefs.IncludeExcerpt,
+		Delivery: sched.Delivery, DigestHour: digestHour, TimeZone: zone, QuietHours: sched.QuietOf(), QuietHours2: sched.Quiet2Of(),
 		Mail: MailInfo{Available: s.mailReady != nil && s.mailReady()}, Push: PushInfo{Available: pushOn, HasDevice: nDev > 0}, Follows: follows,
 		Events: make([]EventView, 0, len(Events))}
 	for _, ev := range Events {
@@ -266,8 +301,8 @@ func (s *Service) view(ctx context.Context, q *dbq.Queries, org *auth.Org, userI
 			}
 		}
 		for _, t := range teams {
-			if ev == EventProjectUpdateDue {
-				break // a project belongs to several teams: this event has no team level
+			if ev == EventProjectUpdateDue || ev == EventProjectFollow || ev == EventPulseSummary {
+				break // a project belongs to several teams: these events have no team level
 			}
 			tid := t.ID
 			te := TeamEventView{TeamID: t.ID, TeamKey: t.Key, Resolved: resolvedPair(Resolve(prefs, &tid, ev, rows))}
@@ -371,6 +406,11 @@ func (s *Service) UpdateGlobal(ctx context.Context, org *auth.Org, userID uuid.U
 				return fmt.Errorf("upsert notification user settings: %w", err)
 			}
 		}
+		if in.Delivery.Set || in.DigestHour.Set || in.TimeZone.Set || in.QuietHours.Set || in.QuietHours2.Set {
+			if err := s.writeSchedule(ctx, q, orgID, userID, in); err != nil {
+				return err
+			}
+		}
 		if err := s.writeEvents(ctx, q, org, userID, nil, events, in.Events); err != nil {
 			return err
 		}
@@ -381,6 +421,118 @@ func (s *Service) UpdateGlobal(ctx context.Context, org *auth.Org, userID uuid.U
 	return out, err
 }
 
+// writeSchedule merges the schedule fields of a PUT into the stored ones,
+// checks the result as a whole (mode, hour and zone together) and stores it.
+// It then makes the person's held mail, push and webhook rows due again, so the
+// next pass decides with the new setting (T97 #6).
+func (s *Service) writeSchedule(ctx context.Context, q *dbq.Queries, orgID, userID uuid.UUID, in SettingsInput) error {
+	delivery, digestHour, zone := DeliveryImmediate, (*int)(nil), (*string)(nil)
+	sched := DefaultSchedule
+	row, err := q.GetNotificationUserSettings(ctx, dbq.GetNotificationUserSettingsParams{OrgID: orgID, UserID: userID})
+	switch {
+	case err == nil:
+		sched = scheduleFromRow(row)
+		delivery = row.Delivery
+		if row.DigestHour != nil {
+			h := int(*row.DigestHour)
+			digestHour = &h
+		}
+		zone = row.TimeZone
+	case !errors.Is(err, pgx.ErrNoRows):
+		return fmt.Errorf("read notification schedule: %w", err)
+	}
+	if in.Delivery.Set {
+		delivery = DeliveryImmediate
+		if !in.Delivery.Null {
+			delivery = in.Delivery.V
+		}
+	}
+	if in.DigestHour.Set {
+		digestHour = nil
+		if !in.DigestHour.Null {
+			h := in.DigestHour.V
+			digestHour = &h
+		}
+	}
+	if in.TimeZone.Set {
+		zone = nil
+		if !in.TimeZone.Null {
+			z := in.TimeZone.V
+			zone = &z
+		}
+	}
+	if in.QuietHours.Set {
+		sched.QuietStart, sched.QuietEnd, sched.QuietDays = -1, -1, 127
+		if !in.QuietHours.Null {
+			st, en, days, err := ParseQuiet(in.QuietHours.V)
+			if err != nil {
+				return err
+			}
+			sched.QuietStart, sched.QuietEnd, sched.QuietDays = st, en, days
+		} else {
+			// No first window, no second one (T129 #3).
+			sched.Quiet2Start, sched.Quiet2End, sched.Quiet2Days = -1, -1, 127
+		}
+	}
+	if in.QuietHours2.Set {
+		sched.Quiet2Start, sched.Quiet2End, sched.Quiet2Days = -1, -1, 127
+		if !in.QuietHours2.Null {
+			st, en, days, err := ParseQuiet(in.QuietHours2.V)
+			if err != nil {
+				return err
+			}
+			sched.Quiet2Start, sched.Quiet2End, sched.Quiet2Days = st, en, days
+		}
+	}
+	sched.Delivery = delivery
+	sched.Zone = ""
+	if zone != nil {
+		sched.Zone = *zone
+	}
+	// No stored zone: the person's own time zone preference stands in (LAUN-402),
+	// so the check below asks for a zone only when there is none to fall back to.
+	if sched, err = withPreferredZone(ctx, q, userID, sched); err != nil {
+		return err
+	}
+	if digestHour != nil {
+		sched.DigestHour = *digestHour
+	}
+	if delivery == DeliveryDaily && digestHour == nil {
+		return httpx.Invalid("digestHour is required for daily delivery")
+	}
+	if err := sched.Validate(); err != nil {
+		return err
+	}
+	p := dbq.UpsertNotificationScheduleParams{OrgID: orgID, UserID: userID, Delivery: delivery, TimeZone: zone, QuietDays: int16(sched.QuietDays)}
+	if digestHour != nil {
+		h := int16(*digestHour)
+		p.DigestHour = &h
+	}
+	if sched.QuietStart >= 0 {
+		st, en := int16(sched.QuietStart), int16(sched.QuietEnd)
+		p.QuietStart, p.QuietEnd = &st, &en
+	}
+	p.Quiet2Days = int16(sched.Quiet2Days)
+	if sched.Quiet2Start >= 0 {
+		st, en := int16(sched.Quiet2Start), int16(sched.Quiet2End)
+		p.Quiet2Start, p.Quiet2End = &st, &en
+	}
+	if _, err := q.UpsertNotificationSchedule(ctx, p); err != nil {
+		return fmt.Errorf("upsert notification schedule: %w", err)
+	}
+	now := s.now()
+	if _, err := q.ReleaseHeldNotificationEmails(ctx, dbq.ReleaseHeldNotificationEmailsParams{OrgID: orgID, RecipientID: userID, Now: now}); err != nil {
+		return fmt.Errorf("release held mail: %w", err)
+	}
+	if _, err := q.ReleaseHeldPushOutbox(ctx, dbq.ReleaseHeldPushOutboxParams{OrgID: orgID, UserID: userID, Now: now}); err != nil {
+		return fmt.Errorf("release held push: %w", err)
+	}
+	if _, err := q.ReleaseHeldPersonalWebhookOutbox(ctx, dbq.ReleaseHeldPersonalWebhookOutboxParams{OrgID: orgID, UserID: userID, Now: now}); err != nil {
+		return fmt.Errorf("release held webhooks: %w", err)
+	}
+	return nil
+}
+
 // UpdateTeam applies PUT /me/notification-settings/teams/{team}. The team id
 // is already resolved in the caller's org with the caller's scope (T20 #64).
 func (s *Service) UpdateTeam(ctx context.Context, org *auth.Org, userID, teamID uuid.UUID, in TeamSettingsInput) (View, error) {
@@ -389,8 +541,8 @@ func (s *Service) UpdateTeam(ctx context.Context, org *auth.Org, userID, teamID 
 	if err != nil {
 		return View{}, err
 	}
-	if slices.Contains(events, EventProjectUpdateDue) {
-		return View{}, httpx.Invalid("project_update_due has no team level: set it for the whole organisation")
+	if slices.Contains(events, EventProjectUpdateDue) || slices.Contains(events, EventProjectFollow) || slices.Contains(events, EventPulseSummary) {
+		return View{}, httpx.Invalid("project_update_due, project_follow and pulse_summary have no team level: set them for the whole organisation")
 	}
 	var out View
 	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) error {

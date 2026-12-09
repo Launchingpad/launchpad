@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import type { InboxNotification } from '../../api/types';
@@ -7,6 +7,8 @@ import { callsTo, joinServer } from '../../test/join';
 import { makeIssue } from '../../test/mockApi';
 import type { Handler } from '../../test/mockApi';
 import { currentLocation, renderApp } from '../../test/render';
+import { resetInboxPrefsMemory } from './prefs';
+import { afterEach, vi } from 'vitest';
 
 const row = (n: number, over: Partial<InboxNotification> = {}): InboxNotification => ({
   id: `n${n}`,
@@ -14,8 +16,18 @@ const row = (n: number, over: Partial<InboxNotification> = {}): InboxNotificatio
   createdAt: `2026-10-26T10:0${9 - n}:00Z`, // n1 is the newest
   readAt: null,
   archivedAt: null,
+  snoozedUntil: null,
+  document: null,
   actor: { id: 'u2', username: 'ann', name: 'Ann' },
-  issue: { id: `i${n}`, identifier: `ORB-${n}`, title: `Issue ${n}`, teamKey: 'ORB', stateName: 'Todo' },
+  issue: {
+    id: `i${n}`,
+    identifier: `ORB-${n}`,
+    title: `Issue ${n}`,
+    teamKey: 'ORB',
+    stateName: 'Todo',
+    priority: 0,
+    assignee: null,
+  },
   project: null,
   data: {},
   ...over,
@@ -24,14 +36,21 @@ const row = (n: number, over: Partial<InboxNotification> = {}): InboxNotificatio
 /** A small stateful inbox server: honours state / archived, PATCH and read-all like the API. */
 function inboxServer(initial: InboxNotification[], extra: Record<string, Handler> = {}) {
   const rows = initial.map((r) => ({ ...r }));
-  const counted = (r: InboxNotification) => !r.readAt && !r.archivedAt;
+  const counted = (r: InboxNotification) => !r.readAt && !r.archivedAt && !r.snoozedUntil;
   const api = joinServer({
     routes: {
       'GET /api/v1/orgs/:org/notifications': (r) => {
         const archived = r.url.searchParams.get('archived') === 'true';
         const unread = r.url.searchParams.get('state') === 'unread';
+        const snoozed = r.url.searchParams.get('snoozed') === 'true';
+        const kinds = r.url.searchParams.get('kinds');
         const items = rows
-          .filter((x) => (archived ? !!x.archivedAt : !x.archivedAt) && (!unread || !x.readAt))
+          .filter(
+            (x) =>
+              (archived ? !!x.archivedAt : !x.archivedAt && !!x.snoozedUntil === snoozed) &&
+              (!unread || !x.readAt),
+          )
+          .filter((x) => !kinds || kinds.split(',').includes(x.kind))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         return { json: { items, nextCursor: null } };
       },
@@ -40,7 +59,8 @@ function inboxServer(initial: InboxNotification[], extra: Record<string, Handler
       }),
       'PATCH /api/v1/orgs/:org/notifications/:id': (r) => {
         const x = rows.find((y) => y.id === r.params.id)!;
-        const b = r.body as { read?: boolean; archived?: boolean };
+        const b = r.body as { read?: boolean; archived?: boolean; snoozedUntil?: string | null };
+        if (b.snoozedUntil !== undefined) x.snoozedUntil = b.snoozedUntil;
         if (b.read !== undefined) x.readAt = b.read ? (x.readAt ?? '2026-10-26T11:00:00Z') : null;
         if (b.archived !== undefined) x.archivedAt = b.archived ? '2026-10-26T11:00:00Z' : null;
         return { json: x };
@@ -54,6 +74,12 @@ function inboxServer(initial: InboxNotification[], extra: Record<string, Handler
             marked++;
           }
         return { json: { marked } };
+      },
+      'POST /api/v1/orgs/:org/notifications/delete-read': (r) => {
+        const before = (r.body as { before: string }).before;
+        const gone = rows.filter((x) => x.readAt && !x.snoozedUntil && x.createdAt <= before);
+        for (const x of gone) rows.splice(rows.indexOf(x), 1);
+        return { json: { deleted: gone.length } };
       },
       'GET /api/v1/orgs/:org/issues/:issue': (r) => ({ json: makeIssue(Number(r.params.issue!.slice(4))) }),
       ...extra,
@@ -595,7 +621,8 @@ describe('inbox popover', () => {
     const pop = await screen.findByRole('dialog', { name: 'Inbox quick view' });
     await within(pop).findByText('Issue 3');
     await waitFor(() => expect(within(pop).getByRole('link', { name: /Issue 1/ })).toHaveFocus());
-    await user.tab(); // row 1 archive/read buttons
+    await user.tab(); // row 1 snooze, read and archive buttons (LAUN-293 added snooze)
+    await user.tab();
     await user.tab();
     await user.tab(); // now on row 2's link
     expect(within(pop).getByRole('link', { name: /Issue 2/ })).toHaveFocus();
@@ -686,4 +713,622 @@ it('lists the Inbox entry first in the sidebar', async () => {
   const links = within(nav).getAllByRole('link');
   expect(links[0]).toHaveTextContent('Inbox');
   expect(links[0]).toHaveAttribute('href', '/orbit/inbox');
+});
+
+describe('inbox snooze and delete read (LAUN-293)', () => {
+  it('snoozes a row from its menu: it leaves Unread and shows in Snoozed with its time', async () => {
+    const { api } = inboxServer([row(1), row(2)]);
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 1');
+    const first = listRows().find((i) => within(i).queryByText('Issue 1'))!;
+    act(() => within(first).getByRole('button', { name: 'Snooze: ORB-1' }).click());
+    act(() => screen.getByRole('menuitem', { name: /Tomorrow, 9:00/ }).click());
+    await waitFor(() => expect(screen.queryByText('Issue 1')).not.toBeInTheDocument());
+    const call = callsTo(api, 'PATCH', '/notifications/n1')[0]!;
+    const sent = (call.body as { snoozedUntil: string }).snoozedUntil;
+    expect(Date.parse(sent)).toBeGreaterThan(Date.now());
+    act(() => screen.getByRole('button', { name: 'Snoozed' }).click());
+    expect(await screen.findByText('Issue 1')).toBeInTheDocument();
+    expect(screen.getByText(/Snoozed until/)).toBeInTheDocument();
+  });
+
+  it('snoozes from a typed phrase with Enter, and warns past 180 days', async () => {
+    const { api } = inboxServer([row(1)]);
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 1');
+    const first = listRows().find((i) => within(i).queryByText('Issue 1'))!;
+    act(() => within(first).getByRole('button', { name: 'Snooze: ORB-1' }).click());
+    act(() => screen.getByRole('menuitem', { name: 'Pick a date and time…' }).click());
+    const box = await screen.findByLabelText('Or type a time');
+    // The date box keeps the first focus.
+    expect(box).not.toHaveFocus();
+    fireEvent.change(box, { target: { value: 'in 400 days' } });
+    expect(screen.getByText('Too far ahead (max 180 days).')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Set' })).toBeDisabled();
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(callsTo(api, 'PATCH', '/notifications/n1')).toHaveLength(0);
+    fireEvent.change(box, { target: { value: 'in 3 hours' } });
+    const before = Date.now();
+    fireEvent.keyDown(box, { key: 'Enter' });
+    await waitFor(() => expect(callsTo(api, 'PATCH', '/notifications/n1')).toHaveLength(1));
+    const sent = Date.parse(
+      (callsTo(api, 'PATCH', '/notifications/n1')[0]!.body as { snoozedUntil: string }).snoozedUntil,
+    );
+    expect(Math.abs(sent - (before + 3 * 3600_000))).toBeLessThan(60_000);
+  });
+
+  it('Escape closes the time dialog without a write, and an edited date box wins over the phrase', async () => {
+    const { api } = inboxServer([row(1)]);
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 1');
+    const first = listRows().find((i) => within(i).queryByText('Issue 1'))!;
+    act(() => within(first).getByRole('button', { name: 'Snooze: ORB-1' }).click());
+    act(() => screen.getByRole('menuitem', { name: 'Pick a date and time…' }).click());
+    const box = await screen.findByLabelText('Or type a time');
+    fireEvent.change(box, { target: { value: 'in 3 hours' } });
+    fireEvent.change(screen.getByLabelText('Date and time'), { target: { value: '2099-01-01' } });
+    expect(screen.getByRole('button', { name: 'Set' })).toBeDisabled(); // 2099 is beyond 180 days: the date box won
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(callsTo(api, 'PATCH', '/notifications/n1')).toHaveLength(0);
+  });
+
+  it('wakes a snoozed row now', async () => {
+    const { api } = inboxServer([row(1, { snoozedUntil: '2099-01-01T09:00:00Z' })]);
+    renderApp('/orbit/inbox?filter=snoozed');
+    await screen.findByText('Issue 1');
+    act(() => screen.getByRole('button', { name: 'Wake now: ORB-1' }).click());
+    await waitFor(() => expect(screen.queryByText('Issue 1')).not.toBeInTheDocument());
+    expect(callsTo(api, 'PATCH', '/notifications/n1')[0]!.body).toEqual({ snoozedUntil: null });
+  });
+
+  it('a snoozed row is not in the unread count', async () => {
+    inboxServer([row(1), row(2, { snoozedUntil: '2099-01-01T09:00:00Z' })]);
+    renderApp('/orbit/inbox');
+    await waitFor(() => expect(badge().length).toBeGreaterThan(0));
+    expect(badge()[0]).toHaveTextContent('1');
+  });
+
+  it('Delete read asks first, then sends the newest loaded time', async () => {
+    const { api, rows } = inboxServer([row(1), row(2, { readAt: '2026-10-26T10:00:00Z' })]);
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 2');
+    act(() => screen.getByRole('button', { name: 'Delete read' }).click());
+    expect(screen.getByText(/You cannot undo it/)).toBeInTheDocument();
+    expect(callsTo(api, 'POST', '/notifications/delete-read')).toHaveLength(0);
+    act(() => screen.getByRole('button', { name: 'Delete' }).click());
+    await waitFor(() => expect(callsTo(api, 'POST', '/notifications/delete-read')).toHaveLength(1));
+    expect(callsTo(api, 'POST', '/notifications/delete-read')[0]!.body).toEqual({
+      before: '2026-10-26T10:08:00Z',
+    });
+    await waitFor(() => expect(rows.map((r) => r.id)).toEqual(['n1']));
+  });
+
+  it('a document_update row says who edited or commented and links to the document page', async () => {
+    inboxServer([
+      row(1, {
+        kind: 'document_update',
+        issue: null,
+        document: { id: 'd1', title: 'Launch plan' },
+        data: { what: 'edited' },
+      }),
+      row(2, {
+        kind: 'document_update',
+        issue: null,
+        document: { id: 'd2', title: 'Runbook' },
+        data: { what: 'comment' },
+      }),
+    ]);
+    renderApp('/orbit/inbox');
+    expect(await screen.findByText(/edited this document/)).toBeInTheDocument();
+    expect(screen.getByText(/commented on this document/)).toBeInTheDocument();
+    expect(screen.getByText('Launch plan').closest('a')).toHaveAttribute('href', '/orbit/documents/d1');
+  });
+
+  it('a document reminder row says Reminder and names the document', async () => {
+    inboxServer([
+      row(1, {
+        kind: 'reminder',
+        issue: null,
+        document: { id: 'd1', title: 'Launch plan' },
+      }),
+    ]);
+    renderApp('/orbit/inbox');
+    expect(await screen.findByText('Launch plan')).toBeInTheDocument();
+    expect(screen.getByText('Reminder')).toBeInTheDocument();
+  });
+});
+
+describe('inbox display options, search and keys (LAUN-294)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetInboxPrefsMemory();
+  });
+
+  const mixed = () => [
+    row(1, { kind: 'comment' }),
+    row(2, { kind: 'mention' }),
+    row(3, { kind: 'assigned', readAt: '2026-10-26T10:00:00Z' }),
+  ];
+
+  it('the Priority tab shows assignments and mentions, All activity shows every row, and it is remembered', async () => {
+    inboxServer(mixed(), {});
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Priority' }));
+    expect(screen.queryByText('Issue 1')).not.toBeInTheDocument();
+    expect(screen.getByText('Issue 2')).toBeInTheDocument();
+    expect(screen.getByText('Issue 3')).toBeInTheDocument();
+    expect(
+      localStorage.getItem(Object.keys(localStorage).find((k) => k.startsWith('launchpad.inbox.v1:'))!),
+    ).toContain('"scope":"priority"');
+    await user.click(screen.getByRole('button', { name: 'All activity' }));
+    expect(screen.getByText('Issue 1')).toBeInTheDocument();
+  });
+
+  it('the priority kinds are configurable', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Priority' }));
+    await user.click(screen.getByRole('button', { name: 'Display' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Comment' }));
+    expect(screen.getByText('Issue 1')).toBeInTheDocument();
+  });
+
+  it('groups by type with headings, and J walks the rows across groups', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Display' }));
+    await user.selectOptions(screen.getByLabelText('Group by'), 'type');
+    expect(screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)).toEqual([
+      'Assignment',
+      'Mention',
+      'Comment',
+    ]);
+    expect(listRows()).toHaveLength(3); // headings are not list items
+    const current = () => listRows().find((r) => r.getAttribute('data-focused') === 'true');
+    expect(current()).toHaveTextContent('Issue 3');
+    await user.keyboard('{Escape}j');
+    expect(current()).toHaveTextContent('Issue 2');
+  });
+
+  it('show unread first puts unread rows before read ones', async () => {
+    inboxServer([row(1, { readAt: '2026-10-26T10:00:00Z' }), row(2)]);
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 2');
+    const user = userEvent.setup();
+    expect(listRows()[0]).toHaveTextContent('Issue 1');
+    await user.click(screen.getByRole('button', { name: 'Display' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Show unread first' }));
+    expect(listRows()[0]).toHaveTextContent('Issue 2');
+  });
+
+  it('the badge mode dot hides the digits, off hides the badge', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/inbox');
+    await waitFor(() => expect(badge().length).toBeGreaterThan(0));
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Display' }));
+    await user.selectOptions(screen.getByLabelText('Badge'), 'dot');
+    expect(badge()[0]!.querySelector('[aria-hidden]')).toBeNull(); // no digits for eyes
+    expect(badge()[0]).toHaveTextContent('2 unread'); // the screen-reader words stay
+    await user.selectOptions(screen.getByLabelText('Badge'), 'off');
+    expect(badge()).toHaveLength(0);
+  });
+
+  it('/ focuses the search, the box filters the rows, Esc clears and a second Esc leaves it', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.keyboard('/');
+    const box = screen.getByRole('searchbox', { name: 'Search the inbox' });
+    expect(box).toHaveFocus();
+    await user.keyboard('mention');
+    expect(screen.queryByText('Issue 1')).not.toBeInTheDocument();
+    expect(screen.getByText('Issue 2')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(box).toHaveValue('');
+    expect(screen.getByText('Issue 1')).toBeInTheDocument();
+    expect(box).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(box).not.toHaveFocus();
+    await user.click(box);
+    await user.keyboard('zzz');
+    expect(await screen.findByText('Nothing matches')).toBeInTheDocument();
+  });
+
+  it('R marks all read (no scope, no search)', async () => {
+    const { api } = inboxServer(mixed());
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 2');
+    await userEvent.setup().keyboard('R');
+    await waitFor(() => expect(callsTo(api, 'POST', '/notifications/read-all')).toHaveLength(1));
+  });
+
+  it('Shift+S unsubscribes from the issue of the focused row', async () => {
+    const { api } = inboxServer(mixed(), {
+      'GET /api/v1/orgs/:org/issues/:issue/subscription': () => ({
+        json: { state: 'subscribed', reasons: ['subscriber'] },
+      }),
+      'DELETE /api/v1/orgs/:org/issues/:issue/subscription': () => ({ status: 204 }),
+    });
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 2');
+    await userEvent.setup().keyboard('S');
+    await waitFor(() => expect(callsTo(api, 'DELETE', '/issues/ORB-1/subscription')).toHaveLength(1));
+  });
+
+  it('G then I opens the inbox from another page; I alone does nothing', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/issue/ORB-1');
+    await screen.findByText(/ORB-1/);
+    const user = userEvent.setup();
+    await user.keyboard('i');
+    expect(currentLocation.pathname).toBe('/orbit/issue/ORB-1');
+    await user.keyboard('gi');
+    await waitFor(() => expect(currentLocation.pathname).toBe('/orbit/inbox'));
+  });
+
+  it('r and Shift+R both mark all read (real key events); not in Archived', async () => {
+    const { api } = inboxServer(mixed());
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 2');
+    const user = userEvent.setup();
+    await user.keyboard('{Shift>}r{/Shift}');
+    await waitFor(() => expect(callsTo(api, 'POST', '/notifications/read-all')).toHaveLength(1));
+  });
+
+  it('R in Archived does nothing', async () => {
+    const { api } = inboxServer([row(1, { archivedAt: '2026-10-26T10:00:00Z' })]);
+    renderApp('/orbit/inbox?filter=archived');
+    await screen.findByText('Issue 1');
+    await userEvent.setup().keyboard('r');
+    expect(callsTo(api, 'POST', '/notifications/read-all')).toHaveLength(0);
+    expect(callsTo(api, 'PATCH', '/notifications/n1')).toHaveLength(0);
+  });
+
+  it('with the Priority scope, mark all read reads the shown rows only, one by one', async () => {
+    const { api } = inboxServer(mixed());
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 2');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Priority' }));
+    await user.click(screen.getByRole('button', { name: 'Mark shown as read' }));
+    await waitFor(() => expect(callsTo(api, 'PATCH', '/notifications/n2')).toHaveLength(1));
+    expect(callsTo(api, 'POST', '/notifications/read-all')).toHaveLength(0);
+    expect(callsTo(api, 'PATCH', '/notifications/n1')).toHaveLength(0); // the hidden comment stays unread
+  });
+
+  it('with a search, R reads the matching rows only', async () => {
+    const { api } = inboxServer(mixed());
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 2');
+    const user = userEvent.setup();
+    await user.type(screen.getByRole('searchbox'), 'mention');
+    await user.click(screen.getByRole('button', { name: 'Mark shown as read' }));
+    await waitFor(() => expect(callsTo(api, 'PATCH', '/notifications/n2')).toHaveLength(1));
+    expect(callsTo(api, 'PATCH', '/notifications/n1')).toHaveLength(0);
+    expect(callsTo(api, 'POST', '/notifications/read-all')).toHaveLength(0);
+  });
+
+  it('G then I works in upper case; another key between G and I disarms it', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/issue/ORB-1');
+    await screen.findByText(/ORB-1/);
+    const user = userEvent.setup();
+    await user.keyboard('gxi');
+    expect(currentLocation.pathname).toBe('/orbit/issue/ORB-1');
+    await user.keyboard('{Shift>}G{/Shift}{Shift>}I{/Shift}');
+    await waitFor(() => expect(currentLocation.pathname).toBe('/orbit/inbox'));
+  });
+
+  it('Shift+S offers Resubscribe, and says so when the row has no issue', async () => {
+    const { api } = inboxServer(
+      [row(1, { kind: 'project_update_due', issue: null, project: { id: 'p1', name: 'Apollo' } }), row(2)],
+      {
+        'GET /api/v1/orgs/:org/issues/:issue/subscription': () => ({
+          json: { state: 'subscribed', reasons: ['subscriber'] },
+        }),
+        'DELETE /api/v1/orgs/:org/issues/:issue/subscription': () => ({ status: 204 }),
+        'PUT /api/v1/orgs/:org/issues/:issue/subscription': () => ({
+          json: { state: 'subscribed', reasons: ['subscriber'] },
+        }),
+      },
+    );
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 2');
+    const user = userEvent.setup();
+    await user.keyboard('S'); // the first row is the project reminder... newest first
+    expect(await screen.findByText(/no issue to unsubscribe/)).toBeInTheDocument();
+    await user.keyboard('jS');
+    await user.click(await screen.findByRole('button', { name: 'Resubscribe' }));
+    await waitFor(() => expect(callsTo(api, 'PUT', '/issues/ORB-2/subscription')).toHaveLength(1));
+  });
+
+  it('asks the server for the Priority kinds and the search words, so unloaded pages are covered (LAUN-362)', async () => {
+    const { api } = inboxServer(mixed(), {
+      'GET /api/v1/orgs/:org/notifications': (r) =>
+        r.url.searchParams.get('q') === 'gem'
+          ? {
+              json: {
+                items: [row(9, { kind: 'assigned', issue: { ...mixed()[0]!.issue!, title: 'Hidden gem' } })],
+                nextCursor: null,
+              },
+            }
+          : { json: { items: mixed(), nextCursor: 'c1' } },
+    });
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 2');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Priority' }));
+    await waitFor(() =>
+      expect(
+        callsTo(api, 'GET', '/notifications').some(
+          (c) => c.url.searchParams.get('kinds') === 'assigned,mention',
+        ),
+      ).toBe(true),
+    );
+    await user.type(screen.getByRole('searchbox'), 'gem');
+    expect(await screen.findByText('Hidden gem')).toBeInTheDocument();
+    const last = callsTo(api, 'GET', '/notifications').at(-1)!;
+    expect(last.url.searchParams.get('q')).toBe('gem');
+    expect(last.url.searchParams.get('kinds')).toBe('assigned,mention');
+    // The line "Searching loaded notifications" is gone: the server looks at every page.
+    expect(screen.queryByText('Searching loaded notifications')).not.toBeInTheDocument();
+  });
+
+  it('searches the assignee and the priority word of the issue (LAUN-362)', async () => {
+    const issue = (n: number, priority: number, who: string | null) => ({
+      ...row(n).issue!,
+      priority,
+      assignee: who ? { id: `u-${who}`, username: who, name: who.toUpperCase() } : null,
+    });
+    inboxServer([
+      row(1, { issue: issue(1, 1, 'zed') }),
+      row(2, { issue: issue(2, 4, null) }),
+      row(3, { issue: issue(3, 2, 'yan') }),
+    ]);
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.type(screen.getByRole('searchbox'), 'zed');
+    expect(screen.getByText('Issue 1')).toBeInTheDocument();
+    expect(screen.queryByText('Issue 2')).not.toBeInTheDocument();
+    await user.clear(screen.getByRole('searchbox'));
+    await user.type(screen.getByRole('searchbox'), 'low');
+    expect(screen.getByText('Issue 2')).toBeInTheDocument();
+    expect(screen.queryByText('Issue 1')).not.toBeInTheDocument();
+  });
+
+  it('saves the display options on the server and follows the server copy (LAUN-362)', async () => {
+    let stored: unknown = undefined;
+    inboxServer(mixed(), {
+      'GET /api/v1/me/preferences': () => ({ json: { theme: 'linear', inboxPrefs: stored } }),
+      'PUT /api/v1/me/preferences': (r) => {
+        stored = (r.body as { inboxPrefs: unknown }).inboxPrefs;
+        return { json: { theme: 'linear', inboxPrefs: stored } };
+      },
+    });
+    const first = renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Priority' }));
+    await waitFor(() => expect(stored).toMatchObject({ scope: 'priority', groupBy: 'none', badge: 'count' }));
+    expect(stored).toHaveProperty('priorityKinds', ['assigned', 'mention']);
+    first.unmount();
+    // Another device: nothing in its storage, the server copy applies.
+    localStorage.clear();
+    resetInboxPrefsMemory();
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Priority' })).toHaveAttribute('aria-pressed', 'true'),
+    );
+    expect(screen.queryByText('Issue 1')).not.toBeInTheDocument();
+  });
+
+  it('sends the options kept on this device once, when the server has none (LAUN-362)', async () => {
+    const { api } = inboxServer(mixed());
+    localStorage.setItem(
+      'launchpad.inbox.v1:orbit:u1',
+      JSON.stringify({
+        scope: 'all',
+        priorityKinds: ['comment'],
+        unreadFirst: true,
+        groupBy: 'type',
+        badge: 'dot',
+      }),
+    );
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    await waitFor(() => expect(callsTo(api, 'PUT', '/me/preferences')).toHaveLength(1));
+    expect(callsTo(api, 'PUT', '/me/preferences')[0]!.body).toEqual({
+      inboxPrefs: {
+        scope: 'all',
+        priorityKinds: ['comment'],
+        unreadFirst: true,
+        groupBy: 'type',
+        badge: 'dot',
+      },
+    });
+  });
+
+  it('sends the words a moment after the last key, at most 8 words, and shows no error for a long search (LAUN-362)', async () => {
+    const { api } = inboxServer(mixed());
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 2');
+    const user = userEvent.setup();
+    await user.type(screen.getByRole('searchbox'), 'ab');
+    await waitFor(() =>
+      expect(callsTo(api, 'GET', '/notifications').some((c) => c.url.searchParams.get('q') === 'ab')).toBe(
+        true,
+      ),
+    );
+    // Typed in one go: the half-typed word was never sent.
+    expect(callsTo(api, 'GET', '/notifications').some((c) => c.url.searchParams.get('q') === 'a')).toBe(
+      false,
+    );
+    await user.clear(screen.getByRole('searchbox'));
+    await user.type(screen.getByRole('searchbox'), 'a b c d e f g h i j');
+    await waitFor(() =>
+      expect(callsTo(api, 'GET', '/notifications').at(-1)!.url.searchParams.get('q')).toBe('a b c d e f g h'),
+    );
+    expect(screen.queryByText(/Could not/)).not.toBeInTheDocument();
+  });
+
+  it('a read or archive change reaches the narrowed list at once and goes back when the server says no (LAUN-362)', async () => {
+    let fail = true;
+    inboxServer(mixed(), {
+      'PATCH /api/v1/orgs/:org/notifications/:id': async () => {
+        await new Promise((r) => setTimeout(r, 150));
+        return fail ? { status: 500, json: { error: 'x', code: 'internal' } } : { json: {} };
+      },
+    });
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Priority' }));
+    await waitFor(() => expect(screen.queryByText('Issue 1')).not.toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Mark as read: ORB-2' }));
+    // Before the PATCH answers, the narrowed list shows the row as read.
+    expect(screen.getByRole('button', { name: 'Mark as unread: ORB-2' })).toBeInTheDocument();
+    // The server said no: it goes back.
+    expect(await screen.findByRole('button', { name: 'Mark as read: ORB-2' })).toBeInTheDocument();
+    fail = false;
+    await user.click(screen.getByRole('button', { name: 'Archive: ORB-2' }));
+    await waitFor(() => expect(screen.queryByText('Issue 2')).not.toBeInTheDocument());
+  });
+
+  it('two quick display choices do not flip back while the first save is slow (LAUN-362)', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    let n = 0;
+    inboxServer(mixed(), {
+      'PUT /api/v1/me/preferences': async (r) => {
+        const body = r.body as { inboxPrefs: { scope: string } };
+        if (++n === 1) await gate;
+        return { json: { theme: 'linear', inboxPrefs: body.inboxPrefs } };
+      },
+    });
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Priority' }));
+    await user.click(screen.getByRole('button', { name: 'All activity' }));
+    release();
+    await waitFor(() => expect(n).toBe(2));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByRole('button', { name: 'All activity' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Issue 1')).toBeInTheDocument();
+  });
+
+  it('a failed save of the display options says so and keeps the choice on this device (LAUN-362)', async () => {
+    inboxServer(mixed(), {
+      'PUT /api/v1/me/preferences': () => ({ status: 500, json: { error: 'x', code: 'internal' } }),
+    });
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Priority' }));
+    expect(await screen.findByText(/Could not save the display options/)).toBeInTheDocument();
+    expect(
+      localStorage.getItem(Object.keys(localStorage).find((k) => k.startsWith('launchpad.inbox.v1:'))!),
+    ).toContain('"scope":"priority"');
+  });
+
+  it('a choice made before the server copy loads builds on that copy (LAUN-362)', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const puts: unknown[] = [];
+    inboxServer(mixed(), {
+      'GET /api/v1/me/preferences': async () => {
+        await gate;
+        return {
+          json: {
+            theme: 'linear',
+            inboxPrefs: {
+              scope: 'all',
+              priorityKinds: ['comment'],
+              unreadFirst: true,
+              groupBy: 'type',
+              badge: 'dot',
+            },
+          },
+        };
+      },
+      'PUT /api/v1/me/preferences': (r) => {
+        puts.push((r.body as { inboxPrefs: unknown }).inboxPrefs);
+        return { json: { theme: 'linear', ...(r.body as object) } };
+      },
+    });
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Priority' }));
+    expect(puts).toHaveLength(0); // held: the server copy is not here yet
+    release();
+    await waitFor(() => expect(puts).toHaveLength(1));
+    expect(puts[0]).toEqual({
+      scope: 'priority',
+      priorityKinds: ['comment'],
+      unreadFirst: true,
+      groupBy: 'type',
+      badge: 'dot',
+    });
+  });
+
+  it('the Priority scope with no kinds says No kinds selected', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Priority' }));
+    await user.click(screen.getByRole('button', { name: 'Display' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Assignment' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Mention' }));
+    expect(await screen.findByText('No kinds selected')).toBeInTheDocument();
+  });
+
+  it('the Display panel closes on Esc with focus on the button, and on an outside press', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 2');
+    const user = userEvent.setup();
+    const btn = screen.getByRole('button', { name: 'Display' });
+    await user.click(btn);
+    expect(btn).toHaveAttribute('aria-expanded', 'true');
+    btn.focus();
+    await user.keyboard('{Escape}');
+    expect(btn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(btn);
+    await user.click(screen.getByRole('heading', { name: 'Inbox' }));
+    expect(btn).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('a blocked store: the choice still applies for the page', async () => {
+    inboxServer(mixed());
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('blocked');
+    });
+    renderApp('/orbit/inbox?filter=all');
+    await screen.findByText('Issue 3');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Priority' }));
+    expect(screen.queryByText('Issue 1')).not.toBeInTheDocument();
+  });
+
+  it('the controls have names for screen readers', async () => {
+    inboxServer(mixed());
+    renderApp('/orbit/inbox');
+    await screen.findByText('Issue 2');
+    expect(screen.getByRole('group', { name: 'Scope' })).toBeInTheDocument();
+    const btn = screen.getByRole('button', { name: 'Display' });
+    expect(btn).toHaveAttribute('aria-expanded', 'false');
+    await userEvent.setup().click(btn);
+    expect(btn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('group', { name: 'Display options' })).toBeInTheDocument();
+  });
 });

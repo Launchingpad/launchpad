@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"devops/internal/tracker"
 )
 
@@ -64,6 +66,89 @@ func TestDeleteProject(t *testing.T) {
 		t.Fatal("payload holds detachedIssues")
 	}
 	// The event is the LAST of the transaction: nothing newer in the feed.
+	if n := e.countRows(`SELECT count(*) FROM events WHERE seq > (SELECT seq FROM events WHERE type = 'project.deleted')`); n != 0 {
+		t.Fatal("project.deleted is not the last event")
+	}
+}
+
+// LAUN-414: a project delete clears project_id and milestone_id on its issues, so each issue gets
+// version + 1 and a fresh updated_at; an issue of another project is untouched.
+func TestDeleteProject_BumpsIssueVersion(t *testing.T) {
+	e := newEnv(t)
+	p := e.createProject(e.chen, map[string]any{"name": "Doomed", "teams": []string{"ORB"}})
+	keep := e.createProject(e.chen, map[string]any{"name": "Keeper", "teams": []string{"ORB"}})
+	var ms tracker.Milestone
+	e.must(201, e.do("POST", O+"/milestones", e.chen, map[string]any{"projectId": p.ID, "name": "m1"})).json(t, &ms)
+	a := e.createIssue(e.chen, map[string]any{"title": "a", "projectId": p.ID, "milestoneId": ms.ID})
+	b := e.createIssue(e.chen, map[string]any{"title": "b", "projectId": p.ID})
+	o := e.createIssue(e.chen, map[string]any{"title": "o", "projectId": keep.ID})
+	// An archived issue is detached and bumped too, whoever deletes.
+	arch := e.createIssue(e.chen, map[string]any{"title": "arch", "projectId": p.ID})
+	e.exec(`UPDATE issues SET archived_at = now() WHERE id = $1`, arch.ID)
+	e.exec(`UPDATE issues SET updated_at = now() - interval '1 day' WHERE id = ANY($1)`, []uuid.UUID{a.ID, b.ID, o.ID, arch.ID})
+	ver := func(id uuid.UUID) int {
+		var v int
+		if err := e.pool.QueryRow(context.Background(), `SELECT version FROM issues WHERE id = $1`, id).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	vA, vB, vO, vArch := ver(a.ID), ver(b.ID), ver(o.ID), ver(arch.ID)
+	e.must(204, e.do("DELETE", O+"/projects/"+p.ID.String(), e.chen, nil))
+	for _, c := range []struct {
+		id uuid.UUID
+		v  int
+	}{{a.ID, vA}, {b.ID, vB}, {arch.ID, vArch}} {
+		if n := e.countRows(`SELECT count(*) FROM issues WHERE id = $1 AND project_id IS NULL AND milestone_id IS NULL AND version = $2 AND updated_at > now() - interval '1 hour'`, c.id, c.v+1); n != 1 {
+			t.Fatal("the detached issue got no version bump and fresh updated_at")
+		}
+	}
+	if n := e.countRows(`SELECT count(*) FROM issues WHERE id = $1 AND project_id = $2 AND version = $3 AND updated_at < now() - interval '1 hour'`, o.ID, keep.ID, vO); n != 1 {
+		t.Fatal("an issue of another project changed")
+	}
+	if e.eventCount("project.deleted") != 1 {
+		t.Fatal("want exactly one project.deleted")
+	}
+	if n := e.countRows(`SELECT count(*) FROM events WHERE seq > (SELECT seq FROM events WHERE type = 'project.deleted')`); n != 0 {
+		t.Fatal("project.deleted is not the last event")
+	}
+}
+
+// LAUN-419: a project delete clears project_id on its documents, so each gets version + 1 and a
+// fresh updated_at; a document of another project is untouched; documents_one_parent still holds.
+func TestDeleteProject_BumpsDocumentVersion(t *testing.T) {
+	e := newEnv(t)
+	p := e.createProject(e.chen, map[string]any{"name": "Doomed", "teams": []string{"ORB"}})
+	keep := e.createProject(e.chen, map[string]any{"name": "Keeper", "teams": []string{"ORB"}})
+	mk := func(proj uuid.UUID) uuid.UUID {
+		var d struct {
+			ID uuid.UUID `json:"id"`
+		}
+		e.must(201, e.do("POST", O+"/documents", e.chen, map[string]any{"title": "d", "projectId": proj})).json(t, &d)
+		return d.ID
+	}
+	a, b, o := mk(p.ID), mk(p.ID), mk(keep.ID)
+	e.exec(`UPDATE documents SET updated_at = now() - interval '1 day' WHERE id = ANY($1)`, []uuid.UUID{a, b, o})
+	ver := func(id uuid.UUID) int {
+		var v int
+		if err := e.pool.QueryRow(context.Background(), `SELECT version FROM documents WHERE id = $1`, id).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	vA, vB, vO := ver(a), ver(b), ver(o)
+	e.must(204, e.do("DELETE", O+"/projects/"+p.ID.String(), e.chen, nil))
+	for _, c := range []struct {
+		id uuid.UUID
+		v  int
+	}{{a, vA}, {b, vB}} {
+		if n := e.countRows(`SELECT count(*) FROM documents WHERE id = $1 AND project_id IS NULL AND version = $2 AND updated_at > now() - interval '1 hour'`, c.id, c.v+1); n != 1 {
+			t.Fatal("the detached document got no version bump and fresh updated_at")
+		}
+	}
+	if n := e.countRows(`SELECT count(*) FROM documents WHERE id = $1 AND project_id = $2 AND version = $3 AND updated_at < now() - interval '1 hour'`, o, keep.ID, vO); n != 1 {
+		t.Fatal("a document of another project changed")
+	}
 	if n := e.countRows(`SELECT count(*) FROM events WHERE seq > (SELECT seq FROM events WHERE type = 'project.deleted')`); n != 0 {
 		t.Fatal("project.deleted is not the last event")
 	}

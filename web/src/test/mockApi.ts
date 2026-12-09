@@ -1,5 +1,14 @@
 import { vi } from 'vitest';
-import type { Issue, Comment, Team, WorkflowState, Label, Member, ProjectStatus } from '../api/types';
+import type {
+  Issue,
+  Comment,
+  Team,
+  WorkflowState,
+  Label,
+  Member,
+  ProjectStatus,
+  Project,
+} from '../api/types';
 
 export interface MockRequest {
   url: URL;
@@ -95,7 +104,21 @@ export const team: Team = {
   cycleStartTime: '00:00',
   cycleTimezone: 'Europe/London',
   cycleRollover: true,
+  cycleMeasure: 'issues',
+  defaultEstimate: null,
+  cycleLateHours: 0,
+  cycleWeekendDays: [0, 6],
+  autoCloseParent: false,
+  autoCloseChildren: false,
+  cycleCooldownDays: 0,
+  cycleUpcomingCount: 1,
+  cycleAutoAdd: false,
+  autoCloseDays: null,
+  autoArchiveMonths: null,
+  triageEnabled: true,
+  triageRequirePriority: false,
   productIds: [],
+  oldIdentifierCount: 0,
   createdAt: '2026-01-01T00:00:00Z',
   updatedAt: '2026-01-01T00:00:00Z',
 };
@@ -215,6 +238,7 @@ export function makeIssue(n: number, over: Partial<Issue> = {}): Issue {
     team: { id: 'team1', key: 'ORB', name: 'Orbit' },
     state: { id: st.id, name: st.name, type: st.type, color: st.color },
     assignee: null,
+    delegate: null,
     creator: { id: 'u1', username: 'chen', name: 'Chen' },
     labels: [],
     parent: null,
@@ -223,6 +247,7 @@ export function makeIssue(n: number, over: Partial<Issue> = {}): Issue {
     cycleId: null,
     dueDate: null,
     sortOrder: n * 1024,
+    sourceComment: null,
     gitBranchName: `chen/orb-${n}-issue`,
     version: 1,
     createdAt: '2026-10-01T00:00:00Z',
@@ -246,6 +271,7 @@ export function makeComment(id: string, over: Partial<Comment> = {}): Comment {
     createdAt: '2026-10-02T00:00:00Z',
     updatedAt: '2026-10-02T00:00:00Z',
     editedAt: null,
+    reactions: [],
     ...over,
   };
 }
@@ -253,7 +279,13 @@ export function makeComment(id: string, over: Partial<Comment> = {}): Comment {
 const page = <T>(items: T[]) => ({ items, nextCursor: null });
 
 /** The reference-data routes every screen needs, for one org. */
-export function baseRoutes(issues: Issue[] = []): Record<string, Handler> {
+export function baseRoutes(
+  issues: Issue[] = [],
+  savedDrafts: { id: string }[] = [],
+  savedCommentDrafts: { issue: string }[] = [],
+): Record<string, Handler> {
+  const drafts = new Map<string, Record<string, unknown>>(savedDrafts.map((d) => [d.id, d]));
+  const commentDrafts = new Map<string, Record<string, unknown>>(savedCommentDrafts.map((d) => [d.issue, d]));
   return {
     'GET /api/v1/me': () => ({ json: ME }),
     'GET /api/v1/auth/session': () => ({
@@ -274,8 +306,57 @@ export function baseRoutes(issues: Issue[] = []): Record<string, Handler> {
         { id: 'o1', slug: 'orbit', name: 'Orbit', role: 'admin', createdAt: '2026-01-01T00:00:00Z' },
       ]),
     }),
+    'GET /api/v1/orgs/:org/triage/counts': () => ({ json: { items: [] } }), // LAUN-281: the sidebar badge
     'GET /api/v1/orgs/:org/me/views': () => ({ json: { items: [] } }),
+    'GET /api/v1/orgs/:org/me/search-recents': () => ({ json: { queries: [], issues: [] } }),
+    'POST /api/v1/orgs/:org/me/search-recents': () => ({ status: 204 }),
+    // LAUN-266: the server's saved drafts, in memory (a save stores and stamps it, a delete removes it).
+    'GET /api/v1/orgs/:org/me/drafts': () => ({ json: { items: [...drafts.values()].reverse() } }),
+    'PUT /api/v1/orgs/:org/me/drafts/:draft': (r) => {
+      const d = {
+        id: r.params.draft!,
+        team: null,
+        status: null,
+        assignee: null,
+        dueDate: null,
+        estimate: null,
+        priority: 0,
+        labels: [],
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: new Date(Date.now() + drafts.size).toISOString(),
+        ...(r.body as object),
+      };
+      drafts.set(d.id, d as never);
+      return { json: d };
+    },
+    'DELETE /api/v1/orgs/:org/me/drafts/:draft': (r) => {
+      drafts.delete(r.params.draft!);
+      return { status: 204 };
+    },
+    // LAUN-351: the server's saved comment drafts, one per issue, in memory.
+    'GET /api/v1/orgs/:org/me/comment-drafts': () => ({
+      json: { items: [...commentDrafts.values()].reverse() },
+    }),
+    'PUT /api/v1/orgs/:org/me/comment-drafts/:issue': (r) => {
+      const d = {
+        issue: r.params.issue!,
+        issueId: '00000000-0000-4000-8000-0000000000ff',
+        issueTitle: 'Issue',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: new Date(Date.now() + commentDrafts.size).toISOString(),
+        ...(r.body as object),
+      };
+      commentDrafts.set(d.issue, d as never);
+      return { json: d };
+    },
+    'DELETE /api/v1/orgs/:org/me/comment-drafts/:issue': (r) => {
+      commentDrafts.delete(r.params.issue!);
+      return { status: 204 };
+    },
+    'GET /api/v1/orgs/:org/me/favorites': () => ({ json: { limit: 50, items: [] } }),
+    'GET /api/v1/orgs/:org/views': () => ({ json: { items: [] } }), // LAUN-253: the sidebar lists saved views
     'GET /api/v1/me/preferences': () => ({ json: { theme: 'linear' } }),
+    'PUT /api/v1/me/preferences': (r) => ({ json: { theme: 'linear', ...(r.body as object) } }),
     'GET /api/v1/orgs/:org/teams': () => ({ json: page([team]) }),
     'GET /api/v1/orgs/:org/teams/:team/states': () => ({ json: page(states) }),
     'GET /api/v1/orgs/:org/labels': () => ({ json: page(labels) }),
@@ -288,6 +369,7 @@ export function baseRoutes(issues: Issue[] = []): Record<string, Handler> {
     },
     'GET /api/v1/orgs/:org/issues/:issue/comments': () => ({ json: page([]) }),
     'GET /api/v1/orgs/:org/issues/:issue/activity': () => ({ json: page([]) }),
+    'GET /api/v1/orgs/:org/documents': () => ({ json: page([]) }), // LAUN-381: the issue page lists its documents
   };
 }
 
@@ -297,6 +379,37 @@ export function projectOf<T extends { state: ProjectStatus['kind'] }>(
 ): T & {
   status: ReturnType<typeof statusRef>;
   updateSchedule: { frequency: 'none'; weekday: number; hour: number };
+  priority: number | null;
+  priorityLabel: Project['priorityLabel'];
+  dependencies: { blocks: number; blockedBy: number; violated: number };
+  updateOverdue: boolean;
 } {
-  return { status: statusRef(p.state), updateSchedule: { frequency: 'none', weekday: 5, hour: 9 }, ...p };
+  return {
+    status: statusRef(p.state),
+    updateSchedule: { frequency: 'none', weekday: 5, hour: 9 },
+    priority: null,
+    priorityLabel: 'No priority',
+    dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
+    updateOverdue: false,
+    ...p,
+  } as ReturnType<typeof projectOf<T>>;
+}
+
+/** LAUN-371: a GET /search hit for an issue fixture (a title match: no snippet). */
+export function searchHit(i: Issue, snippet: { text: string; match: boolean }[] = []) {
+  return {
+    type: 'issue' as const,
+    id: i.id,
+    identifier: i.identifier,
+    slug: null,
+    title: i.title,
+    state: i.state.name,
+    stateType: i.state.type,
+    teamKey: i.team.key,
+    archived: false,
+    matchedIn: snippet.length ? ('description' as const) : ('title' as const),
+    snippet,
+    createdAt: i.createdAt,
+    updatedAt: i.updatedAt,
+  };
 }

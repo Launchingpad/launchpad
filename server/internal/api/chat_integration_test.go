@@ -516,6 +516,73 @@ func TestChat_Fluxer(t *testing.T) {
 	}
 }
 
+// Microsoft Teams (LAUN-317): accepted on the documented hosts only, posts the
+// Adaptive Card, the URL is never returned, the kind never changes.
+func TestChat_Teams(t *testing.T) {
+	e, f := newChatEnv(t, true)
+	hook := "https://prod-12.westus.logic.azure.com:443/workflows/0123abcd/triggers/manual/paths/invoke?api-version=2016-06-01&sig=" + slackSecret
+	for name, u := range map[string]string{
+		"other host": "https://chat.example.com/workflows/a/b", "private": "https://10.0.0.5/workflows/a/b",
+		"path": "https://prod-1.westus.logic.azure.com/hooks/a", "http": "http://prod-1.westus.logic.azure.com/workflows/a/b",
+	} {
+		r := e.do("POST", chatPath, e.chen, map[string]any{"name": "T-" + name, "teamId": e.chatTeam(), "kind": "teams", "webhookUrl": u})
+		expectCode(t, r, 400, "validation_failed")
+		if strings.Contains(string(r.body), u) {
+			t.Errorf("%s: the error repeats the URL", name)
+		}
+	}
+	r := e.do("POST", chatPath, e.chen, map[string]any{"name": "Teams", "teamId": e.chatTeam(), "kind": "teams", "webhookUrl": hook})
+	if r.status != 201 {
+		t.Fatalf("create = %d %s", r.status, r.body)
+	}
+	var v notify.ChatView
+	r.json(t, &v)
+	if v.Kind != "teams" || v.Host != "prod-12.westus.logic.azure.com" || strings.Contains(string(r.body), slackSecret) {
+		t.Fatalf("view %+v / %s", v, r.body)
+	}
+	expectCode(t, e.do("PATCH", chatPath+"/"+v.ID.String(), e.chen, map[string]any{"webhookUrl": "https://chat.example.com/hooks/a"}), 400, "validation_failed")
+	if g := e.do("GET", chatPath+"/"+v.ID.String(), e.chen, nil); strings.Contains(string(g.body), slackSecret) {
+		t.Fatalf("GET returns the URL: %s", g.body)
+	}
+	e.must(200, e.do("POST", chatPath+"/"+v.ID.String()+"/test", e.chen, nil))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.bodies) != 1 || !strings.Contains(f.bodies[0], `"type":"AdaptiveCard"`) || !strings.Contains(f.bodies[0], "Launchpad test message.") {
+		t.Fatalf("teams body: %v", f.bodies)
+	}
+	if f.hits[0] != "/workflows/0123abcd/triggers/manual/paths/invoke" {
+		t.Fatalf("path %v", f.hits)
+	}
+	if l := e.logs.String(); strings.Contains(l, slackSecret) {
+		t.Errorf("log holds the webhook")
+	}
+}
+
+// A Teams service of another org is 404 for every verb.
+func TestChat_TeamsCrossOrg(t *testing.T) {
+	e, f := newChatEnv(t, true)
+	chen := e.user("chen")
+	acmeID := e.newOrg("acme", "ACM")
+	e.addMember(acmeID, chen.ID, "admin")
+	both, _ := e.newToken(chen.ID, tokenOpts{})
+	var av notify.ChatView
+	e.must(201, e.do("POST", "/api/v1/orgs/acme/chat-services", both, map[string]any{"name": "Acme", "teamId": e.teamOfOrg(acmeID), "kind": "teams",
+		"webhookUrl": "https://prod-1.westus.logic.azure.com/workflows/9/triggers/manual?sig=ACMEONLYTOKEN"})).json(t, &av)
+	if l := e.chatList(both); len(l.Items) != 0 {
+		t.Fatalf("leak %+v", l)
+	}
+	for _, m := range []string{"GET", "PATCH", "POST"} {
+		p := chatPath + "/" + av.ID.String()
+		if m == "POST" {
+			p += "/test"
+		}
+		expectCode(t, e.do(m, p, both, map[string]any{"name": "x"}), 404, "not_found")
+	}
+	if f.count() != 0 {
+		t.Fatal("a cross-org message was posted")
+	}
+}
+
 // A Fluxer service of another org is 404 for every verb.
 func TestChat_FluxerCrossOrg(t *testing.T) {
 	e, f := newChatEnv(t, true)
@@ -595,5 +662,87 @@ func TestChat_ServiceTeamAndTeamDelete(t *testing.T) {
 	// The events carry the team id and nothing secret.
 	if n := e.countEvents("chat_service.updated"); n == 0 {
 		t.Fatal("no chat_service.updated event")
+	}
+}
+
+// LAUN-210 (decisions-T50): the hourly cap of a service. Absent on create is 60;
+// null is no cap; 1 to 10000 is a value; anything else is 400. A PATCH keeps,
+// sets or clears it. Another org's service is 404 for a cap change; the URL
+// never appears and the event holds no cap value.
+func TestChat_HourlyCap(t *testing.T) {
+	e, _ := newChatEnv(t, true)
+	mk := func(extra map[string]any, name string) resp {
+		b := map[string]any{"name": name, "teamId": e.chatTeam(), "kind": "slack", "webhookUrl": slackHook}
+		for k, v := range extra {
+			b[k] = v
+		}
+		return e.do("POST", chatPath, e.chen, b)
+	}
+	capOf := func(r resp) *int32 {
+		t.Helper()
+		var v notify.ChatView
+		r.json(t, &v)
+		return v.HourlyCap
+	}
+	d := capOf(e.must(201, mk(nil, "Default")))
+	if d == nil || *d != notify.ChatDefaultHourlyCap {
+		t.Fatalf("default cap = %v, want 60", d)
+	}
+	if c := capOf(e.must(201, mk(map[string]any{"hourlyCap": nil}, "Open"))); c != nil {
+		t.Fatalf("null cap = %v, want no cap", *c)
+	}
+	if c := capOf(e.must(201, mk(map[string]any{"hourlyCap": 10000}, "Max"))); c == nil || *c != 10000 {
+		t.Fatalf("cap = %v", c)
+	}
+	for i, bad := range []any{0, -1, 10001, 1000000} {
+		expectCode(t, mk(map[string]any{"hourlyCap": bad}, fmt.Sprintf("Bad%d", i)), 400, "validation_failed")
+	}
+	for i, bad := range []any{"60", 1.5, true} {
+		expectCode(t, mk(map[string]any{"hourlyCap": bad}, fmt.Sprintf("Type%d", i)), 400, "bad_request")
+	}
+	l := e.chatList(e.chen)
+	if len(l.Items) != 3 {
+		t.Fatalf("a refused POST stored a service: %d", len(l.Items))
+	}
+	one := chatPath + "/" + l.Items[0].ID.String()
+	// Absent keeps; a number sets; null clears; the list shows it.
+	if c := capOf(e.must(200, e.do("PATCH", one, e.chen, map[string]any{"name": "Renamed"}))); c == nil || *c != 60 {
+		t.Fatalf("absent changed the cap: %v", c)
+	}
+	if c := capOf(e.must(200, e.do("PATCH", one, e.chen, map[string]any{"hourlyCap": 5}))); c == nil || *c != 5 {
+		t.Fatalf("set: %v", c)
+	}
+	expectCode(t, e.do("PATCH", one, e.chen, map[string]any{"hourlyCap": 0}), 400, "validation_failed")
+	expectCode(t, e.do("PATCH", one, e.chen, map[string]any{"hourlyCap": 10001}), 400, "validation_failed")
+	if c := capOf(e.must(200, e.do("GET", one, e.chen, nil))); c == nil || *c != 5 {
+		t.Fatalf("a refused PATCH changed the cap: %v", c)
+	}
+	r := e.must(200, e.do("PATCH", one, e.chen, map[string]any{"hourlyCap": nil}))
+	if c := capOf(r); c != nil || !strings.Contains(string(r.body), `"hourlyCap":null`) {
+		t.Fatalf("clear: %v %s", c, r.body)
+	}
+	if strings.Contains(string(r.body), slackSecret) || strings.Contains(string(r.body), "/services/") {
+		t.Fatalf("the response holds the URL: %s", r.body)
+	}
+	// The events never carry the cap (nor the URL).
+	var leaked int
+	if err := e.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM events WHERE type = 'chat_service.updated' AND (payload::text ILIKE '%cap%' OR payload::text LIKE '%'||$1||'%')`, slackSecret).Scan(&leaked); err != nil || leaked != 0 {
+		t.Fatalf("event payload leaked: %d %v", leaked, err)
+	}
+	// Another org's service: 404, and its cap stays.
+	acmeID := e.newOrg("acme", "ACM")
+	e.addMember(acmeID, e.user("chen").ID, "admin")
+	both, _ := e.newToken(e.user("chen").ID, tokenOpts{})
+	var av notify.ChatView
+	e.must(201, e.do("POST", "/api/v1/orgs/acme/chat-services", both, map[string]any{"name": "Acme", "teamId": e.teamOfOrg(acmeID), "kind": "slack", "webhookUrl": slackHook})).json(t, &av)
+	expectCode(t, e.do("PATCH", chatPath+"/"+av.ID.String(), both, map[string]any{"hourlyCap": 7}), 404, "not_found")
+	var stored *int32
+	if err := e.pool.QueryRow(context.Background(), `SELECT hourly_cap FROM chat_services WHERE id = $1`, av.ID).Scan(&stored); err != nil || stored == nil || *stored != 60 {
+		t.Fatalf("acme cap = %v (%v)", stored, err)
+	}
+	// The database refuses a value out of range.
+	if _, err := e.pool.Exec(context.Background(), `UPDATE chat_services SET hourly_cap = 0 WHERE id = $1`, av.ID); err == nil {
+		t.Error("the CHECK accepted 0")
 	}
 }

@@ -12,7 +12,7 @@ import (
 )
 
 const getViewPreference = `-- name: GetViewPreference :one
-SELECT place, view, sort, hide_empty, hidden_columns, group_by, changed_at FROM user_view_preferences
+SELECT place, view, sort, hide_empty, hidden_columns, group_by, display, changed_at FROM user_view_preferences
 WHERE org_id = $1 AND user_id = $2 AND place = $3
 `
 
@@ -29,6 +29,7 @@ type GetViewPreferenceRow struct {
 	HideEmpty     bool
 	HiddenColumns []string
 	GroupBy       string
+	Display       []byte
 	ChangedAt     int64
 }
 
@@ -43,6 +44,7 @@ func (q *Queries) GetViewPreference(ctx context.Context, arg GetViewPreferencePa
 		&i.HideEmpty,
 		&i.HiddenColumns,
 		&i.GroupBy,
+		&i.Display,
 		&i.ChangedAt,
 	)
 	return i, err
@@ -50,7 +52,7 @@ func (q *Queries) GetViewPreference(ctx context.Context, arg GetViewPreferencePa
 
 const listViewPreferences = `-- name: ListViewPreferences :many
 
-SELECT place, view, sort, hide_empty, hidden_columns, group_by, changed_at FROM user_view_preferences
+SELECT place, view, sort, hide_empty, hidden_columns, group_by, display, changed_at FROM user_view_preferences
 WHERE org_id = $1 AND user_id = $2 ORDER BY place
 `
 
@@ -66,6 +68,7 @@ type ListViewPreferencesRow struct {
 	HideEmpty     bool
 	HiddenColumns []string
 	GroupBy       string
+	Display       []byte
 	ChangedAt     int64
 }
 
@@ -87,6 +90,7 @@ func (q *Queries) ListViewPreferences(ctx context.Context, arg ListViewPreferenc
 			&i.HideEmpty,
 			&i.HiddenColumns,
 			&i.GroupBy,
+			&i.Display,
 			&i.ChangedAt,
 		); err != nil {
 			return nil, err
@@ -122,13 +126,13 @@ func (q *Queries) TrimViewPreferences(ctx context.Context, arg TrimViewPreferenc
 }
 
 const upsertViewPreference = `-- name: UpsertViewPreference :one
-INSERT INTO user_view_preferences (org_id, user_id, place, view, sort, hide_empty, hidden_columns, group_by, changed_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+INSERT INTO user_view_preferences (org_id, user_id, place, view, sort, hide_empty, hidden_columns, group_by, display, changed_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 ON CONFLICT (org_id, user_id, place) DO UPDATE
 SET view = EXCLUDED.view, sort = EXCLUDED.sort, hide_empty = EXCLUDED.hide_empty,
-    hidden_columns = EXCLUDED.hidden_columns, group_by = EXCLUDED.group_by, changed_at = EXCLUDED.changed_at
+    hidden_columns = EXCLUDED.hidden_columns, group_by = EXCLUDED.group_by, display = COALESCE(EXCLUDED.display, user_view_preferences.display), changed_at = EXCLUDED.changed_at
 WHERE EXCLUDED.changed_at > user_view_preferences.changed_at
-RETURNING place, view, sort, hide_empty, hidden_columns, group_by, changed_at
+RETURNING place, view, sort, hide_empty, hidden_columns, group_by, display, changed_at
 `
 
 type UpsertViewPreferenceParams struct {
@@ -140,6 +144,7 @@ type UpsertViewPreferenceParams struct {
 	HideEmpty     bool
 	HiddenColumns []string
 	GroupBy       string
+	Display       []byte
 	ChangedAt     int64
 }
 
@@ -150,11 +155,13 @@ type UpsertViewPreferenceRow struct {
 	HideEmpty     bool
 	HiddenColumns []string
 	GroupBy       string
+	Display       []byte
 	ChangedAt     int64
 }
 
 // scope: own
-// A write that is not strictly newer than the stored one returns no row.
+// A write that is not strictly newer than the stored one returns no row. A NULL display (an older client)
+// keeps the stored display; '{}' is a real write of the defaults.
 func (q *Queries) UpsertViewPreference(ctx context.Context, arg UpsertViewPreferenceParams) (UpsertViewPreferenceRow, error) {
 	row := q.db.QueryRow(ctx, upsertViewPreference,
 		arg.OrgID,
@@ -165,6 +172,7 @@ func (q *Queries) UpsertViewPreference(ctx context.Context, arg UpsertViewPrefer
 		arg.HideEmpty,
 		arg.HiddenColumns,
 		arg.GroupBy,
+		arg.Display,
 		arg.ChangedAt,
 	)
 	var i UpsertViewPreferenceRow
@@ -175,6 +183,7 @@ func (q *Queries) UpsertViewPreference(ctx context.Context, arg UpsertViewPrefer
 		&i.HideEmpty,
 		&i.HiddenColumns,
 		&i.GroupBy,
+		&i.Display,
 		&i.ChangedAt,
 	)
 	return i, err

@@ -191,7 +191,7 @@ func TestBitbucketHosts_TokenMode(t *testing.T) {
 	for _, cloud := range []bool{true, false} {
 		name, key, path, repoID, openEv := "datacenter", bbDCKey, bbDCPath, "PROJ/example-app#4242", bitbucket.EventDCOpened
 		wantEvents := []string{"pr:opened", "pr:from_ref_updated", "pr:modified", "pr:merged", "pr:declined",
-			"pr:reviewer:approved", "pr:reviewer:unapproved", "pr:reviewer:needs_work", "repo:build_status"}
+			"pr:reviewer:approved", "pr:reviewer:unapproved", "pr:reviewer:needs_work", "pr:reviewer:updated", "repo:build_status"}
 		fx := "dc_pr_opened.json"
 		if cloud {
 			name, key, path, repoID, openEv = "cloud", bbCloudKey, bbCloudPath, bbCloudKey, bitbucket.EventCloudCreated
@@ -244,7 +244,10 @@ func TestBitbucketHosts_TokenMode(t *testing.T) {
 			b := g.bb()
 			is := g.createIssue(g.chen, map[string]any{"title": "live"})
 			g.setState(is.Identifier, "Todo")
-			r := b.result(b.hook("orbit", secret, openEv, uuid.NewString(), bbFixture(t, fx, bbNaming(is.Identifier, ""))), http.StatusOK)
+			body := bbFixture(t, fx, bbNaming(is.Identifier, ""))
+			// The URL is on the connection's host (LAUN-243): here the test server.
+			body = []byte(strings.ReplaceAll(string(body), "https://bitbucket.org", h.Srv.URL))
+			r := b.result(b.hook("orbit", secret, openEv, uuid.NewString(), body), http.StatusOK)
 			if len(r.Linked) != 1 || len(r.Moved) != 1 {
 				t.Fatalf("live event = %+v", r)
 			}

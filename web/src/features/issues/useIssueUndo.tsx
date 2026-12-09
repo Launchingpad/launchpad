@@ -2,12 +2,20 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { onlineManager, useQueryClient } from '@tanstack/react-query';
 import { client, unwrap } from '../../api/client';
 import { useOrgSlug } from '../../api/org';
-import { findIssueInCaches, useAllStates, useMembers, useUpdateIssue, waitBounded } from '../../api/queries';
+import {
+  findIssueInCaches,
+  useAllStates,
+  useMembers,
+  useMyPrefs,
+  useUpdateIssue,
+  waitBounded,
+} from '../../api/queries';
 import { ApiError, errorMessage, isConflict } from '../../api/errors';
 import type { Issue } from '../../api/types';
 import { isTypingTarget, modalOpen } from '../../lib/hotkeys';
 import { isApple } from '../../lib/platform';
 import { priorityLabel } from '../../lib/priority';
+import { personName } from '../../lib/prefs';
 import { useToast } from '../../ui/Toast';
 import { useUi } from '../shell/ui-context';
 import type { WriteRecorder } from './actions';
@@ -154,8 +162,9 @@ export function useIssueUndo({
   // the cached issue can hold a rank that is no longer true. A change records this rank as its "before" when
   // it is at least as new as the issue the page showed (same or higher version).
   const ranks = useRef<Ranks>(new Map());
-  const live = useRef({ enabled, states, members: members.data ?? [], words: WORDS[view] });
-  live.current = { enabled, states, members: members.data ?? [], words: WORDS[view] };
+  const nameDisplay = useMyPrefs().nameDisplay;
+  const live = useRef({ enabled, states, members: members.data ?? [], words: WORDS[view], nameDisplay });
+  live.current = { enabled, states, members: members.data ?? [], words: WORDS[view], nameDisplay };
 
   useEffect(() => {
     stacks.current = emptyStacks();
@@ -237,7 +246,10 @@ export function useIssueUndo({
   const names = useMemo(
     () => ({
       priority: priorityLabel,
-      member: (u: string) => live.current.members.find((m) => m.username === u)?.name ?? u,
+      member: (u: string) => {
+        const m = live.current.members.find((x) => x.username === u);
+        return (m && personName(m, live.current.nameDisplay)) || u;
+      },
       get place() {
         return live.current.words.place;
       },

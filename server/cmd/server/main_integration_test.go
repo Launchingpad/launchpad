@@ -16,6 +16,7 @@ import (
 	"devops/internal/dbq"
 	"devops/internal/events"
 	"devops/internal/idempotency"
+	"devops/internal/setup"
 	"devops/internal/testdb"
 	"devops/internal/tracker"
 )
@@ -157,5 +158,133 @@ func TestMintToken_Rules(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "expires never") {
 		t.Fatalf("stderr %q", stderr.String())
+	}
+}
+
+// TestCLIActionsAreAudited: mint-token and grant-platform-admin write one row
+// each, with no actor and via "cli" (LAUN-373, decisions-T126 #2). The row
+// holds no name and no secret; a repeated grant writes nothing.
+func TestCLIActionsAreAudited(t *testing.T) {
+	pool, _ := testdb.New(t)
+	testdb.Fixture(t, pool)
+	ctx := context.Background()
+	var stdout, stderr bytes.Buffer
+	if rc := mintToken(ctx, pool, mintArgs("orbit", "claude", "mcp", []string{"read"}, new(30)), &stdout, &stderr); rc != 0 {
+		t.Fatalf("mint exit %d: %s", rc, stderr.String())
+	}
+	secret := strings.TrimSpace(stdout.String())
+	var n int
+	var actor *string
+	var via, subject string
+	var detail *string
+	if err := pool.QueryRow(ctx, `SELECT count(*), max(actor_id::text), max(via), max(subject_type) FROM audit_log WHERE action = 'token.created'`).
+		Scan(&n, &actor, &via, &subject); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || actor != nil || via != "cli" || subject != "token" {
+		t.Fatalf("token.created rows %d actor %v via %q subject %q", n, actor, via, subject)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE position($1 in coalesce(detail,'')) > 0`, secret).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("the secret is in the log: %d %v", n, err)
+	}
+	for i := 0; i < 2; i++ { // the second grant changes nothing
+		if _, err := setup.GrantPlatformAdmin(ctx, pool, "chen"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*), max(actor_id::text), max(via), max(detail) FROM audit_log WHERE action = 'platform_admin.added' AND org_id IS NULL`).
+		Scan(&n, &actor, &via, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || actor != nil || via != "cli" || detail != nil {
+		t.Fatalf("platform_admin.added rows %d actor %v via %q", n, actor, via)
+	}
+}
+
+// A table that refuses audit rows stops both CLI actions (LAUN-373): no token
+// is minted and no platform admin is made without its row.
+func TestCLIActionsRollBackWithoutTheirRow(t *testing.T) {
+	pool, _ := testdb.New(t)
+	testdb.Fixture(t, pool)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `ALTER TABLE audit_log ADD CONSTRAINT audit_refuse CHECK (action = 'x.y') NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	var tokens int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM api_tokens`).Scan(&tokens)
+	var stdout, stderr bytes.Buffer
+	if rc := mintToken(ctx, pool, mintArgs("orbit", "claude", "mcp", []string{"read"}, new(30)), &stdout, &stderr); rc != 1 {
+		t.Fatalf("mint exit %d, want 1", rc)
+	}
+	if stdout.Len() != 0 {
+		t.Error("a secret was printed for a token that was not stored")
+	}
+	var after int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM api_tokens`).Scan(&after)
+	if after != tokens {
+		t.Errorf("tokens %d -> %d", tokens, after)
+	}
+	if _, err := setup.GrantPlatformAdmin(ctx, pool, "chen"); err == nil {
+		t.Error("the grant succeeded without its audit row")
+	}
+	var admin bool
+	_ = pool.QueryRow(ctx, `SELECT is_platform_admin FROM users WHERE username = 'chen'`).Scan(&admin)
+	if admin {
+		t.Error("chen is a platform admin without an audit row")
+	}
+}
+
+// TestMintToken_Teams (LAUN-300, T67): --teams limits the token; the operator may
+// name any team of the org; a token with teams cannot have the admin scope; an
+// unknown team or an empty list is refused and stores nothing.
+func TestMintToken_Teams(t *testing.T) {
+	pool, _ := testdb.New(t)
+	testdb.Fixture(t, pool)
+	ctx := context.Background()
+	mint := func(teams []string, scopes ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		a := mintArgs("orbit", "chen", "limited", scopes, nil)
+		a.in.Teams = teams
+		rc := mintToken(ctx, pool, a, &stdout, &stderr)
+		return rc, stdout.String(), stderr.String()
+	}
+	for name, c := range map[string]struct {
+		teams  []string
+		scopes []string
+		want   string
+	}{
+		"unknown team":     {[]string{"NOPE"}, []string{"read"}, `unknown team "NOPE"`},
+		"empty list":       {[]string{}, []string{"read"}, "teams must name at least one team"},
+		"admin with teams": {[]string{"ORB"}, []string{"read", "admin"}, "cannot have the admin scope"},
+		"more than fifty":  {make([]string, 51), []string{"read"}, "at most 50 teams"},
+	} {
+		rc, out, errOut := mint(c.teams, c.scopes...)
+		if rc != 1 || out != "" || !strings.Contains(errOut, c.want) {
+			t.Errorf("%s: rc %d stdout %q stderr %q, want a refusal with %q", name, rc, out, errOut, c.want)
+		}
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM api_tokens WHERE team_limited`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("limited tokens after refusals: %d %v", n, err)
+	}
+	rc, out, errOut := mint([]string{"orb", "ORB"}, "read", "write")
+	if rc != 0 || out == "" || !strings.Contains(errOut, "teams only ORB") {
+		t.Fatalf("mint: rc %d stdout empty %v stderr %q", rc, out == "", errOut)
+	}
+	var keys []string
+	rows, err := pool.Query(ctx, `SELECT t.key FROM token_teams tt JOIN teams t ON t.id = tt.team_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) != 1 || keys[0] != "ORB" {
+		t.Fatalf("token_teams holds %v, want one ORB row (duplicates collapse)", keys)
 	}
 }

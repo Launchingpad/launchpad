@@ -6,7 +6,7 @@ import { Dialog } from '../../ui/Dialog';
 import { EmptyState, ErrorState, SkeletonRows } from '../../ui/States';
 import { TokenForm, type Owner } from './TokenForm';
 import { TokenSecretDialog } from './TokenSecret';
-import { accessText, day, isLive } from './tokenText';
+import { accessText, day, isLive, teamsText } from './tokenText';
 import styles from './settings.module.css';
 import ui from '../../styles/ui.module.css';
 import { SettingsCard, SettingsPage, SettingsSection } from './SettingsParts';
@@ -52,8 +52,8 @@ export function TokensPage() {
       title="API tokens"
       description={
         <>
-          A token lets a program use Launchpad as its owner. A token sees the same teams as its owner. The
-          list shows no secret. A token made here always expires.
+          A token lets a program use Launchpad as its owner. A token sees the same teams as its owner, or only
+          the teams you pick when you make it. The list shows no secret. A token made here always expires.
         </>
       }
       wide
@@ -79,6 +79,7 @@ export function TokensPage() {
                 <th scope="col">Name</th>
                 <th scope="col">Owner</th>
                 <th scope="col">Access</th>
+                <th scope="col">Teams</th>
                 <th scope="col">Created</th>
                 <th scope="col">Last used</th>
                 <th scope="col">Expires</th>
@@ -96,6 +97,7 @@ export function TokensPage() {
                     {agentNames.has(t.user.username) && <span className={styles.tag}>Agent</span>}
                   </td>
                   <td>{accessText(t.scopes)}</td>
+                  <td>{teamsText(t.teams)}</td>
                   <td>{day(t.createdAt)}</td>
                   <td>{day(t.lastUsedAt)}</td>
                   <td>{day(t.expiresAt)}</td>
@@ -119,6 +121,11 @@ export function TokensPage() {
           </table>
         </SettingsCard>
       )}
+      <p className={ui.hint}>
+        Teams: a token sees only the teams its owner sees, even when it lists more. A token that lists some
+        teams keeps that list. &quot;No team&quot; means the teams it listed were deleted: it sees nothing, so
+        make a new token.
+      </p>
       <span role="status" className={ui.hint}>
         {note}
       </span>

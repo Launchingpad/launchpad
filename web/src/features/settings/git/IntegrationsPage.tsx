@@ -11,9 +11,11 @@ import { lastDeliveryText } from './deliveryText';
 import { attentionText, modeLabel, providerLabel } from './gitText';
 import styles from './git.module.css';
 import ui from '../../../styles/ui.module.css';
+import { useDisplayFormats } from '../../../lib/time';
 
 /** Settings, Integrations (LAUN-9, decisions-T17 #46): one row per git connection. */
 export function IntegrationsPage() {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const org = useOrgSlug();
   const list = useGitIntegrations();
   const [connecting, setConnecting] = useState(false);

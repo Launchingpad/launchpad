@@ -25,14 +25,15 @@ import {
 import org from './organisation.module.css';
 import styles from './chatServices.module.css';
 import ui from '../../styles/ui.module.css';
+import { mediumDate, useDisplayFormats } from '../../lib/time';
 
 function when(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return mediumDate(iso);
 }
 
 /**
  * Settings, Chat services (LAUN-204, decisions-T36; teams LAUN-209, decisions-T38): up to ten Slack, Discord,
- * Fluxer or custom webhooks for the org, each in one team, with its own name, event kinds and on/off switch. A webhook URL is a secret and is write-only: the page
+ * Fluxer, Teams or custom webhooks for the org, each in one team, with its own name, event kinds and on/off switch. A webhook URL is a secret and is write-only: the page
  * shows the host name, never the URL.
  */
 export function ChatServicesPage() {
@@ -40,7 +41,7 @@ export function ChatServicesPage() {
   return (
     <SettingsPage
       title="Chat services"
-      description="Post chosen events to Slack, Discord, Fluxer or any service that takes a webhook. A post says what happened and links to Launchpad. It never holds a title, a comment or a person's name, because the whole channel can read it. A state change names the old and the new state. Each service belongs to one team and posts only the events of that team's issues."
+      description="Post chosen events to Slack, Discord, Fluxer, Microsoft Teams or any service that takes a webhook. A post says what happened and links to Launchpad. It never holds a title, a comment or a person's name, because the whole channel can read it. A state change names the old and the new state. Each service belongs to one team and posts only the events of that team's issues."
     >
       <div className={org.touch}>
         {list.isPending ? (
@@ -65,7 +66,8 @@ function statusOf(s: ChatService): { text: string; tone: 'ok' | 'fail' | 'warn' 
   if (!s.enabled) return { text: 'Off', tone: 'off' };
   if (s.secretUnreadable) return { text: 'Webhook unreadable', tone: 'warn' };
   if (s.lastError) return { text: 'Last post failed', tone: 'fail' };
-  if (s.lastOkAt) return { text: 'Working', tone: 'ok' };
+  // Workflows answers 202 before Teams shows the post, so a Teams service cannot say "Working" (decisions-T63 #7).
+  if (s.lastOkAt) return { text: s.kind === 'teams' ? 'Accepted by Workflows' : 'Working', tone: 'ok' };
   return { text: 'Not used yet', tone: 'plain' };
 }
 
@@ -268,6 +270,7 @@ function ServiceRow({
   onTest: () => void;
   onRemove: () => void;
 }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const st = statusOf(s);
   const chip =
     st.tone === 'fail'
@@ -309,8 +312,9 @@ function ServiceRow({
         )}
         {s.rateCappedCount > 0 && (
           <p className={styles.problem} data-testid="chat-capped">
-            The hourly limit dropped {s.rateCappedCount} {s.rateCappedCount === 1 ? 'post' : 'posts'} in the
-            last day{s.lastRateCappedAt ? `, the latest on ${when(s.lastRateCappedAt)}` : ''}.
+            The hourly cap ({s.hourlyCap ?? 'none'}) dropped {s.rateCappedCount}{' '}
+            {s.rateCappedCount === 1 ? 'post' : 'posts'} in the last day
+            {s.lastRateCappedAt ? `, the latest on ${when(s.lastRateCappedAt)}` : ''}.
           </p>
         )}
       </div>
@@ -374,9 +378,12 @@ function ServiceDialog({
   const teamId = pickedTeam !== '' ? pickedTeam : (teams[0]?.id ?? '');
   const [picked, setPicked] = useState<string[]>(service?.events ?? []);
   const [enabled, setEnabled] = useState(service?.enabled ?? true);
-  const [problem, setProblem] = useState<{ field: 'name' | 'url'; text: string } | null>(null);
+  // LAUN-210: empty means no cap; a new service starts at 60 an hour.
+  const [capText, setCapText] = useState(editing ? String(service.hourlyCap ?? '') : '60');
+  const [problem, setProblem] = useState<{ field: 'name' | 'url' | 'cap'; text: string } | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const capRef = useRef<HTMLInputElement>(null);
   const urlRef = useRef<HTMLInputElement>(null);
   const flying = useRef(false);
   const k = kindOf(editing ? service.kind : kind);
@@ -418,6 +425,22 @@ function ServiceDialog({
       urlRef.current?.focus();
       return;
     }
+    const capTrim = capText.trim();
+    let hourlyCap: number | null = null;
+    // A number input gives '' for text it cannot parse ("1e", "-"): that is
+    // bad input, not "no cap" (badInput), so it never sends null.
+    const badInput = capRef.current?.validity.badInput === true;
+    if (capTrim !== '' || badInput) {
+      hourlyCap = !badInput && /^\d+$/.test(capTrim) ? Number(capTrim) : NaN;
+      if (!(hourlyCap >= 1 && hourlyCap <= 10000)) {
+        setProblem({
+          field: 'cap',
+          text: 'Enter a whole number from 1 to 10000, or leave it empty for no cap.',
+        });
+        capRef.current?.focus();
+        return;
+      }
+    }
     flying.current = true;
     try {
       if (!editing) {
@@ -427,6 +450,7 @@ function ServiceDialog({
           teamId,
           webhookUrl: u,
           events: picked as ChatServiceCreate['events'],
+          hourlyCap,
           ...(enabled ? {} : { enabled: false }),
         });
       } else {
@@ -437,6 +461,7 @@ function ServiceDialog({
         if (picked.join(',') !== service.events.join(','))
           patch.events = picked as ChatServicePatch['events'];
         if (u !== '') patch.webhookUrl = u;
+        if (hourlyCap !== (service.hourlyCap ?? null)) patch.hourlyCap = hourlyCap;
         if (Object.keys(patch).length > 0) await update.mutateAsync({ id: service.id, patch });
       }
       onClose();
@@ -569,6 +594,36 @@ function ServiceDialog({
               {editing
                 ? `Leave it empty to keep the stored URL (host ${service.host}). The URL is a password: it is stored sealed and is never shown again.${service.kind === 'custom' || service.kind === 'fluxer' ? ` A ${service.kind === 'fluxer' ? 'Fluxer' : 'custom'} service that moves to another host needs the whole new URL.` : ''}`
                 : 'The URL is a password: it is stored sealed and is never shown again.'}
+            </span>
+          )}
+        </div>
+        <div className={ui.field}>
+          <label htmlFor="chat-cap">Hourly cap (empty = no cap)</label>
+          <input
+            id="chat-cap"
+            ref={capRef}
+            className={ui.input}
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={10000}
+            step={1}
+            value={capText}
+            onChange={(e) => {
+              setCapText(e.target.value);
+              setProblem(null);
+            }}
+            aria-invalid={problem?.field === 'cap'}
+            aria-describedby={problem?.field === 'cap' ? 'chat-cap-problem' : 'chat-cap-hint'}
+          />
+          {problem?.field === 'cap' ? (
+            <span id="chat-cap-problem" role="alert" className={org.fieldError}>
+              {problem.text}
+            </span>
+          ) : (
+            <span id="chat-cap-hint" className={org.hint}>
+              The most posts this service sends in one hour. Over it, a post is skipped and nothing is sent
+              later. A new service starts at 60. Empty means no cap.
             </span>
           )}
         </div>

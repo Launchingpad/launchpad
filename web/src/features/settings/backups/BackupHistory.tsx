@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useBackupChanges, useBackupDestinations, useBackupRuns } from '../../../api/backups';
 import type { BackupChange, BackupRun } from '../../../api/types';
-import { fullDate } from '../../../lib/time';
+import { fullDate, useDisplayFormats } from '../../../lib/time';
 import { SkeletonRows } from '../../../ui/States';
 import { FixedError } from '../FixedError';
 import { SettingsCard, SettingsSection } from '../SettingsParts';
@@ -19,6 +19,7 @@ import styles from './backups.module.css';
 import ui from '../../../styles/ui.module.css';
 
 function RunRow({ run }: { run: BackupRun }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const [open, setOpen] = useState(false);
   const steps = readSteps(run);
   const code = safeCode(run.errorCode);
@@ -162,6 +163,7 @@ function changeFingerprint(c: BackupChange): string {
 }
 
 export function BackupChanges() {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const q = useBackupChanges();
   const items = q.data?.pages.flatMap((p) => p.items) ?? [];
   return (

@@ -227,7 +227,8 @@ describe('list undo: create from the list', () => {
         'Undone: moved ORB-90 to Canceled (undo cancels a new issue; it does not delete it)',
       ),
     ).toBeInTheDocument();
-    expect(s.api.calls.some((c) => c.method === 'DELETE')).toBe(false);
+    // The dialog's draft is deleted on Create (LAUN-266); that is not an issue delete.
+    expect(s.api.calls.some((c) => c.method === 'DELETE' && c.url.pathname.includes('/issues/'))).toBe(false);
     redo();
     await waitFor(() => expect(s.patches()).toHaveLength(2));
     expect(s.patches()[1]).toEqual({ state: 's1', sortOrder: -1024, version: 2 });

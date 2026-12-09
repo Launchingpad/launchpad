@@ -70,6 +70,56 @@ ON CONFLICT (org_id, user_id, team_id) DO NOTHING;
 -- scope: resolved
 DELETE FROM team_follows WHERE org_id = $1 AND user_id = $2 AND team_id = $3;
 
+-- Project follows (LAUN-277, decisions-T73). A private per-user row; no event.
+
+-- name: ListProjectFollows :many
+-- scope: project
+-- The caller's follows of the projects the caller sees (T20 #36): a hidden project is not listed.
+SELECT f.project_id, p.name AS project_name, f.new_issues, f.closed_issues, f.description_changes, f.updates, f.created_at
+FROM project_follows f
+JOIN projects p ON p.org_id = f.org_id AND p.id = f.project_id
+WHERE f.org_id = $1 AND f.user_id = $2 AND p.archived_at IS NULL
+  AND (sqlc.arg(all_teams)::bool
+    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
+    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
+               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+ORDER BY p.name, f.project_id;
+
+-- name: ListProjectFollowers :many
+-- scope: system
+-- The consumer: every follow of one project, with its four choices.
+SELECT user_id, new_issues, closed_issues, description_changes, updates
+FROM project_follows WHERE org_id = $1 AND project_id = $2;
+
+-- name: UpsertProjectFollow :one
+-- scope: resolved
+-- A new row takes the defaults for a choice not named; a repeat changes only the choices named.
+INSERT INTO project_follows (org_id, user_id, project_id, new_issues, closed_issues, description_changes, updates)
+VALUES ($1, $2, $3, COALESCE(sqlc.narg('new_issues')::bool, true), COALESCE(sqlc.narg('closed_issues')::bool, true),
+        COALESCE(sqlc.narg('description_changes')::bool, false), COALESCE(sqlc.narg('updates')::bool, true))
+ON CONFLICT (org_id, user_id, project_id) DO UPDATE SET
+    new_issues = COALESCE(sqlc.narg('new_issues')::bool, project_follows.new_issues),
+    closed_issues = COALESCE(sqlc.narg('closed_issues')::bool, project_follows.closed_issues),
+    description_changes = COALESCE(sqlc.narg('description_changes')::bool, project_follows.description_changes),
+    updates = COALESCE(sqlc.narg('updates')::bool, project_follows.updates),
+    from_membership = false, -- the member's own choice now (LAUN-357): removing the membership keeps it
+    updated_at = now()
+RETURNING new_issues, closed_issues, description_changes, updates, created_at;
+
+-- name: DeleteProjectFollow :exec
+-- scope: resolved
+DELETE FROM project_follows WHERE org_id = $1 AND user_id = $2 AND project_id = $3;
+
+-- name: GetNotifyStateType :one
+-- scope: system
+-- The type of a workflow state named by an event (completed, canceled, ...).
+SELECT type FROM workflow_states WHERE org_id = $1 AND id = $2;
+
+-- name: ListNotifiedUsersForEvent :many
+-- scope: system
+-- Who already has a notification from this event: a person gets one notification per event.
+SELECT recipient_id FROM notifications WHERE org_id = $1 AND event_seq = $2;
+
 -- name: GetIssueSubscription :one
 -- scope: resolved
 SELECT * FROM issue_subscriptions WHERE org_id = $1 AND issue_id = $2 AND user_id = $3;
@@ -166,7 +216,7 @@ UPDATE notification_mail_tokens SET used_at = now() WHERE token_hash = $1 AND us
 DELETE FROM notifications
 WHERE id IN (
   SELECT n.id FROM notifications n
-  WHERE n.created_at < sqlc.arg('read_cutoff')
+  WHERE n.created_at < sqlc.arg('read_cutoff') AND n.snoozed_until IS NULL
     AND (n.created_at < sqlc.arg('all_cutoff') OR n.read_at IS NOT NULL OR n.archived_at IS NOT NULL)
   ORDER BY n.created_at
   LIMIT sqlc.arg('batch_size')
@@ -222,7 +272,7 @@ SELECT pg_try_advisory_xact_lock(hashtextextended('devops:notify:' || sqlc.arg('
 -- name: GetNotifyIssue :one
 -- scope: system
 -- The issue as the consumer needs it. No row: the issue is gone (a poison event).
-SELECT i.id, i.team_id, i.creator_id, i.assignee_id, i.description,
+SELECT i.id, i.team_id, i.creator_id, i.assignee_id, i.description, i.project_id,
        i.archived_at AS issue_archived_at, t.archived_at AS team_archived_at
 FROM issues i
 JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
@@ -328,12 +378,13 @@ WHERE state = 'sending' AND next_attempt_at <= sqlc.arg('cutoff');
 -- scope: system
 -- Every row expires 24 hours after creation (#20). next_attempt_at holds the
 -- time of the decision for a skipped row.
+-- LAUN-295 (T97 #11): a held row counts from the later of its creation and its hold end.
 UPDATE notification_emails SET state = 'skipped', skip_reason = 'expired', next_attempt_at = sqlc.arg('now')
-WHERE state = 'pending' AND created_at <= sqlc.arg('cutoff');
+WHERE state = 'pending' AND GREATEST(created_at, COALESCE(hold_until, created_at)) <= sqlc.arg('cutoff');
 
 -- name: ListDueNotificationEmails :many
 -- scope: system
-SELECT e.id, e.org_id, e.notification_id, e.recipient_id, e.issue_id, e.project_id, e.attempts, e.batch_id, e.created_at,
+SELECT e.id, e.org_id, e.notification_id, e.recipient_id, e.issue_id, e.project_id, e.attempts, e.batch_id, e.created_at, e.hold_until,
        n.kind, n.actor_id, n.data
 FROM notification_emails e
 JOIN notifications n ON n.org_id = e.org_id AND n.id = e.notification_id
@@ -442,8 +493,9 @@ SELECT id, name FROM workflow_states WHERE org_id = $1 AND id = ANY(sqlc.arg('id
 
 -- name: ListUserNamesByIDs :many
 -- scope: none
--- Actor names. The ids come from notification rows of one org.
-SELECT id, name FROM users WHERE id = ANY(sqlc.arg('ids')::uuid[]);
+-- Actor names. The ids come from notification rows of one org. The username too (LAUN-375): a mail names the
+-- actor as the recipient's names setting says.
+SELECT id, name, username FROM users WHERE id = ANY(sqlc.arg('ids')::uuid[]);
 
 -- Inbox API (LAUN-35, decisions-T13 #27-#31). Every query takes the caller's
 -- org and user and only reads rows with inbox = true: an email-only row is
@@ -453,18 +505,23 @@ SELECT id, name FROM users WHERE id = ANY(sqlc.arg('ids')::uuid[]);
 -- scope: team
 -- Newest first by (created_at, id); the keyset is the pair. Never ORDER BY id
 -- alone (uuidv7 is not monotonic within a millisecond).
-SELECT n.id, n.kind, n.created_at, n.read_at, n.archived_at, n.data,
+SELECT n.id, n.kind, n.created_at, n.read_at, n.archived_at, n.snoozed_until, n.data,
        i.id AS issue_id, COALESCE(t.key || '-' || i.number, '')::text AS identifier, i.title AS issue_title,
        t.key AS team_key, st.name AS state_name,
        pr.id AS project_id, pr.name AS project_name,
+       dc.id AS document_id, dc.title AS document_title,
        a.id AS actor_id, a.username AS actor_username, a.name AS actor_name,
-       fs.name AS from_state_name, ts.name AS to_state_name
+       fs.name AS from_state_name, ts.name AS to_state_name,
+       i.priority AS issue_priority,
+       asg.id AS assignee_id, asg.username AS assignee_username, asg.name AS assignee_name
 FROM notifications n
 LEFT JOIN issues i ON i.org_id = n.org_id AND i.id = n.issue_id
 LEFT JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
 LEFT JOIN workflow_states st ON st.org_id = i.org_id AND st.id = i.state_id
 LEFT JOIN projects pr ON pr.org_id = n.org_id AND pr.id = n.project_id
+LEFT JOIN documents dc ON dc.org_id = n.org_id AND dc.id = n.document_id
 LEFT JOIN users a ON a.id = n.actor_id
+LEFT JOIN users asg ON asg.id = i.assignee_id
 LEFT JOIN workflow_states fs ON fs.org_id = n.org_id AND fs.id = NULLIF(n.data ->> 'fromStateId', '')::uuid
 LEFT JOIN workflow_states ts ON ts.org_id = n.org_id AND ts.id = NULLIF(n.data ->> 'toStateId', '')::uuid
 WHERE n.org_id = sqlc.arg(org_id) AND n.recipient_id = sqlc.arg(user_id) AND n.inbox
@@ -475,8 +532,35 @@ WHERE n.org_id = sqlc.arg(org_id) AND n.recipient_id = sqlc.arg(user_id) AND n.i
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
-  AND ((sqlc.arg(archived)::bool AND n.archived_at IS NOT NULL) OR (NOT sqlc.arg(archived)::bool AND n.archived_at IS NULL))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))))
+  AND ((sqlc.arg(archived)::bool AND n.archived_at IS NOT NULL)
+       OR (NOT sqlc.arg(archived)::bool AND n.archived_at IS NULL
+           AND ((sqlc.arg(snoozed)::bool AND n.snoozed_until IS NOT NULL) OR (NOT sqlc.arg(snoozed)::bool AND n.snoozed_until IS NULL))))
   AND (NOT sqlc.arg(unread_only)::bool OR n.read_at IS NULL)
+  AND (cardinality(sqlc.arg(kinds)::text[]) = 0 OR n.kind = ANY(sqlc.arg(kinds)::text[]))
+  -- LAUN-362: search. Every word (already LIKE-escaped by the caller) must be found in one of: the issue title,
+  -- identifier, team key, state name, priority word, assignee, the project name, the kind, the actor.
+  AND NOT EXISTS (
+    SELECT 1 FROM unnest(sqlc.arg(words)::text[]) AS w(word)
+    WHERE NOT (
+      concat_ws(E'\n', i.title, t.key || '-' || i.number, t.key, st.name,
+                CASE i.priority WHEN 1 THEN 'urgent' WHEN 2 THEN 'high' WHEN 3 THEN 'medium' WHEN 4 THEN 'low' END,
+                asg.username, asg.name, pr.name, n.kind, replace(n.kind, '_', ' '), a.username, a.name)
+      ILIKE '%' || w.word || '%' ESCAPE '\')
+  )
   AND (sqlc.narg(cursor_at)::timestamptz IS NULL
        OR (n.created_at, n.id) < (sqlc.narg(cursor_at)::timestamptz, sqlc.narg(cursor_id)::uuid))
 ORDER BY n.created_at DESC, n.id DESC
@@ -484,18 +568,23 @@ LIMIT sqlc.arg(row_limit);
 
 -- name: GetInboxItem :one
 -- scope: team
-SELECT n.id, n.kind, n.created_at, n.read_at, n.archived_at, n.data,
+SELECT n.id, n.kind, n.created_at, n.read_at, n.archived_at, n.snoozed_until, n.data,
        i.id AS issue_id, COALESCE(t.key || '-' || i.number, '')::text AS identifier, i.title AS issue_title,
        t.key AS team_key, st.name AS state_name,
        pr.id AS project_id, pr.name AS project_name,
+       dc.id AS document_id, dc.title AS document_title,
        a.id AS actor_id, a.username AS actor_username, a.name AS actor_name,
-       fs.name AS from_state_name, ts.name AS to_state_name
+       fs.name AS from_state_name, ts.name AS to_state_name,
+       i.priority AS issue_priority,
+       asg.id AS assignee_id, asg.username AS assignee_username, asg.name AS assignee_name
 FROM notifications n
 LEFT JOIN issues i ON i.org_id = n.org_id AND i.id = n.issue_id
 LEFT JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
 LEFT JOIN workflow_states st ON st.org_id = i.org_id AND st.id = i.state_id
 LEFT JOIN projects pr ON pr.org_id = n.org_id AND pr.id = n.project_id
+LEFT JOIN documents dc ON dc.org_id = n.org_id AND dc.id = n.document_id
 LEFT JOIN users a ON a.id = n.actor_id
+LEFT JOIN users asg ON asg.id = i.assignee_id
 LEFT JOIN workflow_states fs ON fs.org_id = n.org_id AND fs.id = NULLIF(n.data ->> 'fromStateId', '')::uuid
 LEFT JOIN workflow_states ts ON ts.org_id = n.org_id AND ts.id = NULLIF(n.data ->> 'toStateId', '')::uuid
 WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.id = $3 AND n.inbox
@@ -505,20 +594,48 @@ WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.id = $3 AND n.inbox
         AND (sqlc.arg(all_teams)::bool
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
-               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))));
+               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))));
 
 -- name: CountUnreadInbox :one
 -- scope: team
 -- Counts only rows the caller can see (T20 #62), so the bell matches the list.
 SELECT count(*) FROM notifications n
-WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AND n.archived_at IS NULL
+WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AND n.archived_at IS NULL AND n.snoozed_until IS NULL
   AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
         AND (sqlc.arg(all_teams)::bool OR si.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
   AND (n.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = n.org_id AND sp.id = n.project_id
         AND (sqlc.arg(all_teams)::bool
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
-               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))));
+               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))));
 
 -- name: SetInboxItemState :one
 -- scope: team
@@ -531,7 +648,8 @@ UPDATE notifications n SET
                  ELSE read_at END,
   archived_at = CASE WHEN sqlc.arg(set_archived)::bool
                      THEN (CASE WHEN sqlc.arg(archived)::bool THEN COALESCE(archived_at, now()) ELSE NULL END)
-                     ELSE archived_at END
+                     ELSE archived_at END,
+  snoozed_until = CASE WHEN sqlc.arg(set_archived)::bool AND sqlc.arg(archived)::bool THEN NULL ELSE snoozed_until END
 WHERE n.org_id = sqlc.arg(org_id) AND n.recipient_id = sqlc.arg(user_id) AND n.id = sqlc.arg(id) AND n.inbox
   AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
         AND (sqlc.arg(all_teams)::bool OR si.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
@@ -540,6 +658,20 @@ WHERE n.org_id = sqlc.arg(org_id) AND n.recipient_id = sqlc.arg(user_id) AND n.i
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))))
 RETURNING n.id;
 
 -- name: MarkInboxReadBefore :execrows
@@ -547,7 +679,7 @@ RETURNING n.id;
 -- Only unread, unarchived rows made at or before the cut-off: a retry marks
 -- the same rows and never one that arrived later.
 UPDATE notifications n SET read_at = now()
-WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AND n.archived_at IS NULL
+WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AND n.archived_at IS NULL AND n.snoozed_until IS NULL
   AND n.created_at <= $3
   AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
         AND (sqlc.arg(all_teams)::bool OR si.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
@@ -555,13 +687,27 @@ WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NULL AN
         AND (sqlc.arg(all_teams)::bool
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
-               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))));
+               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))));
 
 -- name: ListInboxStreamRows :many
 -- scope: team
 -- The live stream: new rows after the connection's cursor, in inbox_seq order.
 SELECT n.id, n.kind, n.inbox_seq::bigint AS inbox_seq FROM notifications n
-WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.archived_at IS NULL AND n.inbox_seq > sqlc.arg(after_seq)::bigint
+WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.archived_at IS NULL AND n.snoozed_until IS NULL AND n.inbox_seq > sqlc.arg(after_seq)::bigint
   AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
         AND (sqlc.arg(all_teams)::bool OR si.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
   AND (n.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = n.org_id AND sp.id = n.project_id
@@ -569,6 +715,20 @@ WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.archived_at IS NUL
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
                AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))))
 ORDER BY n.inbox_seq
 LIMIT sqlc.arg(row_limit);
 
@@ -601,3 +761,267 @@ WHERE org_id = $1 AND user_id = sqlc.arg('user_id')::uuid AND team_id = ANY(sqlc
 -- scope: admin
 DELETE FROM notification_settings
 WHERE org_id = $1 AND user_id = sqlc.arg('user_id')::uuid AND team_id = ANY(sqlc.arg('lost_team_ids')::uuid[]);
+
+-- LAUN-295 (T97): email digest and quiet hours.
+
+-- name: UpsertNotificationSchedule :one
+-- scope: own
+-- The delivery mode, digest hour, time zone and quiet window of one person and
+-- org. The other columns of the row keep their value (a new row takes the defaults).
+INSERT INTO notification_user_settings (org_id, user_id, delivery, digest_hour, time_zone, quiet_start, quiet_end, quiet_days, quiet2_start, quiet2_end, quiet2_days)
+VALUES ($1, $2, sqlc.arg('delivery'), sqlc.narg('digest_hour'), sqlc.narg('time_zone'), sqlc.narg('quiet_start'), sqlc.narg('quiet_end'), sqlc.arg('quiet_days'),
+        sqlc.narg('quiet2_start'), sqlc.narg('quiet2_end'), sqlc.arg('quiet2_days'))
+ON CONFLICT (org_id, user_id) DO UPDATE
+SET delivery = EXCLUDED.delivery, digest_hour = EXCLUDED.digest_hour, time_zone = EXCLUDED.time_zone,
+    quiet_start = EXCLUDED.quiet_start, quiet_end = EXCLUDED.quiet_end, quiet_days = EXCLUDED.quiet_days,
+    quiet2_start = EXCLUDED.quiet2_start, quiet2_end = EXCLUDED.quiet2_end, quiet2_days = EXCLUDED.quiet2_days,
+    updated_at = now()
+RETURNING *;
+
+-- name: HoldNotificationEmails :execrows
+-- scope: system
+-- Held rows: not read again before the hold ends (next_attempt_at), and the
+-- expiry counts from it (hold_until).
+-- Guarded by the hold the caller read (old_hold, NULL for none): a row whose
+-- hold changed since (a settings change released it) is left alone.
+UPDATE notification_emails SET next_attempt_at = sqlc.arg('until'), hold_until = sqlc.arg('until')
+WHERE org_id = $1 AND id = ANY(sqlc.arg('ids')::uuid[]) AND state = 'pending'
+  AND hold_until IS NOT DISTINCT FROM sqlc.narg('old_hold')::timestamptz;
+
+-- name: ReleaseHeldNotificationEmails :execrows
+-- scope: own
+-- A change of the person's delivery or quiet setting: their held rows are due
+-- again. hold_until STAYS: it marks the row as held, so in immediate mode the
+-- released rows go out as one digest, not one mail per issue (T97 #6, #10).
+UPDATE notification_emails SET next_attempt_at = sqlc.arg('now')
+WHERE org_id = $1 AND recipient_id = $2 AND state = 'pending' AND hold_until IS NOT NULL AND attempts = 0
+  AND next_attempt_at > sqlc.arg('now');
+
+-- name: ListMailRowStates :many
+-- scope: system
+-- The inbox state of the notification behind each outbox row (an email-only
+-- row has inbox = false and is never "read").
+SELECT e.id, n.inbox, n.read_at, n.archived_at, n.snoozed_until
+FROM notification_emails e
+JOIN notifications n ON n.org_id = e.org_id AND n.id = e.notification_id
+WHERE e.org_id = $1 AND e.id = ANY(sqlc.arg('ids')::uuid[]);
+-- Snooze, reminders and delete-read (LAUN-293, decisions-T86). Per-user private
+-- rows: no event.
+
+-- name: SnoozeInboxItem :one
+-- scope: team
+-- Sets or clears snoozed_until on one live inbox row of the caller. Returns the
+-- id, or no row when the caller has no such row (or it is archived: an
+-- archived row is not snoozed).
+UPDATE notifications n SET snoozed_until = sqlc.narg(snoozed_until)::timestamptz
+WHERE n.org_id = sqlc.arg(org_id) AND n.recipient_id = sqlc.arg(user_id) AND n.id = sqlc.arg(id) AND n.inbox
+  AND (n.archived_at IS NULL OR sqlc.narg(snoozed_until)::timestamptz IS NULL)
+  AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
+        AND (sqlc.arg(all_teams)::bool OR si.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+  AND (n.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = n.org_id AND sp.id = n.project_id
+        AND (sqlc.arg(all_teams)::bool
+    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
+    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
+               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))))
+RETURNING n.id;
+
+-- name: DeleteReadInbox :execrows
+-- scope: team
+-- Bulk delete of the caller's READ inbox rows (archived or not) made at or
+-- before the cut-off. Snoozed rows stay. A hard delete: the outbox rows go by
+-- CASCADE.
+DELETE FROM notifications n
+WHERE n.org_id = $1 AND n.recipient_id = $2 AND n.inbox AND n.read_at IS NOT NULL AND n.snoozed_until IS NULL
+  AND n.created_at <= $3
+  AND (n.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = n.org_id AND si.id = n.issue_id
+        AND (sqlc.arg(all_teams)::bool OR si.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+  AND (n.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = n.org_id AND sp.id = n.project_id
+        AND (sqlc.arg(all_teams)::bool
+    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
+    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
+               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+  AND (n.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = n.org_id AND sd.id = n.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))));
+
+-- name: ReturnDueSnoozes :many
+-- scope: system
+-- The job (install-wide): a due snoozed row that is not archived comes back
+-- as news: unread, at the top (created_at = now), with a new inbox_seq so the
+-- stream sends it. Returns the org of each row (to wake the streams).
+UPDATE notifications SET snoozed_until = NULL, read_at = NULL, created_at = sqlc.arg(now)::timestamptz, inbox_seq = DEFAULT
+WHERE snoozed_until IS NOT NULL AND snoozed_until <= sqlc.arg(now)::timestamptz AND archived_at IS NULL
+RETURNING org_id;
+
+-- name: ClearDueArchivedSnoozes :execrows
+-- scope: system
+-- A due snooze on an archived row only loses the snooze (a guard: archive
+-- clears it already).
+UPDATE notifications SET snoozed_until = NULL
+WHERE snoozed_until IS NOT NULL AND snoozed_until <= sqlc.arg(now)::timestamptz AND archived_at IS NOT NULL;
+
+-- name: UpsertIssueReminder :one
+-- scope: resolved
+-- The handler resolved the item with the caller's access. One reminder per
+-- member and item: a second call changes remind_at.
+INSERT INTO reminders (org_id, user_id, issue_id, remind_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, user_id, issue_id) WHERE issue_id IS NOT NULL
+  DO UPDATE SET remind_at = EXCLUDED.remind_at, updated_at = now()
+RETURNING *;
+
+-- name: UpsertProjectReminder :one
+-- scope: resolved
+INSERT INTO reminders (org_id, user_id, project_id, remind_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, user_id, project_id) WHERE project_id IS NOT NULL
+  DO UPDATE SET remind_at = EXCLUDED.remind_at, updated_at = now()
+RETURNING *;
+
+-- name: UpsertDocumentReminder :one
+-- scope: resolved
+INSERT INTO reminders (org_id, user_id, document_id, remind_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (org_id, user_id, document_id) WHERE document_id IS NOT NULL
+  DO UPDATE SET remind_at = EXCLUDED.remind_at, updated_at = now()
+RETURNING *;
+
+-- name: CountMemberReminders :one
+-- scope: own
+SELECT count(*) FROM reminders WHERE org_id = $1 AND user_id = $2;
+
+-- name: DeleteReminder :execrows
+-- scope: own
+DELETE FROM reminders WHERE org_id = $1 AND user_id = $2 AND id = $3;
+
+-- name: ListMemberReminders :many
+-- scope: team
+-- The caller's pending reminders for items the caller can see, soonest first.
+SELECT r.id, r.issue_id, r.project_id, r.document_id, r.remind_at, r.created_at
+FROM reminders r
+WHERE r.org_id = $1 AND r.user_id = $2
+  AND (r.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues si WHERE si.org_id = r.org_id AND si.id = r.issue_id
+        AND (sqlc.arg(all_teams)::bool OR si.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+  AND (r.project_id IS NULL OR EXISTS (SELECT 1 FROM projects sp WHERE sp.org_id = r.org_id AND sp.id = r.project_id
+        AND (sqlc.arg(all_teams)::bool
+    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id)
+    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = sp.org_id AND pst.project_id = sp.id
+               AND pst.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+  AND (r.document_id IS NULL OR EXISTS (SELECT 1 FROM documents sd WHERE sd.org_id = r.org_id AND sd.id = r.document_id
+        AND ((sd.project_id IS NULL AND sd.team_id IS NULL AND sd.issue_id IS NULL AND sd.cycle_id IS NULL AND sd.initiative_id IS NULL)
+          OR (sd.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects sdp WHERE sdp.org_id = sd.org_id AND sdp.id = sd.project_id
+            AND (sqlc.arg(all_teams)::bool
+              OR NOT EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id)
+              OR EXISTS (SELECT 1 FROM project_teams dpt WHERE dpt.org_id = sdp.org_id AND dpt.project_id = sdp.id
+                         AND dpt.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))
+          OR (sd.team_id IS NOT NULL AND (sqlc.arg(all_teams)::bool OR sd.team_id = ANY(sqlc.arg(team_ids)::uuid[])))
+          OR (sd.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM issues sdi WHERE sdi.org_id = sd.org_id AND sdi.id = sd.issue_id
+            AND (sqlc.arg(all_teams)::bool OR sdi.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.cycle_id IS NOT NULL AND EXISTS (SELECT 1 FROM cycles sdc WHERE sdc.org_id = sd.org_id AND sdc.id = sd.cycle_id
+            AND (sqlc.arg(all_teams)::bool OR sdc.team_id = ANY(sqlc.arg(team_ids)::uuid[]))))
+          OR (sd.initiative_id IS NOT NULL AND EXISTS (SELECT 1 FROM initiatives sdn WHERE sdn.org_id = sd.org_id AND sdn.id = sd.initiative_id
+            AND (sdn.team_id IS NULL OR sqlc.arg(all_teams)::bool OR sdn.team_id = ANY(sqlc.arg(team_ids)::uuid[])))))))
+ORDER BY r.remind_at, r.id;
+
+-- name: ClaimDueReminder :one
+-- scope: system
+-- The job: one due reminder, locked for this transaction; another instance
+-- skips it. Install-wide, no org_id on purpose. skip holds the ids that failed
+-- earlier in this run; a reminder with 5 failed attempts is parked (T86 #11).
+SELECT * FROM reminders
+WHERE remind_at <= sqlc.arg(now)::timestamptz AND attempts < 5
+  AND id <> ALL(sqlc.arg(skip)::uuid[])
+ORDER BY remind_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+
+-- name: BumpReminderAttempts :exec
+-- scope: system
+UPDATE reminders SET attempts = attempts + 1 WHERE id = $1;
+
+-- name: DeleteReminderByID :exec
+-- scope: system
+DELETE FROM reminders WHERE org_id = $1 AND id = $2;
+
+-- name: InsertReminderNotification :one
+-- scope: system
+-- One reminder row, once per reminder (the dedupe key). created_at is the
+-- job's clock, so the row is at the top of the inbox.
+INSERT INTO notifications (org_id, recipient_id, kind, issue_id, project_id, document_id, data, dedupe_key, inbox, created_at)
+VALUES ($1, $2, 'reminder', sqlc.narg(issue_id), sqlc.narg(project_id), sqlc.narg(document_id), $3, $4, true, sqlc.arg(created_at)::timestamptz)
+ON CONFLICT (org_id, recipient_id, dedupe_key) DO NOTHING
+RETURNING id;
+
+-- Document subscriptions (LAUN-395, decisions-T134): the subscribe bell on a
+-- document. A member's own private row; no event.
+
+-- name: GetDocumentSubscription :one
+-- scope: resolved
+SELECT created_at FROM document_subscriptions WHERE org_id = $1 AND document_id = $2 AND user_id = $3;
+
+-- name: InsertDocumentSubscription :exec
+-- scope: resolved
+INSERT INTO document_subscriptions (org_id, document_id, user_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (org_id, document_id, user_id) DO NOTHING;
+
+-- name: DeleteDocumentSubscription :exec
+-- scope: own
+DELETE FROM document_subscriptions WHERE org_id = $1 AND document_id = $2 AND user_id = $3;
+
+-- name: ListDocumentSubscribers :many
+-- scope: system
+-- The consumer's read: who subscribed to a document. Eligibility (access, an
+-- active human) is checked after, on the live rows.
+SELECT user_id FROM document_subscriptions WHERE org_id = $1 AND document_id = $2;
+
+-- name: InsertDocumentNotification :one
+-- scope: system
+-- A document_update row (LAUN-395): inbox only, ids and fixed words in data.
+-- Exactly once per (recipient, dedupe key): a repeat returns no row.
+INSERT INTO notifications (org_id, recipient_id, kind, document_id, actor_id, data, dedupe_key, event_seq, inbox)
+VALUES ($1, $2, 'document_update', $3, sqlc.narg('actor_id'), $4, $5, $6, true)
+ON CONFLICT (org_id, recipient_id, dedupe_key) DO NOTHING
+RETURNING id;
+
+-- name: GetPreferredTimeZone :one
+-- scope: none
+-- A person's own time zone preference (user_preferences has no org_id): 'auto'
+-- or an IANA name. The digest and quiet hours fall back to it when the
+-- notification schedule stores no zone (LAUN-402).
+SELECT time_zone FROM user_preferences WHERE user_id = $1;
+
+-- name: HasZonelessSchedule :one
+-- scope: own
+-- True when any of the person's notification schedules needs a zone (a digest or
+-- a quiet window) and stores none, so it relies on the time zone preference
+-- (LAUN-402). The preference cannot become 'auto' while this is true.
+SELECT EXISTS (
+  SELECT 1 FROM notification_user_settings
+  WHERE user_id = $1 AND time_zone IS NULL AND (delivery <> 'immediate' OR quiet_start IS NOT NULL)
+)::bool AS zoneless;

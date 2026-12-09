@@ -188,8 +188,16 @@ func TestCheckCredential_WarnsReviewerWithWriteToken(t *testing.T) {
 	})
 	s := newSession(t, ProfileReviewer, api)
 	CheckCredential(context.Background(), s.tools.c, ProfileReviewer, s.srv.log)
-	if !strings.Contains(s.logs.String(), "can write") {
+	if !strings.Contains(s.logs.String(), "the reviewer profile is running with a token that can write") {
 		t.Errorf("no warning:\n%s", s.logs.String())
+	}
+	if strings.Contains(s.logs.String(), testToken) {
+		t.Error("the token is in the log")
+	}
+	s = newSession(t, ProfileReadOnly, api)
+	CheckCredential(context.Background(), s.tools.c, ProfileReadOnly, s.srv.log)
+	if !strings.Contains(s.logs.String(), "the readonly profile is running with a token that can write") {
+		t.Errorf("no readonly warning:\n%s", s.logs.String())
 	}
 }
 

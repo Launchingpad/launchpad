@@ -35,15 +35,22 @@ const Channel = "devops_events"
 
 // Event types.
 const (
-	IssueCreated    = "issue.created"
-	IssueUpdated    = "issue.updated"
-	IssueDeleted    = "issue.deleted" // LAUN-201
+	IssueCreated = "issue.created"
+	IssueUpdated = "issue.updated"
+	IssueDeleted = "issue.deleted" // LAUN-201
+	// LAUN-256 (decisions-T93 #28): an issue moved to another team. Emitted
+	// twice, once per team ("out" scoped to the old team, "in" to the new one),
+	// so a viewer of one team never reads the other team's id. Ids and the
+	// identifier only. Nothing notifies.
+	IssueMoved      = "issue.moved"
 	CommentCreated  = "comment.created"
 	CommentUpdated  = "comment.updated"
 	CommentDeleted  = "comment.deleted"
 	RelationCreated = "relation.created"
 	RelationDeleted = "relation.deleted"
 	LabelCreated    = "label.created"
+	LabelUpdated    = "label.updated" // LAUN-406 (decisions-T134)
+	LabelDeleted    = "label.deleted" // LAUN-406 (decisions-T134)
 	TeamCreated     = "team.created"
 
 	// T3: planning objects. cycle.created and cycle.completed
@@ -55,8 +62,12 @@ const (
 	TeamDeleted          = "team.deleted"           // LAUN-191
 	ProjectUpdateCreated = "project_update.created" // LAUN-196
 	ProjectUpdateDue     = "project.update_due"     // LAUN-196: the update job, no actor
+	ProjectUpdateEdited  = "project_update.updated" // LAUN-280 (decisions-T71): ids and changed field names
+	ProjectUpdateDeleted = "project_update.deleted" // LAUN-280: ids only
 	MilestoneCreated     = "milestone.created"
 	MilestoneUpdated     = "milestone.updated"
+	MilestoneDeleted     = "milestone.deleted"   // LAUN-279
+	MilestoneConverted   = "milestone.converted" // LAUN-279: a milestone became a project
 	DocumentCreated      = "document.created"
 	DocumentUpdated      = "document.updated"
 	CycleCreated         = "cycle.created"
@@ -66,6 +77,77 @@ const (
 
 	// attachments.
 	AttachmentCreated = "attachment.created"
+	AttachmentDeleted = "attachment.deleted" // LAUN-331 (decisions-T49): ids only
+
+	// LAUN-260 (decisions-T48): an emoji reaction on an issue, a comment or a
+	// project update. entityType reaction; the payload holds the reaction id,
+	// the target type and id and the emoji, never text. Nothing notifies.
+	ReactionAdded   = "reaction.added"
+	ReactionRemoved = "reaction.removed"
+
+	// LAUN-357 (decisions-T114): a person is added to or removed from a
+	// project's members. entityType project_member; the payload holds the
+	// project id and the user id, nothing else. Nothing notifies.
+	ProjectMemberAdded   = "project.member_added"
+	ProjectMemberRemoved = "project.member_removed"
+	// LAUN-278 (decisions-T98): a project template. entityType project_template;
+	// the payload holds the template id and its team ids only, never the name
+	// or text.
+	ProjectTemplateCreated = "project_template.created"
+	ProjectTemplateUpdated = "project_template.updated"
+	ProjectTemplateDeleted = "project_template.deleted"
+	// LAUN-255 (decisions-T79): an issue template. entityType issue_template;
+	// the payload holds the template id and its team id (null for an org
+	// template) only, never the name or text.
+	IssueTemplateCreated = "issue_template.created"
+	IssueTemplateUpdated = "issue_template.updated"
+	IssueTemplateDeleted = "issue_template.deleted"
+	// LAUN-383 (decisions-T144): a document template. entityType document_template;
+	// the payload holds the template id and its team id (null for an org
+	// template) only, never the name or text.
+	DocumentTemplateCreated = "document_template.created"
+	DocumentTemplateUpdated = "document_template.updated"
+	DocumentTemplateDeleted = "document_template.deleted"
+	// LAUN-274 (decisions-T76): a dependency between two projects. entityType
+	// project_dependency; the payload holds the edge id and the two project ids only.
+	ProjectDependencyCreated = "project_dependency.created"
+	ProjectDependencyDeleted = "project_dependency.deleted"
+	// LAUN-287 (decisions-T110): customers are org-wide (entityType customer);
+	// a customer request (entityType customer_request) follows its issue or
+	// project. Payloads hold ids and the customer name only, never the text,
+	// the requester or the source link.
+	CustomerCreated        = "customer.created"
+	CustomerUpdated        = "customer.updated"
+	CustomerDeleted        = "customer.deleted"
+	CustomerRequestCreated = "customer_request.created"
+	CustomerRequestUpdated = "customer_request.updated"
+	CustomerRequestDeleted = "customer_request.deleted"
+
+	// LAUN-253 (decisions-T58): a workspace (org-wide) saved view. A personal
+	// view emits nothing. entityType view; the payload holds the view id only.
+	ViewCreated = "view.created"
+	ViewUpdated = "view.updated"
+	ViewDeleted = "view.deleted"
+
+	// LAUN-308 (decisions-T119): a team's release. entityType release; the
+	// payload holds ids and the changed field names only (never the name or
+	// the version). A change of the stage list is team.updated with
+	// "releasePipeline" in changes.
+	ReleaseCreated = "release.created"
+	ReleaseUpdated = "release.updated"
+	ReleaseDeleted = "release.deleted"
+	// LAUN-305 (decisions-T120): an org or team dashboard. A personal dashboard
+	// emits nothing. entityType dashboard; the payload holds the dashboard id
+	// only. An org dashboard reads like the org, a team dashboard like its team.
+	DashboardCreated = "dashboard.created"
+	DashboardUpdated = "dashboard.updated"
+	DashboardDeleted = "dashboard.deleted"
+	// LAUN-276 (decisions-T69): external links on a project. Ids only: never
+	// the URL or the label text. entityType project_resource.
+	ProjectResourceCreated   = "project_resource.created"
+	ProjectResourceUpdated   = "project_resource.updated"
+	ProjectResourceDeleted   = "project_resource.deleted"
+	ProjectResourceReordered = "project_resource.reordered" // entity is the project
 
 	// LAUN-62 (T18 #19): products. Archive and restore are product.updated;
 	// product.teams_changed is a later change of the team set (a create with
@@ -86,10 +168,28 @@ const (
 	ProjectLabelUpdated = "project_label.updated"
 	ProjectLabelDeleted = "project_label.deleted"
 
+	// LAUN-271 (decisions-T99): initiatives. Entity type initiative; the payload
+	// holds ids and field names only (never a name, a project id or a URL). A
+	// change of the labels, the projects or the resources ON an initiative is
+	// initiative.updated with that word in changes.
+	InitiativeCreated = "initiative.created"
+	InitiativeUpdated = "initiative.updated"
+	InitiativeDeleted = "initiative.deleted"
+
+	// LAUN-272 (decisions-T136): initiative updates, as the project_update events: ids, the health
+	// word and (on an edit) the changed field names, never the body. The scope is the initiative's.
+	InitiativeUpdateCreated = "initiative_update.created"
+	InitiativeUpdateEdited  = "initiative_update.updated"
+	InitiativeUpdateDeleted = "initiative_update.deleted"
+
 	// LAUN-56: org settings (PATCH /orgs/{org}) and a skipped checklist step.
 	// Both use entityType org and the org id as the entity id.
 	OrgUpdated            = "org.updated"
 	OnboardingStepChanged = "onboarding.step_changed"
+
+	// LAUN-296 (T87): the Pulse job says a summary period ended. entityType org,
+	// the org id as the entity id, no actor; the payload holds times only.
+	PulseDue = "pulse.due"
 
 	// LAUN-200 (T31): agent guidance written or cleared. entityType org, the
 	// org id as the entity id; the payload holds the team key (or null) only,
@@ -111,7 +211,7 @@ const (
 
 	// LAUN-204 (T36): an org chat service was created, changed or removed.
 	// entityType org, the org id as the entity id; the payload holds the
-	// action, the service id, its kind (slack, discord, fluxer or custom), an "enabled"
+	// action, the service id, its kind (slack, discord, fluxer, teams or custom), an "enabled"
 	// boolean and the event kinds only: never the name, host or webhook URL.
 	// It replaces slack.updated (LAUN-198), which no route emits any more.
 	ChatServiceUpdated = "chat_service.updated"
@@ -128,6 +228,13 @@ const (
 	// team ids, the lost and added team ids, the unassigned count). Org
 	// admins only read it (scope admin).
 	MemberAccessChanged = "member.access_changed"
+
+	// LAUN-312 (decisions-T90 #23): an org admin created, changed, rotated the
+	// secret of or removed an outbound webhook. entityType org, the org id as
+	// the entity id; the payload holds the action and ids, the enabled switch
+	// and the resource types only: never the name, host, URL or secret. Admin
+	// scope: that a webhook exists is integration data. Never delivered.
+	WebhookUpdated = "webhook.updated"
 )
 
 // Event is one change-feed entry before it has a seq.
@@ -211,17 +318,65 @@ var kindScopes = map[string][]string{
 	IssueCreated:      {ScopeKindAny},
 	IssueUpdated:      {ScopeKindAny},
 	IssueDeleted:      {ScopeKindAny},
+	IssueMoved:        {ScopeKindAny},
 	AttachmentCreated: {ScopeKindAny},
-	// The issue's team; a document comment follows the document's project
-	// (org when the document has no project or the project no team).
+	AttachmentDeleted: {ScopeKindAny},
+	// The issue's team; a document comment follows the document's parent: the
+	// resolved team of a team, issue or cycle parent, else its project's teams
+	// (org when the document has no parent or the project no team).
 	CommentCreated: {ScopeKindAny, ScopeKindOrg},
 	CommentUpdated: {ScopeKindAny, ScopeKindOrg},
 	CommentDeleted: {ScopeKindAny, ScopeKindOrg},
+	// The target's scope: an issue's team, a comment's issue or document, a
+	// project update's project (org when it has no team).
+	ReactionAdded:   {ScopeKindAny, ScopeKindOrg},
+	ReactionRemoved: {ScopeKindAny, ScopeKindOrg},
+	// The project's teams (org when it has none), as project_update.created.
+	ProjectMemberAdded:   {ScopeKindAny, ScopeKindOrg},
+	ProjectMemberRemoved: {ScopeKindAny, ScopeKindOrg},
+	// A customer is org-wide (T110 #5). A customer request follows its issue's
+	// team or its project; org when it has neither.
+	CustomerCreated:        {ScopeKindOrg},
+	CustomerUpdated:        {ScopeKindOrg},
+	CustomerDeleted:        {ScopeKindOrg},
+	CustomerRequestCreated: {ScopeKindAny, ScopeKindOrg},
+	CustomerRequestUpdated: {ScopeKindAny, ScopeKindOrg},
+	CustomerRequestDeleted: {ScopeKindAny, ScopeKindOrg},
+
+	// A project template: all-of the teams it names, org when it names none.
+	ProjectTemplateCreated: {ScopeKindAll, ScopeKindOrg},
+	ProjectTemplateUpdated: {ScopeKindAll, ScopeKindOrg},
+	ProjectTemplateDeleted: {ScopeKindAll, ScopeKindOrg},
+	// A team template follows its team; an org template is org-wide.
+	IssueTemplateCreated: {ScopeKindAny, ScopeKindOrg},
+	IssueTemplateUpdated: {ScopeKindAny, ScopeKindOrg},
+	IssueTemplateDeleted: {ScopeKindAny, ScopeKindOrg},
+	// A team template follows its team; an org template is org-wide.
+	DocumentTemplateCreated: {ScopeKindAny, ScopeKindOrg},
+	DocumentTemplateUpdated: {ScopeKindAny, ScopeKindOrg},
+	DocumentTemplateDeleted: {ScopeKindAny, ScopeKindOrg},
+	// Both projects' teams, all of them; org when neither has a team.
+	ProjectDependencyCreated: {ScopeKindAll, ScopeKindOrg},
+	ProjectDependencyDeleted: {ScopeKindAll, ScopeKindOrg},
+
+	ViewCreated: {ScopeKindOrg},
+	ViewUpdated: {ScopeKindOrg},
+	ViewDeleted: {ScopeKindOrg},
+	// The release's team.
+	ReleaseCreated: {ScopeKindAny},
+	ReleaseUpdated: {ScopeKindAny},
+	ReleaseDeleted: {ScopeKindAny},
+	// An org dashboard: the org; a team dashboard: its team.
+	DashboardCreated: {ScopeKindAny, ScopeKindOrg},
+	DashboardUpdated: {ScopeKindAny, ScopeKindOrg},
+	DashboardDeleted: {ScopeKindAny, ScopeKindOrg},
 	// Both issues' teams, all of them.
 	RelationCreated: {ScopeKindAll},
 	RelationDeleted: {ScopeKindAll},
 	// An org label is org-wide; a team label (LAUN-54) follows its team.
 	LabelCreated: {ScopeKindAny, ScopeKindOrg},
+	LabelUpdated: {ScopeKindAny, ScopeKindOrg},
+	LabelDeleted: {ScopeKindAny, ScopeKindOrg},
 	// That team.
 	TeamCreated: {ScopeKindAny},
 	TeamUpdated: {ScopeKindAny},
@@ -236,11 +391,28 @@ var kindScopes = map[string][]string{
 	ProjectUpdated:       {ScopeKindAny, ScopeKindOrg},
 	ProjectDeleted:       {ScopeKindAny, ScopeKindOrg},
 	ProjectUpdateCreated: {ScopeKindAny, ScopeKindOrg},
+	ProjectUpdateEdited:  {ScopeKindAny, ScopeKindOrg},
+	ProjectUpdateDeleted: {ScopeKindAny, ScopeKindOrg},
 	ProjectUpdateDue:     {ScopeKindAny, ScopeKindOrg},
-	MilestoneCreated:     {ScopeKindAny, ScopeKindOrg},
-	MilestoneUpdated:     {ScopeKindAny, ScopeKindOrg},
-	DocumentCreated:      {ScopeKindAny, ScopeKindOrg},
-	DocumentUpdated:      {ScopeKindAny, ScopeKindOrg},
+	// LAUN-276: a project resource follows its project.
+	ProjectResourceCreated:   {ScopeKindAny, ScopeKindOrg},
+	ProjectResourceUpdated:   {ScopeKindAny, ScopeKindOrg},
+	ProjectResourceDeleted:   {ScopeKindAny, ScopeKindOrg},
+	ProjectResourceReordered: {ScopeKindAny, ScopeKindOrg},
+	MilestoneCreated:         {ScopeKindAny, ScopeKindOrg},
+	MilestoneUpdated:         {ScopeKindAny, ScopeKindOrg},
+	MilestoneDeleted:         {ScopeKindAny, ScopeKindOrg},
+	MilestoneConverted:       {ScopeKindAny, ScopeKindOrg},
+	DocumentCreated:          {ScopeKindAny, ScopeKindOrg},
+	DocumentUpdated:          {ScopeKindAny, ScopeKindOrg},
+	// An initiative's lead team (decisions-T99 #15); org when it has none.
+	InitiativeCreated: {ScopeKindAny, ScopeKindOrg},
+	InitiativeUpdated: {ScopeKindAny, ScopeKindOrg},
+	InitiativeDeleted: {ScopeKindAny, ScopeKindOrg},
+	// An update follows its initiative (decisions-T136 #8).
+	InitiativeUpdateCreated: {ScopeKindAny, ScopeKindOrg},
+	InitiativeUpdateEdited:  {ScopeKindAny, ScopeKindOrg},
+	InitiativeUpdateDeleted: {ScopeKindAny, ScopeKindOrg},
 	// A product follows the project rule (#69): its teams; org when none. An
 	// event whose payload lists the product's team ids is all-of, so it never
 	// names a hidden team to a viewer (#9).
@@ -258,6 +430,7 @@ var kindScopes = map[string][]string{
 	ProjectLabelDeleted:      {ScopeKindOrg},
 	OrgUpdated:               {ScopeKindOrg},
 	OnboardingStepChanged:    {ScopeKindOrg},
+	PulseDue:                 {ScopeKindOrg},
 	GitIdentityRemoved:       {ScopeKindOrg},
 	SlackUpdated:             {ScopeKindOrg},
 	PushUpdated:              {ScopeKindOrg},
@@ -267,6 +440,8 @@ var kindScopes = map[string][]string{
 	ChatServiceUpdated: {ScopeKindAny},
 	// Who sees which team is admin data (#33, #48).
 	MemberAccessChanged: {ScopeKindAdmin},
+	// An outbound webhook is integration data (T90 #23).
+	WebhookUpdated: {ScopeKindAdmin},
 }
 
 // KindScopes returns a copy of the scope rule of every event type, for tests.

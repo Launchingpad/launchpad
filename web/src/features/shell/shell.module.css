@@ -254,6 +254,16 @@
   color: var(--muted);
 }
 
+.triageBadge {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--accent-solid);
+  color: var(--on-accent);
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .cycleChildren {
   margin: 0 0 2px 20px;
   padding-left: 4px;
@@ -422,4 +432,22 @@
   content: '>' / '';
   flex: none;
   margin-left: -4px;
+}
+
+/* LAUN-238 start (decisions-T42-themes.md #25). Terminal: the sidebar head reads "acme@launchpad:~" (the
+   organisation name in lower case, then a decoration with empty alt text). */
+:global(:root[data-look='terminal']) .orgBtn > .orgName {
+  text-transform: lowercase;
+}
+:global(:root[data-look='terminal']) .orgBtn > .orgName::after {
+  content: '@launchpad:~';
+  content: '@launchpad:~' / '';
+  color: var(--muted);
+  font-weight: 400;
+}
+/* LAUN-238 end */
+
+/* LAUN-252: a favorite row being dragged. */
+.dragging {
+  opacity: 0.5;
 }

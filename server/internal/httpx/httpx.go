@@ -159,6 +159,10 @@ const (
 	// because it is the last status of its kind.
 	CodeStatusInUse      Code = "status_in_use"
 	CodeStatusLastOfKind Code = "status_last_of_kind"
+	// LAUN-408 (decisions-T134): a workflow state delete or archive refused (409) because issues, history, the
+	// team's default or a release or git rule still use it, or because it is the last active state of its type.
+	CodeStateInUse      Code = "state_in_use"
+	CodeStateLastOfType Code = "state_last_of_type"
 	// LAUN-249 (move an install): another export is streaming (409).
 	CodeExportInProgress Code = "export_in_progress"
 	// The passphrase does not open the bundle (400).
@@ -194,7 +198,7 @@ var Codes = []Code{
 	CodeLinearUnauthorized, CodeLinearUnreachable, CodeNoSpace,
 	CodeBackupUnavailable, CodeDestinationBusy,
 	CodeTeamInUse, CodeCycleConflict, CodeCycleInUse,
-	CodeStatusInUse, CodeStatusLastOfKind,
+	CodeStatusInUse, CodeStatusLastOfKind, CodeStateInUse, CodeStateLastOfType,
 	CodeExportInProgress, CodeBadPassphrase, CodeBundleInvalid, CodeBundleVersionMismatch, CodeMoveBlocked,
 }
 

@@ -69,6 +69,28 @@ func (q *Queries) CountRecentPersonalWebhookPosts(ctx context.Context, arg Count
 	return count, err
 }
 
+const deferPersonalWebhookOutbox = `-- name: DeferPersonalWebhookOutbox :execrows
+UPDATE personal_webhook_outbox SET state = 'pending', next_attempt_at = $3
+WHERE org_id = $1 AND id = $2 AND state = 'sending'
+`
+
+type DeferPersonalWebhookOutboxParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+	Until time.Time
+}
+
+// LAUN-295 (T97 #21): quiet hours defer a post to the end of the window. The row
+// stays pending and no attempt is counted.
+// scope: system
+func (q *Queries) DeferPersonalWebhookOutbox(ctx context.Context, arg DeferPersonalWebhookOutboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deferPersonalWebhookOutbox, arg.OrgID, arg.ID, arg.Until)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteMyPersonalWebhook = `-- name: DeleteMyPersonalWebhook :execrows
 DELETE FROM personal_webhooks WHERE org_id = $1 AND user_id = $2 AND id = $3
 `
@@ -569,6 +591,29 @@ WHERE state = 'sending' AND next_attempt_at <= $1
 // scope: system
 func (q *Queries) RecoverStuckPersonalWebhookOutbox(ctx context.Context, cutoff time.Time) (int64, error) {
 	result, err := q.db.Exec(ctx, recoverStuckPersonalWebhookOutbox, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const releaseHeldPersonalWebhookOutbox = `-- name: ReleaseHeldPersonalWebhookOutbox :execrows
+UPDATE personal_webhook_outbox o SET next_attempt_at = $3
+FROM personal_webhooks w
+WHERE o.org_id = $1 AND w.org_id = o.org_id AND w.id = o.webhook_id AND w.user_id = $2
+  AND o.state = 'pending' AND o.attempts = 0 AND o.next_attempt_at > $3
+`
+
+type ReleaseHeldPersonalWebhookOutboxParams struct {
+	OrgID  uuid.UUID
+	UserID uuid.UUID
+	Now    time.Time
+}
+
+// scope: own
+// A change of the owner's quiet setting: their deferred posts are due again.
+func (q *Queries) ReleaseHeldPersonalWebhookOutbox(ctx context.Context, arg ReleaseHeldPersonalWebhookOutboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseHeldPersonalWebhookOutbox, arg.OrgID, arg.UserID, arg.Now)
 	if err != nil {
 		return 0, err
 	}

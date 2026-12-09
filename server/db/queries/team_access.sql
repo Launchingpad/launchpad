@@ -70,6 +70,25 @@ FROM locked
 WHERE i.org_id = sqlc.arg('org_id') AND i.id = locked.id
 RETURNING i.id, i.number, i.team_id, i.version;
 
+-- name: ClearDelegateInTeams :many
+-- scope: admin
+-- Clears the delegate of every issue the agent is delegated, in the lost teams
+-- (LAUN-265, decisions-T104 #6): a delegate always sees its issue's team. All
+-- states and archived issues, because the rule is about access, not work.
+-- Locked in id order first, as UnassignOpenIssuesInTeams.
+WITH locked AS MATERIALIZED (
+    SELECT x.id FROM issues x
+    WHERE x.org_id = sqlc.arg('org_id') AND x.delegate_id = sqlc.arg('user_id')::uuid
+      AND x.team_id = ANY(sqlc.arg('lost_team_ids')::uuid[])
+    ORDER BY x.id
+    FOR UPDATE OF x
+)
+UPDATE issues i
+SET delegate_id = NULL, version = i.version + 1, updated_at = now()
+FROM locked
+WHERE i.org_id = sqlc.arg('org_id') AND i.id = locked.id
+RETURNING i.id, i.number, i.team_id, i.version;
+
 -- name: ListOrgMemberTeamKeys :many
 -- scope: admin
 -- The team keys of every member's team_members rows, for an admin's member

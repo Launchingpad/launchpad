@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { useMyPrefs } from '../../api/queries';
+import { weekdayOrder } from '../../lib/prefs';
 import type { Project } from '../../api/types';
 import { useOrgDetail } from '../../api/queries';
 import { useUpdateProject } from './queries';
@@ -23,6 +25,7 @@ export const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday',
 export function UpdateScheduleForm({ project }: { project: Project }) {
   const save = useUpdateProject(project.id);
   const zone = useOrgDetail().data?.timeZone;
+  const firstDay = useMyPrefs().firstDayOfWeek;
   const cur = project.updateSchedule;
   const [frequency, setFrequency] = useState<Frequency>(cur.frequency);
   const [weekday, setWeekday] = useState(cur.weekday);
@@ -63,9 +66,9 @@ export function UpdateScheduleForm({ project }: { project: Project }) {
               value={weekday}
               onChange={(e) => setWeekday(Number(e.target.value))}
             >
-              {WEEKDAYS.map((d, i) => (
-                <option key={d} value={i}>
-                  {d}
+              {weekdayOrder(firstDay).map((i) => (
+                <option key={i} value={i}>
+                  {WEEKDAYS[i]}
                 </option>
               ))}
             </select>

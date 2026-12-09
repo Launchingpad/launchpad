@@ -12,6 +12,7 @@ type Keys struct {
 	Git      *platform.GitKeyring
 	Push     *platform.PushKeyring
 	Slack    *platform.SlackKeyring
+	Webhook  *platform.WebhookKeyring
 	Backup   *platform.BackupKeyring
 }
 
@@ -33,6 +34,8 @@ func (k Keys) has(ring string) bool {
 		return k.Push != nil
 	case ringSlack:
 		return k.Slack != nil
+	case ringWebhook:
+		return k.Webhook != nil
 	case ringBackup:
 		return k.Backup != nil
 	}
@@ -54,6 +57,8 @@ func (k Keys) open(s Sealed, r *row, blob []byte) ([]byte, error) {
 		return k.Push.OpenFor(col, s.Scope(r), blob)
 	case ringSlack:
 		return k.Slack.OpenFor(col, s.Scope(r), blob)
+	case ringWebhook:
+		return k.Webhook.OpenFor(col, s.Scope(r), blob)
 	default:
 		return k.Backup.Open(col, s.Scope(r), blob)
 	}
@@ -74,6 +79,8 @@ func (k Keys) seal(s Sealed, r *row, pt []byte) ([]byte, error) {
 		return k.Push.SealFor(col, s.Scope(r), pt), nil
 	case ringSlack:
 		return k.Slack.SealFor(col, s.Scope(r), pt), nil
+	case ringWebhook:
+		return k.Webhook.SealFor(col, s.Scope(r), pt), nil
 	default:
 		return k.Backup.Seal(col, s.Scope(r), pt)
 	}

@@ -29,8 +29,19 @@ func refuseAgents(next http.Handler) http.Handler {
 func refuseAgentsWith(msg string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if p, ok := auth.PrincipalFrom(r.Context()); ok && p.IsAgent {
+			p, ok := auth.PrincipalFrom(r.Context())
+			if ok && p.IsAgent {
 				httpx.WriteError(w, http.StatusForbidden, httpx.CodeForbidden, msg)
+				return
+			}
+			// A team-limited token (LAUN-300, decisions-T67 #10) never reaches the
+			// owner's delivery and notification settings: delivery follows the
+			// OWNER's access, so a webhook, a push device or a follow set through
+			// a token limited to ORB would carry the owner's other teams out.
+			// Every route that is refused to agents is refused here too, in this
+			// one place, so a new notification route gets both.
+			if ok && p.TeamLimited {
+				httpx.WriteError(w, http.StatusForbidden, httpx.CodeForbidden, "not available to a team-limited token")
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -104,6 +115,57 @@ func (s *Server) setFollow(w http.ResponseWriter, r *http.Request, f func(ctx co
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// The caller's own project follows (LAUN-277, decisions-T73). The project is
+// found with the caller's team access: a hidden project is 404 like a missing one.
+
+func (s *Server) listProjectFollows(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	out, err := s.notify.ListProjectFollows(r.Context(), o, p.UserID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) followProject(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var in notify.ProjectFollowInput
+	// The body is optional: an empty one (also a chunked one with no bytes) is "no choices named".
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		var he *httpx.Error
+		if !errors.As(err, &he) || he.Msg != "request body is empty" {
+			s.fail(w, r, err)
+			return
+		}
+	}
+	out, err := s.notify.FollowProject(r.Context(), o, p.UserID, pid, in)
+	if err != nil {
+		s.fail(w, r, pathGone(err))
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) unfollowProject(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if err := s.notify.UnfollowProject(r.Context(), o, p.UserID, pid); err != nil {
+		s.fail(w, r, pathGone(err))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // pathGone turns a write that lost a race with a delete into 404: the row is
 // named in the path, not in a body (LAUN-191).
 func pathGone(err error) error {
@@ -158,6 +220,59 @@ func (s *Server) deleteIssueSubscription(w http.ResponseWriter, r *http.Request)
 	issueID, err := s.svc.ResolveIssueID(r.Context(), o, chi.URLParam(r, "issue"))
 	if err == nil {
 		err = s.notify.DeleteSubscription(r.Context(), o.ID, p.UserID, issueID)
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// resolveDocumentForBell resolves the document of the path under the caller's
+// own team access (a hidden or other-org document is 404).
+func (s *Server) resolveDocumentForBell(r *http.Request) (uuid.UUID, error) {
+	o, _ := ctxOrgPrincipal(r)
+	d, err := s.svc.GetDocument(r.Context(), o, chi.URLParam(r, "document"))
+	return d.ID, err
+}
+
+// The subscribe bell on a document (LAUN-395, decisions-T134): own row, agents
+// refused by the router, no event.
+func (s *Server) getDocumentSubscription(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	id, err := s.resolveDocumentForBell(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	sub, err := s.notify.GetDocumentSubscription(r.Context(), o.ID, p.UserID, id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, sub)
+}
+
+func (s *Server) putDocumentSubscription(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	id, err := s.resolveDocumentForBell(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	sub, err := s.notify.SubscribeDocument(r.Context(), o.ID, p.UserID, id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, sub)
+}
+
+func (s *Server) deleteDocumentSubscription(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	id, err := s.resolveDocumentForBell(r)
+	if err == nil {
+		err = s.notify.UnsubscribeDocument(r.Context(), o.ID, p.UserID, id)
 	}
 	if err != nil {
 		s.fail(w, r, err)

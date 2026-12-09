@@ -74,11 +74,14 @@ describe('settings entry points and gating', () => {
         .map((a) => a.textContent),
     ).toEqual([
       'Notifications',
+      'Profile',
       'Sessions',
       'Connected accounts',
       'Mobile devices',
       'Personal webhooks',
+      'Calendar',
       'Appearance',
+      'Preferences',
     ]);
     expect(screen.queryByRole('heading', { name: 'Teams' })).not.toBeInTheDocument();
   });
@@ -127,14 +130,18 @@ describe('settings entry points and gating', () => {
         .map((a) => a.textContent),
     ).toEqual([
       'Notifications',
+      'Profile',
       'Sessions',
       'Connected accounts',
       'Mobile devices',
       'Personal webhooks',
+      'Calendar',
       'Appearance',
+      'Preferences',
       'Platform',
       'Move server',
       'Backups',
+      'Platform audit log',
     ]);
     expect(within(nav).getByRole('link', { name: 'Platform' })).toBeInTheDocument();
   });

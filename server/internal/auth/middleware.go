@@ -24,6 +24,7 @@ type Store interface {
 	GetOrgBySlug(ctx context.Context, slug string) (dbq.Org, error)
 	GetMembership(ctx context.Context, arg dbq.GetMembershipParams) (dbq.GetMembershipRow, error)
 	ListMemberTeamIDs(ctx context.Context, arg dbq.ListMemberTeamIDsParams) ([]uuid.UUID, error)
+	ListTokenTeamIDs(ctx context.Context, arg dbq.ListTokenTeamIDsParams) ([]uuid.UUID, error)
 }
 
 // TokenSource pulls a credential out of a request. found=false means "this
@@ -164,6 +165,7 @@ func (a *Authenticator) resolveToken(ctx context.Context, raw string, src TokenS
 		IsPlatformAdmin: row.IsPlatformAdmin,
 		TokenID:         row.ID,
 		TokenKind:       row.Kind,
+		TeamLimited:     row.TeamLimited && row.Kind == KindPAT,
 		Scopes:          scopes,
 		PinnedOrgID:     row.OrgID,
 		ExpiresAt:       row.ExpiresAt,
@@ -217,8 +219,19 @@ func (a *Authenticator) RequireOrgMember(next http.Handler) http.Handler {
 				return
 			}
 		}
-		o := &Org{ID: org.ID, Slug: org.Slug, Name: org.Name, Role: m.Role,
-			Access: NewTeamAccess(m.Role, m.TeamAccess, teamIDs)}
+		role, access := m.Role, NewTeamAccess(m.Role, m.TeamAccess, teamIDs)
+		if p.TeamLimited {
+			// A team-limited token (T67) sees the owner's teams that are also
+			// its own, and acts as a plain member. It never widens.
+			tids, err := a.store.ListTokenTeamIDs(ctx, dbq.ListTokenTeamIDsParams{OrgID: org.ID, TokenID: p.TokenID})
+			if err != nil {
+				a.log.ErrorContext(ctx, "token teams lookup failed", "err", err)
+				httpx.WriteError(w, http.StatusInternalServerError, httpx.CodeInternal, "internal error")
+				return
+			}
+			role, access = LimitedRole, access.Narrow(tids)
+		}
+		o := &Org{ID: org.ID, Slug: org.Slug, Name: org.Name, Role: role, Access: access}
 		next.ServeHTTP(w, r.WithContext(WithOrg(ctx, o)))
 	})
 }

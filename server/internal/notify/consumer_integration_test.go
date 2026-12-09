@@ -950,3 +950,27 @@ func (w *world) teamID() uuid.UUID {
 	}
 	return id
 }
+
+// LAUN-259 (decisions-T74 #10): a move made by the sub-issue automation has no
+// actor, but the person whose change started the cascade (automationActor) gets
+// no "state changed" for the sub-issues; the others still do.
+func TestConsume_AutomationActorIsSkipped(t *testing.T) {
+	w := newWorld(t)
+	w.exec(`UPDATE teams SET auto_close_children = true WHERE org_id = $1`, w.org.ID)
+	p := w.createIssue("alice", tracker.CreateIssueInput{Title: "parent"})
+	w.createIssue("alice", tracker.CreateIssueInput{Title: "c1", Assignee: "bob", Parent: p.Identifier})
+	w.createIssue("alice", tracker.CreateIssueInput{Title: "c2", Assignee: "chen", Parent: p.Identifier})
+	w.run()
+	w.clear()
+	w.updateIssue("chen", p.Identifier, tracker.UpdateIssueInput{State: str("Done")})
+	w.run()
+	got := w.got()
+	for _, g := range got {
+		if strings.HasPrefix(g, "chen:") {
+			t.Fatalf("the person who closed the parent was notified: %v", got)
+		}
+	}
+	if !slices.Contains(got, "bob:state_change") {
+		t.Fatalf("bob, assignee of a closed sub-issue, got nothing: %v", got)
+	}
+}

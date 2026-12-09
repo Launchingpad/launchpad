@@ -28,22 +28,50 @@ import (
 var hiddenKinds = []string{
 	events.IssueCreated, events.IssueUpdated, events.IssueDeleted,
 	events.CommentCreated, events.CommentUpdated, events.CommentDeleted,
-	events.RelationCreated, events.RelationDeleted, events.AttachmentCreated,
+	events.RelationCreated, events.RelationDeleted, events.AttachmentCreated, events.AttachmentDeleted,
 	events.TeamCreated, events.TeamUpdated, events.TeamDeleted,
 	events.ProjectCreated, events.ProjectUpdated, events.ProjectDeleted, events.ProjectUpdateCreated,
-	events.MilestoneCreated, events.MilestoneUpdated, events.DocumentCreated, events.DocumentUpdated,
-	events.LabelCreated, events.AgentGuidanceUpdated, events.CycleUpdated,
+	events.ProjectResourceCreated, events.ProjectResourceUpdated, events.ProjectResourceDeleted, events.ProjectResourceReordered,
+	events.MilestoneCreated, events.MilestoneUpdated, events.MilestoneDeleted, events.MilestoneConverted, events.DocumentCreated, events.DocumentUpdated,
+	events.LabelCreated, events.LabelUpdated, events.LabelDeleted, events.AgentGuidanceUpdated, events.CycleUpdated,
 	events.ProductCreated, events.ProductUpdated, events.ProductTeamsChanged, events.ProductDeleted,
+	events.ProjectTemplateCreated, events.ProjectTemplateUpdated, events.ProjectTemplateDeleted,
+	events.IssueTemplateCreated, events.IssueTemplateUpdated, events.IssueTemplateDeleted,
+	events.DocumentTemplateCreated, events.DocumentTemplateUpdated, events.DocumentTemplateDeleted,
 }
 
 // uncoveredKinds may have a team scope but are not made by the test below,
 // with the reason. A new event type with a team scope must go in one of the
 // two lists, so it cannot be forgotten.
 var uncoveredKinds = map[string]string{
-	events.CycleCreated:     "made by the cycle job (MaintainCycles); its scope comes from emitAll with the team, as cycle.updated",
-	events.CycleCompleted:   "made by the cycle job and POST /cycles/{cycle}/complete; same emitAll path as cycle.updated",
-	events.CycleDeleted:     "DELETE /cycles/{cycle} needs a contiguous chain; same emitAll path as cycle.updated",
-	events.ProjectUpdateDue: "made by the update schedule job; projectEventScope, as project_update.created",
+	events.CycleCreated:             "made by the cycle job (MaintainCycles); its scope comes from emitAll with the team, as cycle.updated",
+	events.CycleCompleted:           "made by the cycle job and POST /cycles/{cycle}/complete; same emitAll path as cycle.updated",
+	events.CycleDeleted:             "DELETE /cycles/{cycle} needs a contiguous chain; same emitAll path as cycle.updated",
+	events.ProjectUpdateDue:         "made by the update schedule job; projectEventScope, as project_update.created",
+	events.ReactionAdded:            "TestReactions_EventScope (reactions_integration_test.go) reacts in the hidden team and checks the scope",
+	events.ReactionRemoved:          "TestReactions_EventScope, as reaction.added",
+	events.ProjectDependencyCreated: "TestProjectDependencies_HiddenProjects checks the scope (all teams of both projects)",
+	events.ProjectDependencyDeleted: "as project_dependency.created",
+	events.ProjectMemberAdded:       "TestProjectMembers_HiddenTeam (project_members_integration_test.go) adds and removes a member of the hidden project and checks the scope",
+	events.ProjectMemberRemoved:     "TestProjectMembers_HiddenTeam, as project.member_added",
+	events.ProjectUpdateEdited:      "TestProjectUpdateEditDelete_HiddenTeam (project_updates_edit_integration_test.go) checks the scope",
+	events.ProjectUpdateDeleted:     "TestProjectUpdateEditDelete_HiddenTeam, as project_update.updated",
+	events.InitiativeCreated:        "TestInitiatives_EventScope (initiatives_integration_test.go) makes and reads them in the hidden team",
+	events.InitiativeUpdated:        "TestInitiatives_EventScope, as initiative.created",
+	events.InitiativeDeleted:        "TestInitiatives_EventScope, as initiative.created",
+	events.InitiativeUpdateCreated:  "TestInitiativeUpdates_HiddenLeadTeam (initiative_updates_integration_test.go) posts, edits and deletes in the hidden team and checks the scope",
+	events.InitiativeUpdateEdited:   "TestInitiativeUpdates_HiddenLeadTeam, as initiative_update.created",
+	events.InitiativeUpdateDeleted:  "TestInitiativeUpdates_HiddenLeadTeam, as initiative_update.created",
+	events.IssueMoved:               "TestMoveIssue_TeamAccess (move_issue_integration_test.go) moves an issue between a visible and a hidden team and checks both scopes",
+	events.DashboardCreated:         "TestDashboards_VisibilityAndHiddenTeam makes a team dashboard in the hidden team and checks the stored scope and team",
+	events.DashboardUpdated:         "same emitDash path as dashboard.created (TestDashboards_*)",
+	events.DashboardDeleted:         "same emitDash path as dashboard.created (TestDashboards_*)",
+	events.CustomerRequestCreated:   "TestCustomerRequests_HiddenTeam checks the scope of the request on the hidden issue (any, the team)",
+	events.CustomerRequestUpdated:   "same requestEventScope call as customer_request.created",
+	events.CustomerRequestDeleted:   "same requestEventScope call as customer_request.created",
+	events.ReleaseCreated:           "TestReleases_* (releases_integration_test.go); every release event goes through emitAll with ScopeTeams(team)",
+	events.ReleaseUpdated:           "as release.created",
+	events.ReleaseDeleted:           "as release.created",
 	events.ChatServiceUpdated: "needs the chat test env (newChatEnv); the scope is the service's team, " +
 		"shown by the emitChat code and checkScope (any only)",
 }
@@ -169,17 +197,41 @@ func (f *teamFixture) makeEventKinds(t *testing.T) tracker.Issue {
 	do("POST", "/issues/"+f.visible+"/relations", map[string]any{"type": "blocks", "issue": hid["issue"]}, http.StatusCreated).json(t, &id)
 	cross := id.ID
 	do("PATCH", "/comments/"+hid["comment"], map[string]any{"body": "hidden comment edited"}, http.StatusOK)
-	do("POST", "/issues/"+hid["issue"]+"/attachments", map[string]any{"kind": "link", "url": "https://git.example.com/mr/7"}, http.StatusCreated)
+	do("POST", "/issues/"+hid["issue"]+"/attachments", map[string]any{"kind": "link", "url": "https://git.example.com/mr/7"}, http.StatusCreated).json(t, &id)
+	do("DELETE", "/attachments/"+id.ID.String(), nil, http.StatusNoContent)
 	do("PATCH", "/teams/HID", map[string]any{"name": "Hidden team"}, http.StatusOK)
 	do("PATCH", "/projects/"+hid["project"], map[string]any{"description": "hidden words"}, http.StatusOK)
 	do("POST", "/projects/"+hid["project"]+"/updates", map[string]any{"health": "on_track"}, http.StatusCreated)
+	// LAUN-276: the four resource events, in the hidden project (its team is HID).
+	do("POST", "/projects/"+hid["project"]+"/resources", map[string]any{"label": "Spec", "url": "https://example.com/spec"}, http.StatusCreated).json(t, &id)
+	do("PATCH", "/projects/"+hid["project"]+"/resources/"+id.ID.String(), map[string]any{"label": "Spec two"}, http.StatusOK)
+	do("PUT", "/projects/"+hid["project"]+"/resources/order", map[string]any{"ids": []string{id.ID.String()}}, http.StatusOK)
+	do("DELETE", "/projects/"+hid["project"]+"/resources/"+id.ID.String(), nil, http.StatusNoContent)
 	do("PATCH", "/milestones/"+hid["milestone"], map[string]any{"name": "Hidden step two"}, http.StatusOK)
+	do("POST", "/milestones", map[string]any{"projectId": hid["project"], "name": "Hidden step three"}, http.StatusCreated).json(t, &id)
+	do("DELETE", "/milestones/"+id.ID.String(), nil, http.StatusNoContent)
+	do("POST", "/milestones", map[string]any{"projectId": hid["project"], "name": "Hidden step four"}, http.StatusCreated).json(t, &id)
+	do("POST", "/milestones/"+id.ID.String()+"/convert", nil, http.StatusCreated)
 	do("PATCH", "/documents/"+hid["document"], map[string]any{"title": "Hidden doc two"}, http.StatusOK)
 	do("POST", "/documents/"+hid["document"]+"/comments", map[string]any{"body": "hidden doc note"}, http.StatusCreated).json(t, &id)
 	do("DELETE", "/comments/"+id.ID.String(), nil, http.StatusNoContent)
-	do("POST", "/labels", map[string]any{"name": "hidden-label-two", "team": "HID"}, http.StatusCreated)
+	do("POST", "/labels", map[string]any{"name": "hidden-label-two", "team": "HID"}, http.StatusCreated).json(t, &id)
+	do("PATCH", "/labels/"+id.ID.String(), map[string]any{"color": "#123456"}, http.StatusOK) // LAUN-406
+	do("DELETE", "/labels/"+id.ID.String(), nil, http.StatusNoContent)
 	do("PUT", "/agent-guidance", map[string]any{"text": "hidden team guidance", "team": "HID"}, http.StatusOK)
 	do("PATCH", "/cycles/"+hid["cycle"], map[string]any{"name": "Hidden sprint"}, http.StatusOK)
+	// LAUN-278: a template of the hidden team, changed; another made and deleted.
+	do("PATCH", "/project-templates/"+hid["ptemplate"], map[string]any{"name": "secret-ptemplate two"}, http.StatusOK)
+	do("POST", "/project-templates", map[string]any{"team": "HID", "name": "ptpl gone"}, http.StatusCreated).json(t, &id)
+	do("DELETE", "/project-templates/"+id.ID.String(), nil, http.StatusNoContent)
+	// LAUN-383: a document template of the hidden team, changed; another made and deleted.
+	do("PATCH", "/document-templates/"+hid["dtemplate"], map[string]any{"name": "secret-dtemplate two"}, http.StatusOK)
+	do("POST", "/document-templates", map[string]any{"team": "HID", "name": "dtpl gone"}, http.StatusCreated).json(t, &id)
+	do("DELETE", "/document-templates/"+id.ID.String(), nil, http.StatusNoContent)
+	// LAUN-255: a template of the hidden team, changed; another made and deleted.
+	do("PATCH", "/issue-templates/"+hid["template"], map[string]any{"name": "secret-template two"}, http.StatusOK)
+	do("POST", "/issue-templates", map[string]any{"team": "HID", "name": "tpl gone"}, http.StatusCreated).json(t, &id)
+	do("DELETE", "/issue-templates/"+id.ID.String(), nil, http.StatusNoContent)
 	do("POST", "/products", map[string]any{"name": "Hidden product", "teams": []string{"HID"}}, http.StatusCreated).json(t, &id)
 	do("PATCH", "/products/"+id.ID.String(), map[string]any{"name": "Hidden product two"}, http.StatusOK)
 	do("POST", "/products", map[string]any{"name": "Hidden product three"}, http.StatusCreated).json(t, &id)

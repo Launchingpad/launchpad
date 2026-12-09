@@ -317,7 +317,12 @@ describe('the label picker on the issue page', () => {
     renderApp('/orbit/issue/ORB-1');
     await user.click(await screen.findByRole('button', { name: 'Add label' }));
     await waitFor(() => expect(heads()).toContain('Suggestions'));
-    const hit = api.calls.find((c) => c.method === 'GET' && c.url.searchParams.get('project') === 'p1');
+    const hit = api.calls.find(
+      (c) =>
+        c.method === 'GET' &&
+        c.url.pathname.endsWith('/issues') &&
+        c.url.searchParams.get('project') === 'p1',
+    );
     expect(hit?.url.searchParams.get('limit')).toBe('100');
   });
 

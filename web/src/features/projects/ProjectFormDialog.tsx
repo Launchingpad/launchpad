@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ApiError } from '../../api/errors';
 import { useOrgSlug } from '../../api/org';
-import { useMembers, useTeams } from '../../api/queries';
+import { useMembers, useMyPrefs, useTeams } from '../../api/queries';
+import { personHint, personName } from '../../lib/prefs';
 import { useProjectLabels } from '../../api/projectLabels';
+import { useProjectTemplates } from '../../api/projectTemplates';
+import { templateSummary } from '../settings/projectTemplateText';
 import type { CreateProjectInput, Project, UpdateProjectInput } from '../../api/types';
 import { uuid } from '../../lib/uuid';
-import { Avatar } from '../../ui/Avatar';
+import { PersonAvatar } from '../../ui/PersonName';
 import { ChipPicker } from '../../ui/ChipPicker';
 import { Dialog } from '../../ui/Dialog';
 import { IconClose, IconUser } from '../../ui/Icons';
@@ -47,7 +50,7 @@ export function replacesKey(err: unknown): boolean {
 type Errors = Partial<Record<ProjectField, string>>;
 
 /** The pills that open a panel. Only one panel is open at a time. */
-type Pop = 'status' | 'lead' | 'start' | 'target' | 'teams' | 'labels';
+type Pop = 'status' | 'lead' | 'start' | 'target' | 'teams' | 'labels' | 'template';
 
 const NAME_MS = 'Name this milestone or remove it.';
 const MS_FAILED = 'Could not create this milestone.';
@@ -99,6 +102,11 @@ export function ProjectFormDialog({
   const [target, setTarget] = useState(project?.targetDate ?? '');
   const [picked, setPicked] = useState<string[]>(project?.teams.map((t) => t.key) ?? []);
   const [labelIds, setLabelIds] = useState<string[]>(project?.labels.map((l) => l.id) ?? []);
+  // LAUN-278: the project template the person picked (create only). The server merges it; the form is prefilled
+  // from it so what is shown is what the template gives.
+  const templates = useProjectTemplates(!project);
+  const [templateId, setTemplateId] = useState('');
+  const template = templates.data?.find((t) => t.id === templateId);
   const [errors, setErrors] = useState<Errors>({});
   const [banner, setBanner] = useState<string | null>(null);
   const [pop, setPop] = useState<Pop | null>(null);
@@ -126,8 +134,29 @@ export function ProjectFormDialog({
 
   const memberList = useMemo(() => members.data ?? [], [members.data]);
   const leadMember = memberList.find((m) => m.username === lead);
-  const leadName = leadMember?.name ?? (lead && lead === project?.lead?.username ? project.lead.name : lead);
+  const { nameDisplay } = useMyPrefs();
+  const leadPerson = leadMember ?? (lead && lead === project?.lead?.username ? project.lead : undefined);
+  const leadName = leadPerson ? personName(leadPerson, nameDisplay) : lead;
   const teamList = teams.data ?? [];
+
+  /** Choose a template: it fills the fields that are still empty and never overwrites what the person typed. */
+  function pickTemplate(id: string) {
+    setTemplateId(id);
+    const t = templates.data?.find((x) => x.id === id);
+    if (!t) return;
+    if (description.trim() === '' && t.description) setDescription(t.description);
+    if (picked.length === 0) {
+      const keys = teamList.filter((x) => t.teamIds.includes(x.id)).map((x) => x.key);
+      if (keys.length) setPicked(keys);
+    }
+    if (labelIds.length === 0 && t.labelIds.length) setLabelIds(t.labelIds);
+    if (lead === '' && t.leadId) {
+      const m = memberList.find((x) => x.id === t.leadId);
+      if (m) setLead(m.username);
+    }
+    if (pickedStatus === null && t.statusId && statusList?.some((x) => x.id === t.statusId))
+      setPickedStatus(t.statusId);
+  }
 
   // The description grows with its text (jsdom has no layout: scrollHeight is 0 there and the rule holds).
   useEffect(() => {
@@ -256,12 +285,17 @@ export function ProjectFormDialog({
       let saved: Project | undefined = made ?? undefined;
       if (!project && !saved) {
         const input: CreateProjectInput = { name: n, teams: picked };
+        if (template) {
+          input.templateId = template.id;
+          // The form shows the template's labels: sending the set (even empty) keeps a label the person removed removed.
+          input.labelIds = sendLabels;
+        }
         if (statusId) input.statusId = statusId;
         if (description.trim()) input.description = description.trim();
         if (lead) input.lead = lead;
         if (start) input.startDate = start;
         if (target) input.targetDate = target;
-        if (sendLabels.length) input.labelIds = sendLabels;
+        if (!template && sendLabels.length) input.labelIds = sendLabels;
         try {
           saved = await create.mutateAsync({ input, idempotencyKey: key.current });
         } catch (err) {
@@ -379,16 +413,23 @@ export function ProjectFormDialog({
     () => [
       { id: '', label: 'No lead', icon: <IconUser /> },
       ...(lead && !leadMember
-        ? [{ id: lead, label: leadName, hint: lead, icon: <Avatar name={leadName} username={lead} /> }]
+        ? [
+            {
+              id: lead,
+              label: leadName,
+              ...(leadName !== lead ? { hint: lead } : {}),
+              icon: <PersonAvatar person={leadPerson ?? { name: lead, username: lead }} />,
+            },
+          ]
         : []),
       ...memberList.map((m) => ({
         id: m.username,
-        label: m.name,
-        hint: m.username,
-        icon: <Avatar name={m.name} username={m.username} />,
+        label: personName(m, nameDisplay),
+        hint: personHint(m, nameDisplay),
+        icon: <PersonAvatar person={m} />,
       })),
     ],
-    [lead, leadMember, leadName, memberList],
+    [lead, leadMember, leadName, leadPerson, memberList, nameDisplay],
   );
   const labelOptions = useMemo(() => {
     const all = projectLabels.data ?? [];
@@ -535,6 +576,26 @@ export function ProjectFormDialog({
             </span>
           )}
           <div ref={pillsRef} className={styles.pills} role="group" aria-label="Project properties">
+            {!project && (templates.data?.length ?? 0) > 0 && (
+              <ChipPicker
+                label="Template"
+                display={<span>{template ? template.name : 'Template'}</span>}
+                valueText={template?.name}
+                unset={!template}
+                placeholder="Choose a template…"
+                options={[
+                  { id: '', label: 'No template' },
+                  ...(templates.data ?? []).map((t) => ({
+                    id: t.id,
+                    label: t.name,
+                    hint: t.teamKey ?? 'Organisation',
+                  })),
+                ]}
+                selected={[templateId]}
+                onSelect={unlessPending((o) => pickTemplate(o.id))}
+                {...open('template')}
+              />
+            )}
             <ChipPicker
               label="Status"
               display={
@@ -554,7 +615,11 @@ export function ProjectFormDialog({
               label="Lead"
               display={
                 <>
-                  {lead ? <Avatar name={leadName} username={lead} /> : <IconUser />}
+                  {lead ? (
+                    <PersonAvatar person={leadPerson ?? { name: lead, username: lead }} />
+                  ) : (
+                    <IconUser />
+                  )}
                   <span>{lead ? leadName : 'Lead'}</span>
                 </>
               }
@@ -620,6 +685,12 @@ export function ProjectFormDialog({
               {...open('labels')}
             />
           </div>
+          {template && (
+            <p className={styles.labelHint} id="project-template-summary">
+              From the template “{template.name}”: {templateSummary(template)} are made with the project.
+              Dates the template sets count from today.
+            </p>
+          )}
           {labelIds.length >= MAX_LABELS && (
             <p className={styles.labelHint}>A project can have at most {MAX_LABELS} labels.</p>
           )}

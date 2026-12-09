@@ -122,6 +122,25 @@ func (q *Queries) DiscardGitPendingSecret(ctx context.Context, arg DiscardGitPen
 	return result.RowsAffected(), nil
 }
 
+const getGitIntegrationBaseURL = `-- name: GetGitIntegrationBaseURL :one
+SELECT base_url FROM git_integrations WHERE org_id = $1 AND id = $2
+`
+
+type GetGitIntegrationBaseURLParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// LAUN-243: the connection's web base URL, to check the host of a change
+// request URL a webhook payload or a backfill answer carries.
+// scope: system
+func (q *Queries) GetGitIntegrationBaseURL(ctx context.Context, arg GetGitIntegrationBaseURLParams) (string, error) {
+	row := q.db.QueryRow(ctx, getGitIntegrationBaseURL, arg.OrgID, arg.ID)
+	var base_url string
+	err := row.Scan(&base_url)
+	return base_url, err
+}
+
 const getGitIntegrationToken = `-- name: GetGitIntegrationToken :one
 SELECT provider, mode, base_url, api_base_url, token_enc, updated_at
 FROM git_integrations WHERE org_id = $1 AND id = $2

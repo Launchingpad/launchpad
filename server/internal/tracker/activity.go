@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +20,7 @@ const (
 	ActTitle          = "title"
 	ActDescription    = "description"
 	ActAssignee       = "assignee"
+	ActDelegate       = "delegate" // LAUN-265 (decisions-T104)
 	ActPriority       = "priority"
 	ActEstimate       = "estimate"
 	ActDueDate        = "dueDate"
@@ -34,6 +36,14 @@ const (
 	ActMRLinked = "mrLinked"
 	ActMRMerged = "mrMerged"
 	ActMRClosed = "mrClosed"
+	// LAUN-257 (decisions-T80): an issue archived or restored. No values.
+	ActArchived   = "archived"
+	ActUnarchived = "unarchived"
+	// LAUN-256 (decisions-T93 #31): an issue moved to another team; from and
+	// to are {id, key, name, identifier} snapshots of the two teams.
+	ActTeam = "team"
+	// LAUN-281 (decisions-T94 #9): a Triage decision. to = {action, of?}; no comment text.
+	ActTriage = "triage"
 )
 
 // Activity is one recorded change of an issue. From and To are small JSON
@@ -43,10 +53,13 @@ type Activity struct {
 	ID        uuid.UUID       `json:"id"`
 	Kind      string          `json:"kind"`
 	Actor     *UserRef        `json:"actor"`
-	Source    string          `json:"source"` // api | gitlab | github | bitbucket | import | system
+	Source    string          `json:"source"` // api | gitlab | github | bitbucket | import | system | triage_rule
 	From      json.RawMessage `json:"from"`
 	To        json.RawMessage `json:"to"`
 	CreatedAt time.Time       `json:"createdAt"`
+	// RuleName is the name of the triage rule that made the change
+	// (source triage_rule, LAUN-282), as it was then; else null.
+	RuleName *string `json:"ruleName"`
 }
 
 // activityRow is a change to write.
@@ -219,7 +232,7 @@ func (s *Service) ListActivity(ctx context.Context, org *auth.Org, issueRef stri
 		}
 		page.Items = append(page.Items, Activity{
 			ID: r.ID, Kind: r.Kind, Actor: userRef(r.ActorID, r.ActorUsername, r.ActorName),
-			Source: r.Source, From: r.FromValue, To: r.ToValue, CreatedAt: r.CreatedAt,
+			Source: r.Source, From: r.FromValue, To: r.ToValue, CreatedAt: r.CreatedAt, RuleName: r.RuleName,
 		})
 	}
 	if err := s.redactActivity(ctx, org, page.Items); err != nil {
@@ -235,6 +248,10 @@ type snapRef struct {
 	Issue *struct {
 		ID *uuid.UUID `json:"id"`
 	} `json:"issue"`
+	// Of is the original of a triage duplicate row (LAUN-281).
+	Of *struct {
+		ID *uuid.UUID `json:"id"`
+	} `json:"of"`
 }
 
 // snapID is the id a stored snapshot names, or nil (null, a plain value, or
@@ -246,6 +263,12 @@ func snapID(kind string, raw json.RawMessage) *uuid.UUID {
 	var r snapRef
 	if json.Unmarshal(raw, &r) != nil {
 		return nil
+	}
+	if kind == ActTriage {
+		if r.Of == nil {
+			return nil
+		}
+		return r.Of.ID
 	}
 	if kind == ActRelationRemove {
 		if r.Issue == nil {
@@ -282,10 +305,12 @@ func (s *Service) redactActivity(ctx context.Context, org *auth.Org, items []Act
 	ids := map[string][]uuid.UUID{}
 	kindOf := func(k string) string {
 		switch k {
-		case ActParent, ActRelationRemove:
+		case ActParent, ActRelationRemove, ActTriage:
 			return "issue"
-		case ActProject, ActMilestone, ActCycle:
+		case ActProject, ActMilestone, ActCycle, ActTeam:
 			return k
+		case ActLabelAdded, ActLabelRemoved:
+			return "label"
 		}
 		return ""
 	}
@@ -309,6 +334,18 @@ func (s *Service) redactActivity(ctx context.Context, org *auth.Org, items []Act
 			visible[id] = true
 		}
 		return nil
+	}
+	// A team snapshot is visible when the caller sees that team (decisions-T93
+	// #31); a restricted caller's visible set is org.Access, no query needed.
+	for _, id := range ids[ActTeam] {
+		if slices.Contains(scopeIDs, id) {
+			visible[id] = true
+		}
+	}
+	if len(ids["label"]) > 0 {
+		if err := mark(s.q.ListVisibleLabelIDs(ctx, dbq.ListVisibleLabelIDsParams{OrgID: org.ID, Ids: ids["label"], AllTeams: scopeAll, TeamIds: scopeIDs})); err != nil {
+			return err
+		}
 	}
 	if len(ids["issue"]) > 0 {
 		rows, err := s.q.ListIssueRefs(ctx, dbq.ListIssueRefsParams{OrgID: org.ID, Ids: ids["issue"], AllTeams: scopeAll, TeamIds: scopeIDs})
@@ -341,6 +378,11 @@ func (s *Service) redactActivity(ctx context.Context, org *auth.Org, items []Act
 		if kindOf(a.Kind) == "" {
 			continue
 		}
+		if a.Kind == ActTriage {
+			// Only the original is hidden (decisions-T94 #9): the action stays, `of` becomes null.
+			a.To = redactTriageOf(a.To, visible)
+			continue
+		}
 		// A snapshot with no id this code can read is null too (fail closed).
 		if hide(a.Kind, a.From, visible) {
 			a.From = null
@@ -350,6 +392,28 @@ func (s *Service) redactActivity(ctx context.Context, org *auth.Org, items []Act
 		}
 	}
 	return nil
+}
+
+// redactTriageOf nulls "of" of a triage row when the caller cannot see that issue (T20 #43). A row with
+// no "of" (accept, decline) is unchanged; a row whose JSON this code cannot read fails closed to null.
+func redactTriageOf(raw json.RawMessage, visible map[uuid.UUID]bool) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return json.RawMessage("null")
+	}
+	of, ok := m["of"]
+	if !ok || string(of) == "null" {
+		return raw
+	}
+	if id := snapID(ActTriage, raw); id != nil && visible[*id] {
+		return raw
+	}
+	m["of"] = json.RawMessage("null")
+	out, err := json.Marshal(m)
+	if err != nil {
+		return json.RawMessage("null")
+	}
+	return out
 }
 
 // ParseActivityQuery reads limit and cursor of the activity list.
@@ -385,6 +449,7 @@ func (s *Service) fieldActivity(ctx context.Context, q *dbq.Queries, orgID uuid.
 		snap     snapFn
 	}{
 		{ActAssignee, cur.AssigneeID, next.AssigneeID, func(id *uuid.UUID) (any, error) { return snapUser(ctx, q, id) }},
+		{ActDelegate, cur.DelegateID, next.DelegateID, func(id *uuid.UUID) (any, error) { return snapUser(ctx, q, id) }},
 		{ActParent, cur.ParentID, next.ParentID, func(id *uuid.UUID) (any, error) { return snapIssue(ctx, s, q, orgID, id) }},
 		{ActProject, cur.ProjectID, next.ProjectID, func(id *uuid.UUID) (any, error) { return snapProject(ctx, q, orgID, id) }},
 		{ActMilestone, cur.MilestoneID, next.MilestoneID, func(id *uuid.UUID) (any, error) { return snapMilestone(ctx, q, orgID, id) }},

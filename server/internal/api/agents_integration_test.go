@@ -360,3 +360,110 @@ func TestAgents_DeleteRefusals(t *testing.T) {
 		t.Fatal("the shared agent was deleted")
 	}
 }
+
+// PATCH /orgs/{org}/agents/{user} (LAUN-417, decisions-T47 #11).
+
+// TestAgents_Patch: rename and deactivate; the token stops working while the
+// agent is deactivated and works again after; no event; the audit row holds
+// ids and one word.
+func TestAgents_Patch(t *testing.T) {
+	e := newEnvWith(t, envOpts{logLevel: -4})
+	var m tracker.Member
+	e.must(201, e.do("POST", agentsPath, e.chen, map[string]any{"username": "bot", "name": "Bot"})).json(t, &m)
+	var tok tracker.CreatedToken
+	e.must(201, e.do("POST", "/api/v1/orgs/orbit/tokens", e.chen, map[string]any{"name": "mcp", "scopes": []string{"read"}, "user": "bot", "expiresInDays": 30})).json(t, &tok)
+	e.must(200, e.do("GET", "/api/v1/me", tok.Secret, nil))
+	eventsBefore := e.countRows(`SELECT count(*) FROM events`)
+
+	// Scope: a member agent and an agent's own token are 403.
+	e.must(403, e.do("PATCH", agentsPath+"/bot", e.claude, map[string]any{"name": "X"}))
+	e.must(403, e.do("PATCH", agentsPath+"/bot", tok.Secret, map[string]any{"name": "X"}))
+
+	var got tracker.Member
+	e.must(200, e.do("PATCH", agentsPath+"/"+m.ID.String(), e.chen, map[string]any{"name": "  Renamed  "})).json(t, &got)
+	if got.Name != "Renamed" || got.DeactivatedAt != nil || !got.IsAgent || got.Username != "bot" {
+		t.Fatalf("after rename %+v", got)
+	}
+	e.must(200, e.do("PATCH", agentsPath+"/bot", e.chen, map[string]any{"active": false})).json(t, &got)
+	if got.DeactivatedAt == nil || got.Name != "Renamed" {
+		t.Fatalf("after deactivate %+v", got)
+	}
+	e.must(401, e.do("GET", "/api/v1/me", tok.Secret, nil))
+	// The same state again is 200 and writes no second audit row.
+	rows := e.countRows(`SELECT count(*) FROM audit_log WHERE action = 'agent.updated'`)
+	e.must(200, e.do("PATCH", agentsPath+"/bot", e.chen, map[string]any{"active": false}))
+	if n := e.countRows(`SELECT count(*) FROM audit_log WHERE action = 'agent.updated'`); n != rows {
+		t.Fatalf("a no-op wrote an audit row: %d -> %d", rows, n)
+	}
+	// active: true on an agent that is not deactivated: 200, no change, no row.
+	var live tracker.Member
+	e.must(201, e.do("POST", agentsPath, e.chen, map[string]any{"username": "live", "name": "Live"})).json(t, &live)
+	rows = e.countRows(`SELECT count(*) FROM audit_log WHERE action = 'agent.updated'`)
+	e.must(200, e.do("PATCH", agentsPath+"/live", e.chen, map[string]any{"active": true})).json(t, &got)
+	if got.DeactivatedAt != nil || got.Name != "Live" {
+		t.Fatalf("active:true on an active agent changed it: %+v", got)
+	}
+	if n := e.countRows(`SELECT count(*) FROM audit_log WHERE action = 'agent.updated'`); n != rows {
+		t.Fatalf("active:true on an active agent wrote an audit row: %d -> %d", rows, n)
+	}
+	e.must(200, e.do("PATCH", agentsPath+"/bot", e.chen, map[string]any{"active": true, "name": "Back"})).json(t, &got)
+	if got.DeactivatedAt != nil || got.Name != "Back" {
+		t.Fatalf("after reactivate %+v", got)
+	}
+	e.must(200, e.do("GET", "/api/v1/me", tok.Secret, nil))
+
+	if n := e.countRows(`SELECT count(*) FROM events`); n != eventsBefore {
+		t.Fatalf("events %d -> %d: the edit emits none", eventsBefore, n)
+	}
+	for detail, want := range map[string]int{"renamed": 1, "deactivated": 1, "changed": 1} {
+		if n := e.countRows(`SELECT count(*) FROM audit_log WHERE action = 'agent.updated' AND subject_id = $1 AND detail = $2`, m.ID, detail); n != want {
+			t.Fatalf("audit detail %s: %d rows, want %d", detail, n, want)
+		}
+	}
+	logs := e.logs.String()
+	if !strings.Contains(logs, "audit: agent updated") || strings.Contains(logs, tok.Secret) {
+		t.Fatalf("audit line missing or leaks:\n%s", logs)
+	}
+	// Bad bodies.
+	e.must(400, e.do("PATCH", agentsPath+"/bot", e.chen, map[string]any{}))
+	e.must(400, e.do("PATCH", agentsPath+"/bot", e.chen, map[string]any{"name": "   "}))
+	e.must(400, e.do("PATCH", agentsPath+"/bot", e.chen, map[string]any{"name": strings.Repeat("x", 201)}))
+	e.must(400, e.do("PATCH", agentsPath+"/bot", e.chen, map[string]any{"username": "other"}))
+	e.must(400, e.do("PATCH", agentsPath+"/bot", e.chen, map[string]any{"email": "a@example.com"}))
+}
+
+// TestAgents_PatchRefusals: a human, an unknown name and another org's agent
+// are 404 and nothing changes.
+func TestAgents_PatchRefusals(t *testing.T) {
+	e := newEnv(t)
+	chen := e.user("chen")
+	acmeID := e.newOrg("acme", "ACM")
+	e.addMember(acmeID, chen.ID, "admin")
+	unpinned, _ := e.newToken(chen.ID, tokenOpts{})
+	var other tracker.Member
+	e.must(201, e.do("POST", "/api/v1/orgs/acme/agents", unpinned, map[string]any{"username": "acme-bot", "name": "A"})).json(t, &other)
+
+	body := map[string]any{"name": "Hacked", "active": false}
+	e.must(404, e.do("PATCH", agentsPath+"/chen", e.chen, body)).errCode(t)
+	e.must(404, e.do("PATCH", agentsPath+"/"+chen.ID.String(), e.chen, body))
+	e.must(404, e.do("PATCH", agentsPath+"/nobody", e.chen, body))
+	e.must(404, e.do("PATCH", agentsPath+"/acme-bot", e.chen, body))
+	e.must(404, e.do("PATCH", agentsPath+"/"+other.ID.String(), e.chen, body))
+	e.must(404, e.do("PATCH", "/api/v1/orgs/acme/agents/claude", unpinned, body))
+	if n := e.countRows(`SELECT count(*) FROM users WHERE name = 'Hacked' OR (deactivated_at IS NOT NULL)`); n != 0 {
+		t.Fatalf("%d users changed by a refused patch", n)
+	}
+	if n := e.countRows(`SELECT count(*) FROM audit_log WHERE action = 'agent.updated'`); n != 0 {
+		t.Fatalf("%d audit rows from refused patches", n)
+	}
+
+	// An agent that belongs to two orgs is not changed by one of them.
+	e.addMember(e.orgID, other.ID, "member")
+	e.must(409, e.do("PATCH", agentsPath+"/acme-bot", e.chen, body))
+	if n := e.countRows(`SELECT count(*) FROM users WHERE id = $1 AND name = 'A' AND deactivated_at IS NULL`, other.ID); n != 1 {
+		t.Fatal("the shared agent was changed")
+	}
+	if n := e.countRows(`SELECT count(*) FROM audit_log WHERE action = 'agent.updated'`); n != 0 {
+		t.Fatalf("%d audit rows after the 409", n)
+	}
+}

@@ -36,10 +36,28 @@ const proj = (over: Partial<Project> = {}): Project =>
     avatarUrl: null,
     emoji: null,
     issueCounts: { total: 0, scope: 0, done: 0, started: 0, canceled: 0 },
+    dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
     ...over,
   });
 
 const png = () => new File([new Uint8Array([137, 80, 78, 71])], 'logo.png', { type: 'image/png' });
+
+const emptyGraph = {
+  projectId: 'p',
+  startDate: null,
+  targetDate: null,
+  points: [],
+  weeks: [],
+  breakdown: { assignees: [], labels: [] },
+  prediction: {
+    status: 'not_enough_data',
+    velocity: null,
+    remainingPoints: null,
+    optimistic: null,
+    expected: null,
+    pessimistic: null,
+  },
+};
 
 function server(start: Project, extra: Record<string, Handler> = {}) {
   const cur = { v: start };
@@ -49,7 +67,10 @@ function server(start: Project, extra: Record<string, Handler> = {}) {
       'GET /api/v1/orgs/:org/projects/:project': () => ({ json: cur.v }),
       'GET /api/v1/orgs/:org/milestones': () => ({ json: page([]) }),
       'GET /api/v1/orgs/:org/projects/:project/updates': () => ({ json: page([]) }),
+      'GET /api/v1/orgs/:org/projects/:project/dependencies': () => ({ json: { blocks: [], blockedBy: [] } }),
+      'GET /api/v1/orgs/:org/projects/:project/resources': () => ({ json: page([]) }),
       'GET /api/v1/orgs/:org/issues': () => ({ json: page([]) }),
+      'GET /api/v1/orgs/:org/projects/:project/graph': () => ({ json: emptyGraph }),
       'POST /api/v1/orgs/:org/projects/:project/avatar/prepare': () => ({
         json: {
           uploadKey: 'org/o1/avatars/project/p/k1',

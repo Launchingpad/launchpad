@@ -406,3 +406,27 @@ func TestReadReview(t *testing.T) {
 		t.Errorf("missing: %v", err)
 	}
 }
+
+// LAUN-309: the list answer carries the reviewers; a MR without the field is
+// "not known" and never wipes the stored list.
+func TestChanges_Reviewers(t *testing.T) {
+	with := mr(1, "opened", 9, 9)
+	with["reviewers"] = []any{map[string]any{"username": "Review-Er"}, map[string]any{"username": "second"}}
+	f := gitapitest.NewFake(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/api/v4/projects/9/merge_requests" {
+			return false
+		}
+		js(w, 200, []any{with, mr(2, "opened", 9, 9)})
+		return true
+	})
+	pg, err := client(t, f).ListOpenChanges(context.Background(), scm.RepoRef{ID: "9"}, "")
+	if err != nil || len(pg.Items) != 2 {
+		t.Fatalf("%+v %v", pg, err)
+	}
+	if a := pg.Items[0]; !a.ReviewersKnown || strings.Join(a.Reviewers, ",") != "Review-Er,second" {
+		t.Errorf("with reviewers: %+v", a)
+	}
+	if b := pg.Items[1]; b.ReviewersKnown || len(b.Reviewers) != 0 {
+		t.Errorf("without the field: %+v", b)
+	}
+}

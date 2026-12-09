@@ -105,8 +105,12 @@ func TestDocumentScope(t *testing.T) {
 		if len(*args) != 2 || (*args)[0] != tc.all {
 			t.Errorf("%s: args = %v", tc.name, *args)
 		}
-		// A document with no project is org-level; otherwise it follows its project.
-		for _, want := range []string{"d.project_id IS NULL OR EXISTS", "dp.id = d.project_id", "$1::bool", "pst.team_id = ANY($2::uuid[])"} {
+		// No parent is org-level; a project, a team, an issue or a cycle parent
+		// follows its project or resolves to one team (decisions-T100 #5).
+		for _, want := range []string{"d.project_id IS NULL AND d.team_id IS NULL AND d.issue_id IS NULL AND d.cycle_id IS NULL AND d.initiative_id IS NULL",
+			"dp.id = d.project_id", "$1::bool", "pst.team_id = ANY($2::uuid[])", "d.team_id = ANY($2::uuid[])",
+			"di.id = d.issue_id", "di.team_id = ANY($2::uuid[])", "dc.id = d.cycle_id", "dc.team_id = ANY($2::uuid[])",
+			"dn.id = d.initiative_id", "dn.team_id IS NULL OR $1::bool OR dn.team_id = ANY($2::uuid[])"} {
 			if !strings.Contains(got, want) {
 				t.Errorf("%s: %q missing from %q", tc.name, want, got)
 			}

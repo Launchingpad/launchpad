@@ -29,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"devops/internal/audit"
 	"devops/internal/auth"
 	"devops/internal/database"
 	"devops/internal/dbq"
@@ -449,7 +450,8 @@ func (s *Service) Update(ctx context.Context, p *auth.Principal, in SettingsInpu
 		if err != nil {
 			return fmt.Errorf("update platform settings: %w", err)
 		}
-		return nil
+		// The audit row commits with the save (decisions-T126 #1).
+		return audit.Write(ctx, q, audit.Entry{Action: audit.PlatformSettingsSaved, ActorID: &uid, Via: audit.ViaFromKind(p.TokenKind)})
 	})
 	if err != nil {
 		return Settings{}, err

@@ -49,8 +49,8 @@ func (q *Queries) GetLabelsByIDs(ctx context.Context, arg GetLabelsByIDsParams) 
 }
 
 const insertIssueActivity = `-- name: InsertIssueActivity :exec
-INSERT INTO issue_activity (org_id, issue_id, actor_id, source, kind, "from", "to")
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+INSERT INTO issue_activity (org_id, issue_id, actor_id, source, kind, "from", "to", rule_name)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 `
 
 type InsertIssueActivityParams struct {
@@ -61,6 +61,7 @@ type InsertIssueActivityParams struct {
 	Kind      string
 	FromValue []byte
 	ToValue   []byte
+	RuleName  *string
 }
 
 // scope: resolved
@@ -73,13 +74,14 @@ func (q *Queries) InsertIssueActivity(ctx context.Context, arg InsertIssueActivi
 		arg.Kind,
 		arg.FromValue,
 		arg.ToValue,
+		arg.RuleName,
 	)
 	return err
 }
 
 const listIssueActivity = `-- name: ListIssueActivity :many
 SELECT a.id, a.actor_id, u.username AS actor_username, u.name AS actor_name,
-       a.source, a.kind, a."from" AS from_value, a."to" AS to_value, a.created_at
+       a.source, a.kind, a."from" AS from_value, a."to" AS to_value, a.created_at, a.rule_name
 FROM issue_activity a
 LEFT JOIN users u ON u.id = a.actor_id
 WHERE a.org_id = $1 AND a.issue_id = $2
@@ -106,6 +108,7 @@ type ListIssueActivityRow struct {
 	FromValue     []byte
 	ToValue       []byte
 	CreatedAt     time.Time
+	RuleName      *string
 }
 
 // scope: resolved
@@ -135,6 +138,7 @@ func (q *Queries) ListIssueActivity(ctx context.Context, arg ListIssueActivityPa
 			&i.FromValue,
 			&i.ToValue,
 			&i.CreatedAt,
+			&i.RuleName,
 		); err != nil {
 			return nil, err
 		}
@@ -162,6 +166,47 @@ type ListVisibleCycleIDsParams struct {
 // scope: team
 func (q *Queries) ListVisibleCycleIDs(ctx context.Context, arg ListVisibleCycleIDsParams) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, listVisibleCycleIDs,
+		arg.OrgID,
+		arg.Ids,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listVisibleLabelIDs = `-- name: ListVisibleLabelIDs :many
+SELECT l.id FROM labels l
+WHERE l.org_id = $1 AND l.id = ANY($2::uuid[])
+  AND (l.team_id IS NULL OR ($3::bool OR l.team_id = ANY($4::uuid[])))
+`
+
+type ListVisibleLabelIDsParams struct {
+	OrgID    uuid.UUID
+	Ids      []uuid.UUID
+	AllTeams bool
+	TeamIds  []uuid.UUID
+}
+
+// scope: team
+// A label snapshot is visible when the label is org-wide or its team is visible
+// (LAUN-256: a move drops the old team's labels and writes them to the timeline).
+func (q *Queries) ListVisibleLabelIDs(ctx context.Context, arg ListVisibleLabelIDsParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listVisibleLabelIDs,
 		arg.OrgID,
 		arg.Ids,
 		arg.AllTeams,

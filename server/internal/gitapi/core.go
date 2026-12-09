@@ -155,6 +155,27 @@ func (r *Response) JSON(v any) error {
 // method is sent once. Any non-2xx answer is a *Error with our code; a 3xx is
 // provider_error and is not followed.
 func (c *Core) Do(ctx context.Context, method, path string, query url.Values, body any) (*Response, error) {
+	return c.DoWith(ctx, method, path, query, body, CallOptions{})
+}
+
+// CallOptions tunes one call. The zero value is Do: JSON, MaxBody.
+type CallOptions struct {
+	// MaxBody is the most bytes of the answer; 0 is MaxBody (1 MiB). A longer
+	// answer is provider_error. Only a route that reads a diff raises it.
+	MaxBody int
+	// Accept replaces the Accept header (a raw diff is text, not JSON).
+	Accept string
+	// FollowSameOrigin follows up to two GET redirects whose target is on the
+	// API root's own origin (Bitbucket Cloud redirects a pull request diff).
+	// A redirect anywhere else is provider_error, as before.
+	FollowSameOrigin bool
+}
+
+// DoWith is Do with CallOptions.
+func (c *Core) DoWith(ctx context.Context, method, path string, query url.Values, body any, opt CallOptions) (*Response, error) {
+	if opt.MaxBody <= 0 {
+		opt.MaxBody = MaxBody
+	}
 	if !strings.HasPrefix(path, "/") {
 		return nil, newErr(CodeError, 0)
 	}
@@ -173,12 +194,24 @@ func (c *Core) Do(ctx context.Context, method, path string, query url.Values, bo
 	if method == http.MethodGet {
 		attempts = MaxAttempts
 	}
+	hops := 0
 	for attempt := 1; ; attempt++ {
-		resp, retryAfter, err := c.once(ctx, method, full, payload)
+		resp, retryAfter, err := c.once(ctx, method, full, payload, opt)
 		if err == nil {
 			return resp, nil
 		}
 		var pe *Error
+		if errors.As(err, &pe) && pe.redirect != "" && method == http.MethodGet && hops < 2 {
+			base, _ := url.Parse(full)
+			next, perr := base.Parse(pe.redirect)
+			if perr != nil || !c.SameOrigin(next.String()) {
+				return nil, newErr(CodeError, pe.Status)
+			}
+			hops++
+			attempt = 0
+			full = next.String()
+			continue
+		}
 		retryable := errors.As(err, &pe) && (pe.Status == http.StatusTooManyRequests || pe.Status >= 500 && pe.Status <= 599)
 		if !retryable || attempt >= attempts || ctx.Err() != nil {
 			return nil, err
@@ -194,7 +227,7 @@ func (c *Core) Do(ctx context.Context, method, path string, query url.Values, bo
 	}
 }
 
-func (c *Core) once(ctx context.Context, method, full string, payload []byte) (*Response, time.Duration, error) {
+func (c *Core) once(ctx context.Context, method, full string, payload []byte, opt CallOptions) (*Response, time.Duration, error) {
 	var rd io.Reader
 	if payload != nil {
 		rd = bytes.NewReader(payload)
@@ -209,6 +242,9 @@ func (c *Core) once(ctx context.Context, method, full string, payload []byte) (*
 		}
 	}
 	req.Header.Set("User-Agent", "launchpad")
+	if opt.Accept != "" {
+		req.Header.Set("Accept", opt.Accept)
+	}
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "application/json")
 	}
@@ -223,17 +259,21 @@ func (c *Core) once(ctx context.Context, method, full string, payload []byte) (*
 		return nil, 0, &Error{Code: CodeUnreachable, cause: errors.Unwrap(err)}
 	}
 	defer resp.Body.Close()
-	data, rerr := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
+	data, rerr := io.ReadAll(io.LimitReader(resp.Body, int64(opt.MaxBody)+1))
 	if rerr != nil {
 		return nil, 0, &Error{Code: CodeUnreachable, Status: resp.StatusCode}
 	}
-	if len(data) > MaxBody {
+	if len(data) > opt.MaxBody {
 		return nil, 0, newErr(CodeError, resp.StatusCode)
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return &Response{Status: resp.StatusCode, Header: resp.Header, Body: data}, 0, nil
 	}
-	return nil, retryAfter(resp.Header), statusError(resp)
+	serr := statusError(resp)
+	if opt.FollowSameOrigin && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		serr.redirect = resp.Header.Get("Location")
+	}
+	return nil, retryAfter(resp.Header), serr
 }
 
 func retryAfter(h http.Header) time.Duration {

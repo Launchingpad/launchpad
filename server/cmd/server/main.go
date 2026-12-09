@@ -14,7 +14,7 @@
 //	server grant-platform-admin --user NAME  make an existing human user a
 //	                                         platform admin (an install from
 //	                                         before first-run setup)
-//	server mint-token --org SLUG --user NAME --name N --scopes read,write[,admin]
+//	server mint-token --org SLUG --user NAME --name N --scopes read,write[,admin] [--teams KEY,KEY]
 //	       [--expires-days N]                an org-pinned PAT for a member (an
 //	                                         agent such as claude, or the rescue
 //	                                         when every admin token is lost); the
@@ -58,6 +58,7 @@ import (
 	pgxuuid "github.com/vgarvardt/pgx-google-uuid/v5"
 
 	"devops/internal/api"
+	"devops/internal/audit"
 	"devops/internal/auth"
 	_ "devops/internal/backup/driver/dropbox" // registers the dropbox destination type (T16 ticket 10)
 	_ "devops/internal/backup/driver/s3"      // registers the s3 destination type (T16 ticket 6)
@@ -68,6 +69,7 @@ import (
 	"devops/internal/config"
 	"devops/internal/database"
 	"devops/internal/dbq"
+	"devops/internal/emailchange"
 	"devops/internal/events"
 	"devops/internal/gitapi"
 	"devops/internal/gitapi/clients"
@@ -252,7 +254,7 @@ func backupRecipient(ctx context.Context, svc *backupapi.Service, fp string, can
 }
 
 // mintTokenUsage is the mint-token usage line.
-const mintTokenUsage = "usage: server mint-token --org <slug> --user <username> --name <token name> --scopes read,write[,admin] [--expires-days N]"
+const mintTokenUsage = "usage: server mint-token --org <slug> --user <username> --name <token name> --scopes read,write[,admin] [--expires-days N] [--teams KEY,KEY]"
 
 // mintTokenArgs are the parsed mint-token flags.
 type mintTokenArgs struct {
@@ -271,6 +273,7 @@ func parseMintTokenArgs(args []string, stderr io.Writer) (mintTokenArgs, bool) {
 	name := fs.String("name", "", "the token name (1-200 characters)")
 	scopes := fs.String("scopes", "", "comma list of read, write, admin (admin only for an org admin)")
 	days := fs.Int("expires-days", 0, "days until it expires: required (1-365) for an agent, optional (1-3650) for a human")
+	teams := fs.String("teams", "", "limit the token to these team keys, comma list (no admin scope; it never sees more than its owner)")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *org == "" || *user == "" || *name == "" || *scopes == "" {
 		fmt.Fprintln(stderr, mintTokenUsage)
 		return mintTokenArgs{}, false
@@ -281,9 +284,18 @@ func parseMintTokenArgs(args []string, stderr io.Writer) (mintTokenArgs, bool) {
 	}
 	a := mintTokenArgs{org: *org, in: tracker.TokenInput{Name: *name, User: *user, Scopes: sc}}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "expires-days" {
+		switch f.Name {
+		case "expires-days":
 			d := *days
 			a.in.ExpiresInDays = &d
+		case "teams":
+			// Given, so never nil: an empty value is refused by the service.
+			a.in.Teams = []string{}
+			for _, k := range strings.Split(*teams, ",") {
+				if k = strings.TrimSpace(k); k != "" {
+					a.in.Teams = append(a.in.Teams, k)
+				}
+			}
 		}
 	})
 	return a, true
@@ -329,9 +341,13 @@ func mintToken(ctx context.Context, pool *pgxpool.Pool, a mintTokenArgs, stdout,
 	if t.Token.ExpiresAt != nil {
 		exp = t.Token.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	fmt.Fprintf(stderr, "mint-token: token %q (id %s, prefix %s) for %s in org %s; scopes %s; expires %s.\n",
+	limit := "all teams of its owner"
+	if t.Token.Teams != nil {
+		limit = "only " + strings.Join(t.Token.Teams, ",")
+	}
+	fmt.Fprintf(stderr, "mint-token: token %q (id %s, prefix %s) for %s in org %s; scopes %s; teams %s; expires %s.\n",
 		t.Token.Name, t.Token.ID, t.Token.Prefix, t.Token.User.Username, strings.ToLower(strings.TrimSpace(a.org)),
-		strings.Join(t.Token.Scopes, ","), exp)
+		strings.Join(t.Token.Scopes, ","), limit, exp)
 	fmt.Fprintln(stderr, "mint-token: the secret above is the only copy (only its hash is stored); revoke it with DELETE /api/v1/orgs/<org>/tokens/<id>")
 	return 0
 }
@@ -478,6 +494,13 @@ func run() error {
 		Floor: loginFloor, Pepper: []byte(cfg.OTPPepper), PublicBaseURL: cfg.PublicBaseURL, Mailer: mailSwitch,
 	})
 	srv.Signup = signups
+	// Change my login email (LAUN-298, decisions-T88): the same mail switch and
+	// pepper as login; its mail queue is owned here too.
+	emailChanges := emailchange.New(pool, log, emailchange.Options{
+		Floor: loginFloor, Pepper: []byte(cfg.OTPPepper), PublicBaseURL: cfg.PublicBaseURL, Mailer: mailSwitch,
+	})
+	srv.EmailChange = emailChanges
+	wg.Go(func() { emailChanges.Run(bgCtx) })
 	srv.TrustedProxies = cfg.TrustedProxies
 	wg.Go(func() { signups.Run(bgCtx) })
 	srv.Platform = plat
@@ -562,6 +585,27 @@ func run() error {
 	srv.Personal = notify.NewPersonalWebhooks(pool, log, chatKeys, chatPoster, cfg.PublicBaseURL)
 	personalSender := notify.NewPersonalWebhookSender(pool, log, chatKeys, chatPoster, cfg.PublicBaseURL)
 	wg.Go(func() { personalSender.Run(bgCtx, notify.ChatSendInterval) })
+	// The org's outbound webhooks (LAUN-312, decisions-T90): the admin API, the
+	// dispatcher (its own cursor on the change feed) and the sender. The POST
+	// goes through the SAME guarded client as chat (one dial guard). Its keyring
+	// is its own (HKDF info string frozen); without SETTINGS_ENCRYPTION_KEY a
+	// webhook cannot be stored.
+	var webhookKeys *platform.WebhookKeyring
+	if cfg.SettingsKey != nil {
+		if webhookKeys, err = platform.NewWebhookKeyring(cfg.SettingsKey); err != nil {
+			return err
+		}
+	}
+	webhookPoster := notify.NewWebhookPoster(notify.NewChatClient(attached))
+	srv.Webhooks = notify.NewWebhookAdmin(pool, log, webhookKeys, webhookPoster)
+	webhookDispatcher := notify.NewWebhookDispatcher(pool, log)
+	webhookWake, webhookUnsub := broker.SubscribeAll()
+	wg.Go(func() {
+		defer webhookUnsub()
+		webhookDispatcher.Run(bgCtx, webhookWake, notify.ConsumerInterval)
+	})
+	webhookSender := notify.NewWebhookSender(pool, log, webhookKeys, webhookPoster)
+	wg.Go(func() { webhookSender.Run(bgCtx, notify.ChatSendInterval) })
 	// Mobile push (LAUN-197, decisions-T35): the admin and device API and the
 	// sender. This server holds no APNs or FCM key: it posts a bare "wake" to the
 	// org's relay (a URL the admin enters, so the control is the netguard dial
@@ -581,10 +625,31 @@ func run() error {
 	// instances (a per-team advisory lock), and idempotent.
 	wg.Go(func() { tracker.RunCycleJob(bgCtx, svc.MaintainCycles, time.Now, tracker.CycleJobInterval, log) })
 
+	// The team automations (LAUN-257, decisions-T80): boot, then hourly. Both
+	// are off for a team until an admin turns them on.
+	wg.Go(func() {
+		tracker.RunTeamAutomationJob(bgCtx, svc.RunTeamAutomations, time.Now, tracker.CycleJobInterval, log)
+	})
+	// The recurring issue job (LAUN-263, decisions-T103): boot, then every five
+	// minutes, so an issue is made soon after 00:01 in the team's time zone.
+	wg.Go(func() {
+		tracker.RunRecurringIssueJob(bgCtx, svc.RunRecurringIssues, time.Now, tracker.RecurringJobInterval, log)
+	})
 	// The project update reminder job (LAUN-196): boot, then hourly. It only
 	// emits events; the notify consumer makes the notifications.
 	wg.Go(func() {
 		tracker.RunUpdateReminderJob(bgCtx, svc.RemindProjectUpdates, time.Now, tracker.CycleJobInterval, log)
+	})
+
+	// The Pulse job (LAUN-296): boot, then hourly. It only emits pulse.due; the
+	// notify consumer makes the summaries.
+	wg.Go(func() {
+		tracker.RunPulseJob(bgCtx, svc.RunPulse, time.Now, tracker.CycleJobInterval, log)
+	})
+
+	// The project graph snapshots (LAUN-306): boot, then hourly.
+	wg.Go(func() {
+		tracker.RunProjectSnapshotJob(bgCtx, svc.SnapshotProjects, time.Now, tracker.CycleJobInterval, log)
 	})
 
 	// The git webhook dedupe keys older than 30 days (LAUN-82): boot, then hourly.
@@ -592,9 +657,17 @@ func run() error {
 		tracker.RunGitEventPrune(bgCtx, svc.PruneGitWebhookEvents, time.Now, tracker.CycleJobInterval, log)
 	})
 
+	// The audit log retention (LAUN-321, decisions-T89 #16): boot, then hourly.
+	wg.Go(func() { audit.RunPrune(bgCtx, srv.Audit, time.Now, tracker.CycleJobInterval) })
+
 	// The notifications retention job (LAUN-44): boot, then hourly; a session
 	// try advisory lock keeps several instances from pruning together.
 	wg.Go(func() { notify.RunRetention(bgCtx, pool, time.Now, notify.RetentionInterval, log) })
+
+	// The due job (LAUN-293, decisions-T86): boot, then every minute. It
+	// returns snoozed inbox rows and delivers reminders. Safe with several
+	// instances (a row lock that the others skip), and idempotent.
+	wg.Go(func() { notify.RunDueJob(bgCtx, notify.New(pool), time.Now, notify.DueInterval, log) })
 
 	// The events backfill (T20 #57, LAUN-222): once at every boot. It places
 	// the change-feed rows made before migration 0038, or by an older image

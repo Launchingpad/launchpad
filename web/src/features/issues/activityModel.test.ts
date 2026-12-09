@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { Attachment, Comment, StateChange } from '../../api/types';
-import { buildTimeline, FOLD_GAP_MS, foldEvents, type Actor, type EventItem } from './activityModel';
+import {
+  activityEvent,
+  buildTimeline,
+  FOLD_GAP_MS,
+  foldEvents,
+  type Actor,
+  type EventItem,
+} from './activityModel';
 
 const chen: Actor = { id: 'u1', username: 'chen', name: 'Chen' };
 const claude: Actor = { id: 'u2', username: 'claude', name: 'Claude' };
@@ -52,6 +59,7 @@ function comment(id: string, min: number): Comment {
     createdAt: t(min),
     updatedAt: t(min),
     editedAt: null,
+    reactions: [],
   };
 }
 const base = {
@@ -189,6 +197,24 @@ describe('recorded activity, relations and MR rows (LAUN-95)', () => {
     expect((out[1] as { text: string }).text).toBe('changed the title from A to B');
   });
 
+  it('words a delegate change (LAUN-265)', () => {
+    const agent = { id: 'u2', username: 'claude', name: 'Claude' };
+    const out = buildTimeline({
+      ...base,
+      activity: [
+        row('a', 'delegate', 1, { to: agent }),
+        row('b', 'delegate', 2, { from: agent }),
+        row('c', 'delegate', 3, { from: agent, to: { id: 'u3', username: 'bot', name: 'Bot' } }),
+      ],
+    });
+    const texts = out.filter((i) => i.kind === 'edit').map((i) => (i as { text: string }).text);
+    expect(texts).toEqual([
+      'set the delegate to Claude',
+      'removed the delegate (Claude)',
+      'changed the delegate from Claude to Bot',
+    ]);
+  });
+
   it('never throws on a strange snapshot and keeps an unknown kind', () => {
     const out = buildTimeline({
       ...base,
@@ -303,5 +329,54 @@ describe('an MR link is shown once (LAUN-95)', () => {
       }) as never;
     const out = buildTimeline({ ...base, attachments: [], activity: [lab('a', 'api'), lab('b', 'system')] });
     expect(out.filter((i) => i.kind === 'labels')).toHaveLength(2);
+  });
+  it('words a Triage decision, never with a comment', () => {
+    const row = (id: string, to: unknown) =>
+      ({ id, kind: 'triage', actor: chen, source: 'api', from: null, to, createdAt: t(1) }) as never;
+    const out = buildTimeline({
+      ...base,
+      attachments: [],
+      activity: [
+        row('a', { action: 'accepted' }),
+        row('b', { action: 'declined' }),
+        row('c', { action: 'duplicate', of: { id: 'x', identifier: 'ORB-3', title: 'T' } }),
+        row('e', { action: 'duplicate', of: null }),
+        row('d', { action: 'weird' }),
+      ],
+    });
+    expect(out.filter((i) => i.kind === 'edit').map((i) => (i as { text: string }).text)).toEqual([
+      'accepted the issue from Triage',
+      'declined the issue in Triage',
+      'marked the issue as a duplicate of ORB-3',
+      'marked the issue as a duplicate of another issue',
+      'made a Triage decision',
+    ]);
+  });
+});
+
+describe('team move rows (LAUN-256)', () => {
+  const row = (from: unknown, to: unknown) =>
+    ({
+      id: 'a1',
+      kind: 'team',
+      actor: null,
+      source: 'api',
+      from,
+      to,
+      createdAt: '2026-11-01T00:00:00Z',
+    }) as Parameters<typeof activityEvent>[0];
+  const orb = { id: 't1', key: 'ORB', name: 'Orbit', identifier: 'ORB-7' };
+  const web = { id: 't2', key: 'WEB', name: 'Web', identifier: 'WEB-2' };
+
+  it('says where the issue came from and went to', () => {
+    expect(activityEvent(row(orb, web))).toMatchObject({
+      kind: 'edit',
+      text: 'moved the issue from Orbit (ORB-7) to Web (WEB-2)',
+    });
+  });
+  it('names no hidden team', () => {
+    expect(activityEvent(row(null, web))).toMatchObject({ text: 'moved the issue to Web (WEB-2)' });
+    expect(activityEvent(row(orb, null))).toMatchObject({ text: 'moved the issue out of Orbit (ORB-7)' });
+    expect(activityEvent(row(null, null))).toMatchObject({ text: 'moved the issue to another team' });
   });
 });

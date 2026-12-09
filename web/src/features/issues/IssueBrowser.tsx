@@ -10,27 +10,59 @@ import {
   type ReactNode,
 } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { SaveViewDialog } from '../views/SaveViewDialog';
+import { useCreateView } from '../views/queries';
+import { toConfig } from '../views/viewConfig';
+import { isTypingTarget, modalOpen } from '../../lib/hotkeys';
+import { isApple } from '../../lib/platform';
 import { useOrgSlug } from '../../api/org';
-import { useAllStates, useIssuesInfinite, useLabels, useMembers } from '../../api/queries';
-import { useAllProjects } from '../projects/queries';
+import {
+  useAllStates,
+  useBulkSubscription,
+  useIssuesInfinite,
+  useLabels,
+  useMembers,
+  useTeams,
+  useMyPrefs,
+} from '../../api/queries';
+import { useAllProjects, useMilestones } from '../projects/queries';
+import { MILESTONE_COLOR, MILESTONE_GLYPH, milestoneStatus, sortMilestones } from '../projects/milestones';
 import type { Issue } from '../../api/types';
 import { groupByState, boardGroups, type Group } from '../../lib/group';
+import { groupByFocus, type FocusSets } from './myIssues';
 import { useHotkeys } from '../../lib/hotkeys';
 import { EmptyState, ErrorState, SkeletonRows, Spinner } from '../../ui/States';
 import { StatusIcon } from '../../ui/Icons';
 import { FilterBar } from './FilterBar';
 import { IssueRow } from './IssueRow';
 import { BoardView } from './BoardView';
+import { Swimlanes, laneColumns, laneId, spendSelection } from './Swimlanes';
 import { ColumnsControl } from './ColumnsControl';
 import { applyColumns, entriesOf } from './boardColumns';
 import { defaultColumns, type ColumnPrefs } from './viewPrefs';
+import { DisplayControl } from './DisplayControl';
+import { Points } from './Points';
+import { useGroupLookups } from './groupLookups';
+import {
+  defaultDisplay,
+  extraGroups,
+  laneGroups,
+  LANE_NAMES,
+  filterIssues,
+  orderGroups,
+  orderName,
+  EXTRA_GROUP_NAMES,
+  type DisplayOptions,
+} from './displayOptions';
 import { useListDrag } from './listDrag';
 import { stepPlacement } from './listDropTarget';
-import { activeFilterCount, type IssueApiQuery, type IssueFilters } from './filters';
+import { activeFilterCount, type GroupKey, type IssueApiQuery, type IssueFilters } from './filters';
 import { useIssueActions } from './actions';
 import { useIssueUndo } from './useIssueUndo';
+import { useToast } from '../../ui/Toast';
 import { useUi } from '../shell/ui-context';
 import { QuickPicker, type QuickKind } from './QuickPicker';
+import { MoveIssueDialog } from './MoveIssueDialog';
 import { nextPageStep, useScrollRestore } from '../../lib/backNav';
 import ui from '../../styles/ui.module.css';
 import styles from './issues.module.css';
@@ -55,8 +87,12 @@ export function IssueBrowser({
   onResetView,
   columns = defaultColumns,
   onColumnsChange,
+  display = defaultDisplay,
+  onDisplayChange,
   extra,
   title,
+  tabs,
+  focus,
   lockAssignee,
   lockTeam,
   lockProduct,
@@ -65,6 +101,7 @@ export function IssueBrowser({
   blocked,
   emptyTitle,
   emptyNone,
+  saveAsView,
 }: {
   filters: IssueFilters;
   onChange: (f: IssueFilters) => void;
@@ -73,10 +110,17 @@ export function IssueBrowser({
   /** LAUN-163: the board's column choices of this place, and the way to remember a change. */
   columns?: ColumnPrefs;
   onColumnsChange?: (c: ColumnPrefs) => void;
+  /** LAUN-289: the display options of this place (decisions-T85), and the way to remember a change. */
+  display?: DisplayOptions;
+  onDisplayChange?: (d: DisplayOptions) => void;
   /** Extra API parameters, such as `cycle`. */
   extra?: Partial<IssueApiQuery>;
   /** The page heading (the cycle page has its own head). */
   title?: ReactNode;
+  /** LAUN-292: a row under the heading (the My issues tabs). It stays on a narrow screen. */
+  tabs?: ReactNode;
+  /** LAUN-292: undefined: group by status. Sets: group the list in focus order. null: the sets are loading. */
+  focus?: FocusSets | null;
   lockAssignee?: boolean;
   lockTeam?: string;
   /** The product is fixed by `extra` (the product page): no Product chip. */
@@ -89,11 +133,52 @@ export function IssueBrowser({
   /** The empty state when nothing is filtered: its title and its action. */
   emptyTitle: string;
   emptyNone?: ReactNode;
+  /**
+   * LAUN-253: offer "Save as view" (button and Option+V). Default: on, unless `extra` narrows the query (a cycle, a
+   * product or a project page: a saved view could not hold that part).
+   */
+  saveAsView?: boolean;
 }) {
   const { openCreate } = useUi();
   const org = useOrgSlug();
   const nav = useNavigate();
+  const canSaveView = (saveAsView ?? extra === undefined) && !blocked;
+  const [savingView, setSavingView] = useState(false);
+  const createView = useCreateView();
+  // LAUN-253: Option+V saves the current filters as a view. The physical key, because Option+V types a symbol on a Mac.
+  useEffect(() => {
+    if (!canSaveView) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || !e.altKey || e.metaKey || e.ctrlKey || e.code !== 'KeyV')
+        return;
+      if (isTypingTarget(e.target) || modalOpen()) return;
+      e.preventDefault();
+      setSavingView(true);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [canSaveView]);
   const setFilters = onChange;
+  // LAUN-371: Ctrl/Cmd+F filters THIS list: it focuses the list's own search box instead of the browser's find bar.
+  // A second press while the box has focus (or with no box on the page) is left to the browser.
+  useEffect(() => {
+    if (blocked) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'f')
+        return;
+      // Command on a Mac (Ctrl+F is cursor-forward in a text field there), Ctrl elsewhere.
+      if (isApple() ? !e.metaKey || e.ctrlKey : !e.ctrlKey || e.metaKey) return;
+      // A text field (a filter popover input, an inline edit) keeps its key; so does a second press in the box.
+      if (isTypingTarget(e.target) || modalOpen()) return;
+      const box = document.querySelector<HTMLInputElement>('input[data-quick-filter]');
+      if (!box || document.activeElement === box) return;
+      e.preventDefault();
+      box.focus();
+      box.select();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [blocked]);
   const q = useIssuesInfinite(filters, extra);
   // LAUN-90: Back may need more pages than the first fetch to reach the saved offset: load them (at most 10).
   // Read the flags in render (TanStack tracks the fields a component reads while it renders; a field read only
@@ -134,29 +219,104 @@ export function IssueBrowser({
     scope: `${org}|${pathname}|${lockAssignee ? 'mine' : ''}|${lockTeam ?? filters.team ?? ''}|${scopeKey ?? ''}|${JSON.stringify(extra ?? {})}`,
   });
   const actions = useIssueActions(undefined, undo.recorder);
-  const issues = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
+  const loaded = useMemo(() => q.data?.pages.flatMap((p) => p.items) ?? [], [q.data]);
+  // LAUN-289: sub-issues and old finished issues leave the page before it is grouped.
+  const issues = useMemo(() => filterIssues(loaded, display), [loaded, display]);
   const board = filters.view === 'board';
   // LAUN-171: what the board's columns are. The list always groups by state.
-  const kind = board ? filters.group : 'state';
+  // LAUN-279: the milestone group exists on the project page only (the list too); anywhere else it falls back to status.
+  const milestoneProject = lockProject ? extra?.project : undefined;
+  const kind: GroupKey =
+    filters.group === 'milestone' && !milestoneProject
+      ? 'state'
+      : board
+        ? filters.group
+        : filters.group === 'milestone'
+          ? 'milestone'
+          : 'state';
   const members = useMembers();
+  const nameDisplay = useMyPrefs().nameDisplay;
   const labelList = useLabels(lockTeam ?? filters.team, board && kind === 'label');
   const projectList = useAllProjects(board && kind === 'project');
-  const groups = useMemo(
+  // LAUN-289: a display-only grouping (none, team, parent issue) and the new orders. No drag, no hidden columns.
+  const extraKind = display.group === 'default' ? undefined : display.group;
+  // LAUN-401: swimlanes need a plain state board (the lanes are display only); the cycle property needs the cycle names.
+  const laneKind =
+    board && kind === 'state' && !extraKind && display.lanes !== 'none' ? display.lanes : undefined;
+  const needCycles =
+    extraKind === 'cycle' ||
+    laneKind === 'cycle' ||
+    (board ? display.cardProps : display.rowProps).includes('cycle');
+  const lookups = useGroupLookups(issues, needCycles ? 'cycle' : extraKind);
+  const manualOn = filters.sort === 'manual' && display.order === 'default';
+  // The list loads in pages: a page-side order (or a reverse) is exact for the loaded issues only.
+  const sortLabel =
+    orderName(filters.sort, display, SORT_NAMES) +
+    (!board && more && (display.order !== 'default' || display.reverse) ? ' (loaded issues)' : '');
+  // The position of each state name, as the groups use it: Order by Status agrees with the columns.
+  const statePos = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const s of states) m.set(s.name, Math.min(m.get(s.name) ?? Infinity, s.position));
+    return m;
+  }, [states]);
+  const groupDefault = () => onDisplayChange?.({ ...display, group: 'default' });
+  const backToManual = () => {
+    if (display.order !== 'default') onDisplayChange?.({ ...display, order: 'default' });
+    setFilters({ ...filters, sort: 'manual' });
+  };
+  const milestoneList = useMilestones(milestoneProject ?? '', kind === 'milestone');
+  const milestoneSource = useMemo(
     () =>
-      board
-        ? boardGroups(
-            kind,
-            issues,
-            {
-              states,
-              members: members.data ?? [],
-              labels: labelList.data ?? [],
-              projects: projectList.data ?? [],
-            },
-            filters.sort,
-          ) /* Manual: the server's order; Priority: sorted here */
-        : groupByState(issues, states, filters.sort),
-    [board, kind, issues, states, members.data, labelList.data, projectList.data, filters.sort],
+      sortMilestones(milestoneList.data ?? []).map((m) => ({
+        id: m.id,
+        name: m.name,
+        type: MILESTONE_GLYPH[milestoneStatus(m)],
+        color: MILESTONE_COLOR[milestoneStatus(m)],
+      })),
+    [milestoneList.data],
+  );
+  const baseGroups = useMemo(
+    () =>
+      extraKind
+        ? extraGroups(extraKind, issues, lookups)
+        : board || (kind === 'milestone' && !focus)
+          ? boardGroups(
+              kind,
+              issues,
+              {
+                states,
+                members: members.data ?? [],
+                labels: labelList.data ?? [],
+                projects: projectList.data ?? [],
+                milestones: milestoneSource,
+                nameDisplay,
+              },
+              filters.sort,
+            ).filter(
+              (g) => board || g.issues.length > 0,
+            ) /* Manual: the server's order; Priority: sorted here; the list shows no empty group */
+          : focus
+            ? groupByFocus(issues, focus, filters.sort)
+            : groupByState(issues, states, filters.sort),
+    [
+      extraKind,
+      lookups,
+      board,
+      kind,
+      issues,
+      states,
+      members.data,
+      labelList.data,
+      projectList.data,
+      milestoneSource,
+      filters.sort,
+      focus,
+      nameDisplay,
+    ],
+  );
+  const groups = useMemo(
+    () => orderGroups(baseGroups, { ...display, reverse: display.reverse && !manualOn }, statePos),
+    [baseGroups, display, manualOn, statePos],
   );
   // LAUN-163: hidden columns leave the board, the keyboard walk, the selection and the drag. Their cards still count
   // in `hiddenIssues` and in every column's own count.
@@ -166,12 +326,52 @@ export function IssueBrowser({
     hiddenIssues,
   } = useMemo(
     () =>
-      board ? applyColumns(groups, columns, kind) : { shown: groups, hiddenColumns: 0, hiddenIssues: 0 },
-    [board, groups, columns, kind],
+      board && !extraKind
+        ? applyColumns(groups, columns, kind)
+        : { shown: groups, hiddenColumns: 0, hiddenIssues: 0 },
+    [board, extraKind, groups, columns, kind],
   );
-  const flat = useMemo(() => boardShownColumns.flatMap((g) => g.issues), [boardShownColumns]);
+  // LAUN-401: the swimlanes and which are folded (in memory; the keyboard walk skips a folded lane).
+  const [closedLanes, setClosedLanes] = useState<ReadonlySet<string>>(new Set());
+  const laneList = useMemo(
+    () =>
+      laneKind
+        ? laneGroups(
+            laneKind,
+            boardShownColumns.flatMap((c) => c.issues),
+            lookups,
+          )
+        : [],
+    [laneKind, boardShownColumns, lookups],
+  );
+  // The walk order is the screen order: with lanes, lane by lane and column by column, folded lanes left out.
+  const flat = useMemo(
+    () =>
+      laneKind
+        ? laneList
+            .filter((l) => !closedLanes.has(laneId(laneKind, l.key)))
+            .flatMap((l) => laneColumns(l, boardShownColumns).flatMap((c) => c.issues))
+        : boardShownColumns.flatMap((g) => g.issues),
+    [laneKind, laneList, closedLanes, boardShownColumns],
+  );
 
   const [focusedId, setFocusedId] = useState<string | null>(null);
+  // Folding a lane that holds the focused card clears the card focus (the card is gone from the screen); the lane's
+  // header button keeps the keyboard focus (Swimlanes focuses it), so the next j or k starts from the walk's end.
+  const toggleLane = useCallback(
+    (id: string) => {
+      const lane = laneKind ? laneList.find((l) => laneId(laneKind, l.key) === id) : undefined;
+      if (lane && !closedLanes.has(id))
+        setFocusedId((cur) => (cur && lane.issues.some((i) => i.id === cur) ? null : cur));
+      setClosedLanes((c) => {
+        const n = new Set(c);
+        if (n.has(id)) n.delete(id);
+        else n.add(id);
+        return n;
+      });
+    },
+    [laneKind, laneList, closedLanes],
+  );
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [quick, setQuick] = useState<Quick>(null);
   // LAUN-16: on a narrow screen the checkboxes show only in select mode (or once something is selected).
@@ -245,6 +445,28 @@ export function IssueBrowser({
   const openQuick = (k: Exclude<Quick, null>) => {
     if (targets.length) setQuick(k);
   };
+  // LAUN-292: subscribe or unsubscribe the selected issues (Shift+S, Shift+U), or the focused one.
+  const toast = useToast();
+  const bulkSub = useBulkSubscription();
+  // LAUN-256: move the selected issues to another team.
+  const teams = useTeams();
+  const [moving, setMoving] = useState(false);
+  const subscribeTargets = (subscribe: boolean) => {
+    if (!targets.length || bulkSub.isPending) return;
+    const ids = targets.map((t) => t.identifier);
+    bulkSub.mutate(
+      { identifiers: ids, subscribe },
+      {
+        onSuccess: (failed) => {
+          const n = ids.length - failed;
+          const what = `${subscribe ? 'Subscribed to' : 'Unsubscribed from'} ${n} ${n === 1 ? 'issue' : 'issues'}`;
+          if (failed) toast.show(`${what}. ${failed} could not be changed.`, { kind: 'error' });
+          else toast.show(`${what}.`);
+        },
+        onError: () => toast.show('Could not change the subscriptions. Try again.', { kind: 'error' }),
+      },
+    );
+  };
 
   useHotkeys({
     j: () => move(1),
@@ -258,6 +480,8 @@ export function IssueBrowser({
     a: () => openQuick('assignee'),
     l: () => openQuick('label'),
     p: () => openQuick('priority'),
+    S: () => subscribeTargets(true),
+    U: () => subscribeTargets(false),
     Escape: () => {
       setSelected(new Set());
       setSelectMode(false);
@@ -267,7 +491,7 @@ export function IssueBrowser({
   // LAUN-111: drag a list row by its handle (sort Manual only), or move it with Up / Down on the handle.
   const listRef = useRef<HTMLDivElement>(null);
   const [live, setLive] = useState('');
-  const listDragOn = !board && filters.sort === 'manual';
+  const listDragOn = !board && kind === 'state' && manualOn && !focus && !extraKind; // focus groups are not columns: no reorder
   const latestGroups = useRef(groups);
   latestGroups.current = groups;
   const refocus = useRef<string | null>(null);
@@ -355,6 +579,34 @@ export function IssueBrowser({
       <button
         type="button"
         className={`${ui.btn} ${ui.ghost}`}
+        aria-disabled={bulkSub.isPending || undefined}
+        title="Shift+S"
+        onClick={() => subscribeTargets(true)}
+      >
+        Subscribe
+      </button>
+      <button
+        type="button"
+        className={`${ui.btn} ${ui.ghost}`}
+        aria-disabled={bulkSub.isPending || undefined}
+        title="Shift+U"
+        onClick={() => subscribeTargets(false)}
+      >
+        Unsubscribe
+      </button>
+      {(teams.data?.length ?? 0) > 1 && (
+        <button
+          type="button"
+          className={`${ui.btn} ${ui.ghost}`}
+          disabled={selected.size === 0}
+          onClick={() => setMoving(true)}
+        >
+          Move to team
+        </button>
+      )}
+      <button
+        type="button"
+        className={`${ui.btn} ${ui.ghost}`}
         onClick={() => {
           setSelected(new Set());
           setSelectMode(false);
@@ -383,8 +635,50 @@ export function IssueBrowser({
     } else fields = { priority: Number(col.value) };
     void Promise.all(held.map((i) => actions.setFields(i, fields)));
   };
-  const dragOn = kind !== 'label' && kind !== 'project';
-  const notManual = filters.sort !== 'manual';
+  const dragOn =
+    !extraKind && kind !== 'label' && kind !== 'delegate' && kind !== 'project' && kind !== 'milestone';
+  const notManual = !manualOn;
+  const renderBoard = (cols: Group[], laneOf?: Group) => (
+    <BoardView
+      columns={cols}
+      org={org}
+      focusedId={focusedId}
+      selected={selected}
+      selecting={selecting}
+      onFocus={setFocusedId}
+      onToggle={toggle}
+      onDrop={(issue, column, placement, priority) => void actions.place(issue, column, placement, priority)}
+      onToggleColumn={toggleColumn}
+      onDropGroup={(issues, column, base, stateOnly, priority) => {
+        // The selection is spent by a drop. With lanes only the cards that moved leave it: the selection of the
+        // other lanes stays (a drag holds the selected cards of the dragged card's lane only).
+        setSelected((s) => spendSelection(s, issues, !!laneKind));
+        void actions.placeMany(issues, column, base, stateOnly, priority);
+      }}
+      kind={kind}
+      dragOn={dragOn}
+      sortName={notManual && dragOn && !laneKind ? sortLabel : undefined}
+      priorityDrop={dragOn && notManual && (kind === 'state' || kind === 'assignee')}
+      show={display.cardProps}
+      cycles={lookups.cycles}
+      lane={!!laneKind}
+      scrollKey={laneOf && laneKind ? laneId(laneKind, laneOf.key) : undefined}
+      boardLabel={laneOf ? `${laneOf.name} board` : undefined}
+      onDropValue={dropValue}
+      loadingMore={hasNextPage}
+      reorder={manualOn && kind === 'state' && !laneKind}
+      onCreate={
+        kind !== 'state' || extraKind || laneKind
+          ? undefined
+          : (state) =>
+              openCreate({
+                state,
+                team: lockTeam ?? filters.team,
+                ...(scopeTeams?.length ? { firstTeams: scopeTeams } : {}),
+              })
+      }
+    />
+  );
   const boardShown = board && !blocked && !q.isPending && !q.isError;
 
   return (
@@ -395,19 +689,33 @@ export function IssueBrowser({
           {selCount}
         </div>
       )}
+      {tabs}
       <FilterBar
         filters={filters}
         onChange={setFilters}
         onResetView={onResetView}
+        onSaveAsView={canSaveView ? () => setSavingView(true) : undefined}
         columnsControl={
-          board && onColumnsChange ? (
+          board && onColumnsChange && !extraKind ? (
             <ColumnsControl all={groups} prefs={columns} onChange={onColumnsChange} kind={kind} />
+          ) : undefined
+        }
+        groupLocked={extraKind !== undefined}
+        displayControl={
+          onDisplayChange ? (
+            <DisplayControl
+              value={display}
+              onChange={onDisplayChange}
+              board={board}
+              manual={filters.sort === 'manual'}
+            />
           ) : undefined
         }
         lockAssignee={lockAssignee}
         lockTeam={lockTeam}
         lockProduct={lockProduct}
         lockProject={lockProject}
+        milestoneProject={milestoneProject}
         scopeTeams={scopeTeams}
         selectMode={selecting}
         onSelectMode={(on) => {
@@ -422,7 +730,7 @@ export function IssueBrowser({
       >
         {blocked ? (
           blocked
-        ) : q.isPending ? (
+        ) : q.isPending || (focus === null && !board) ? (
           <SkeletonRows />
         ) : q.isError ? (
           <ErrorState error={q.error} onRetry={() => void q.refetch()} title="Could not load issues" />
@@ -441,6 +749,7 @@ export function IssueBrowser({
                     q: '',
                     assignee: undefined,
                     project: undefined,
+                    milestone: undefined,
                   })
                 }
               >
@@ -462,31 +771,41 @@ export function IssueBrowser({
                   </button>
                 </span>
               )}
-              {kind === 'label' || kind === 'project' ? (
+              {extraKind ? (
+                <span data-testid="drag-off-hint">
+                  Grouped by {EXTRA_GROUP_NAMES[extraKind].toLowerCase()} (Display). Dragging is off for this
+                  grouping.
+                  <button type="button" className={`${ui.btn} ${ui.ghost}`} onClick={groupDefault}>
+                    Group by: Default
+                  </button>
+                </span>
+              ) : kind === 'label' || kind === 'delegate' || kind === 'project' || kind === 'milestone' ? (
                 <span data-testid="drag-off-hint">
                   {kind === 'label'
                     ? 'Dragging is off when the board is grouped by label: a card can have several labels. A card with several shows under its first. Open a card to change its labels.'
-                    : 'Dragging is off when the board is grouped by project: changing a project is not a quick move. Open a card to change its project.'}
+                    : kind === 'delegate'
+                      ? 'Dragging is off when the board is grouped by delegate. Open a card to change its delegate.'
+                      : kind === 'project'
+                        ? 'Dragging is off when the board is grouped by project: changing a project is not a quick move. Open a card to change its project.'
+                        : 'Dragging is off when the board is grouped by milestone. Open a card to change its milestone.'}
                 </span>
               ) : kind !== 'state' ? (
                 <>
-                  {notManual && `Sort is ${SORT_NAMES[filters.sort]}. `}
+                  {notManual && `Sort is ${sortLabel}. `}
                   {kind === 'assignee'
                     ? 'Drag a card to another column to change its assignee; "Unassigned" clears it.'
                     : 'Drag a card to another column to change its priority.'}
                   {' The order inside a column is not saved.'}
                 </>
+              ) : laneKind ? (
+                `Swimlanes by ${LANE_NAMES[laneKind].toLowerCase()} (Display). Drag a card to another column in its swimlane to change its status; the order inside a column is not saved.`
               ) : filters.sort === 'manual' ? (
                 'Drag a card to change its place. The order is saved.'
               ) : (
                 <>
-                  Sort is {SORT_NAMES[filters.sort]}. Drag a card to another column to change its status;
-                  switch to Manual to reorder inside a column.
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.ghost}`}
-                    onClick={() => setFilters({ ...filters, sort: 'manual' })}
-                  >
+                  Sort is {sortLabel}. Drag a card to another column to change its status; switch to Manual to
+                  reorder inside a column.
+                  <button type="button" className={`${ui.btn} ${ui.ghost}`} onClick={backToManual}>
                     Switch to Manual
                   </button>
                 </>
@@ -500,56 +819,41 @@ export function IssueBrowser({
                   </button>
                 )}
               </EmptyState>
-            ) : (
-              <BoardView
+            ) : laneKind ? (
+              <Swimlanes
+                lanes={laneList}
+                kind={laneKind}
+                closed={closedLanes}
+                onToggle={toggleLane}
                 columns={boardShownColumns}
-                org={org}
-                focusedId={focusedId}
-                selected={selected}
-                selecting={selecting}
-                onFocus={setFocusedId}
-                onToggle={toggle}
-                onDrop={(issue, column, placement, priority) =>
-                  void actions.place(issue, column, placement, priority)
-                }
-                onToggleColumn={toggleColumn}
-                onDropGroup={(issues, column, base, stateOnly, priority) => {
-                  setSelected(new Set()); // the selection is spent by a drop
-                  void actions.placeMany(issues, column, base, stateOnly, priority);
-                }}
-                kind={kind}
-                dragOn={dragOn}
-                sortName={notManual && dragOn ? SORT_NAMES[filters.sort] : undefined}
-                priorityDrop={notManual && (kind === 'state' || kind === 'assignee')}
-                onDropValue={dropValue}
-                loadingMore={hasNextPage}
-                reorder={filters.sort === 'manual' && kind === 'state'}
-                onCreate={
-                  kind !== 'state'
-                    ? undefined
-                    : (state) =>
-                        openCreate({
-                          state,
-                          team: lockTeam ?? filters.team,
-                          ...(scopeTeams?.length ? { firstTeams: scopeTeams } : {}),
-                        })
-                }
+                label={LANE_NAMES[laneKind]}
+                render={(cols, lane) => renderBoard(cols, lane)}
               />
+            ) : (
+              renderBoard(boardShownColumns)
             )}
           </>
         ) : (
           <>
             <div className={styles.boardHint} data-testid="list-hint">
-              {listDragOn ? (
+              {extraKind ? (
+                <>
+                  Grouped by {EXTRA_GROUP_NAMES[extraKind].toLowerCase()} (Display). Dragging is off for this
+                  grouping.
+                  <button type="button" className={`${ui.btn} ${ui.ghost}`} onClick={groupDefault}>
+                    Group by: Default
+                  </button>
+                </>
+              ) : focus ? (
+                'Grouped in focus order: urgent, blocked, current cycle, active, triage, backlog, done.'
+              ) : kind === 'milestone' ? (
+                'Grouped by milestone. Switch the group to Status to reorder.'
+              ) : listDragOn ? (
                 'Drag the handle at the left of a row to change its place. The order is saved.'
               ) : (
                 <>
-                  Sort is {SORT_NAMES[filters.sort]}: switch to Manual to reorder.
-                  <button
-                    type="button"
-                    className={`${ui.btn} ${ui.ghost}`}
-                    onClick={() => setFilters({ ...filters, sort: 'manual' })}
-                  >
+                  Sort is {sortLabel}: switch to Manual to reorder.
+                  <button type="button" className={`${ui.btn} ${ui.ghost}`} onClick={backToManual}>
                     Switch to Manual
                   </button>
                 </>
@@ -559,8 +863,9 @@ export function IssueBrowser({
               {groups.map((g) => (
                 <section key={g.key} aria-label={g.name} className={styles.group} data-group={g.name}>
                   <h2 className={styles.groupHead}>
-                    <StatusIcon type={g.type} color={g.color} name={g.name} /> {g.name}{' '}
+                    {!g.plain && <StatusIcon type={g.type} color={g.color} name={g.name} />} {g.name}{' '}
                     <span className={styles.count}>{g.issues.length}</span>
+                    <Points issues={g.issues} partial={!!more} />
                   </h2>
                   <ul className={styles.list}>
                     {g.issues.map((i) => (
@@ -575,6 +880,8 @@ export function IssueBrowser({
                         onToggle={toggle}
                         onHandlePress={listDragOn ? onHandlePress : undefined}
                         onHandleKey={listDragOn ? onHandleKey : undefined}
+                        show={display.rowProps}
+                        cycles={lookups.cycles}
                       />
                     ))}
                   </ul>
@@ -602,6 +909,33 @@ export function IssueBrowser({
       {!title && selCount && <div className={styles.selFloat}>{selCount}</div>}
       {quick && (
         <QuickPicker kind={quick} targets={targets} actions={actions} onClose={() => setQuick(null)} />
+      )}
+      {moving && targets.length > 0 && (
+        <MoveIssueDialog
+          issues={targets}
+          onClose={() => setMoving(false)}
+          onDone={() => {
+            setSelected(new Set());
+            setSelectMode(false);
+          }}
+        />
+      )}
+      {savingView && (
+        <SaveViewDialog
+          mode="create"
+          onSubmit={(v) =>
+            createView.mutateAsync({
+              name: v.name,
+              description: v.description,
+              scope: v.scope,
+              config: toConfig(filters, columns, v.scope, display),
+            })
+          }
+          onClose={(saved) => {
+            setSavingView(false);
+            if (saved) nav(`/${org}/views/${saved.id}`);
+          }}
+        />
       )}
     </div>
   );

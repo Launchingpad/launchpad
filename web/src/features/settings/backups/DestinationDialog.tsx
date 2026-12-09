@@ -6,6 +6,8 @@ import type {
   CreateBackupDestinationInput,
   UpdateBackupDestinationInput,
 } from '../../../api/types';
+import { useMyPrefs } from '../../../api/queries';
+import { weekdayOrder } from '../../../lib/prefs';
 import { Dialog } from '../../../ui/Dialog';
 import { backupErrorText, FIRST_PIN_NEEDS_SECRETS, PageBlocked, WEEKDAYS } from './backupText';
 import { CheckPanel } from './CheckPanel';
@@ -134,6 +136,7 @@ function DestinationForm({
   const [schedule, setSchedule] = useState<'daily' | 'weekly'>(saved?.schedule ?? 'daily');
   const [atUtc, setAtUtc] = useState(saved?.atUtc ?? '04:15');
   const [weekday, setWeekday] = useState(saved?.weekday ?? 1);
+  const firstDay = useMyPrefs().firstDayOfWeek; // LAUN-297: the order of the weekdays
   const [keepLast, setKeepLast] = useState(String(saved?.keepLast ?? 14));
   const [verify, setVerify] = useState(String(saved?.verifyEveryDays ?? 7));
   const [confirmLow, setConfirmLow] = useState(false);
@@ -431,9 +434,9 @@ function DestinationForm({
             value={weekday}
             onChange={(e) => setWeekday(Number(e.target.value))}
           >
-            {WEEKDAYS.map((d, i) => (
-              <option key={d} value={i}>
-                {d}
+            {weekdayOrder(firstDay).map((i) => (
+              <option key={i} value={i}>
+                {WEEKDAYS[i]}
               </option>
             ))}
           </select>

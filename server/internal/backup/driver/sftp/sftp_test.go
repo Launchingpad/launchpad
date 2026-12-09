@@ -979,10 +979,10 @@ func fastStall(t *testing.T) {
 }
 
 func TestServerThatNeverStartsSFTPIsStalled(t *testing.T) {
-	fastStall(t)
 	s := newTestServer(t)
 	s.hangSFTP.Store(true)
 	r := open(t, s, "")
+	fastStall(t) // after the setup, so only the call under test runs on the short watch
 	start := time.Now()
 	err := r.Put(context.Background(), validName, 1, strings.NewReader("x"))
 	if code(err) != driver.Stalled || time.Since(start) > 10*time.Second {
@@ -1008,7 +1008,6 @@ func TestServerThatNeverAnswersTheSSHBanner(t *testing.T) {
 }
 
 func TestDownloadStallsMidFile(t *testing.T) {
-	fastStall(t)
 	s := newTestServer(t)
 	h := hooked(s)
 	r := open(t, s, "")
@@ -1023,6 +1022,7 @@ func TestDownloadStallsMidFile(t *testing.T) {
 		}
 		return stallAt{w, release}, nil, true
 	}
+	fastStall(t) // after the upload, so only the download runs on the short watch
 	rc, err := r.Get(context.Background(), validName)
 	if err != nil {
 		t.Fatal(err)
@@ -1049,9 +1049,9 @@ func (s stallAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func TestUploadSourceThatStalls(t *testing.T) {
-	fastStall(t)
 	s := newTestServer(t)
 	r := open(t, s, "")
+	fastStall(t)
 	pr, pw := io.Pipe()
 	go func() { _, _ = pw.Write([]byte("first bytes")) }() // then nothing
 	t.Cleanup(func() { _ = pw.Close() })
@@ -1389,13 +1389,44 @@ func TestDeadlineInAuthWindowIsTimeoutWithTheRightPin(t *testing.T) {
 	}
 }
 
+// expiring is a context that expires at a chosen point, not at a wall-clock time:
+// expire() makes it report DeadlineExceeded (Err and Deadline) and closes Done. A real
+// 200 ms deadline could pass before the dial reached the host key check on a loaded
+// machine, and the call then failed in the connect stage (LAUN-340).
+type expiring struct {
+	context.Context
+	cancel context.CancelFunc
+	hit    atomic.Bool
+}
+
+func newExpiring() *expiring {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &expiring{Context: ctx, cancel: cancel}
+}
+
+func (e *expiring) expire() { e.hit.Store(true); e.cancel() }
+
+func (e *expiring) Err() error {
+	if e.hit.Load() {
+		return context.DeadlineExceeded
+	}
+	return e.Context.Err()
+}
+
+func (e *expiring) Deadline() (time.Time, bool) {
+	if e.hit.Load() {
+		return time.Now().Add(-time.Second), true
+	}
+	return time.Time{}, false
+}
+
 // A wrong host key is reported as such even when the context ended in the same moment.
 func TestWrongPinIsNotHiddenByAnExpiredContext(t *testing.T) {
 	s := newTestServer(t)
 	h, p := s.addr()
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	hostKeyHook = func() { <-ctx.Done() } // the callback runs after the deadline
+	ctx := newExpiring()
+	defer ctx.cancel()
+	hostKeyHook = ctx.expire // the callback runs after the deadline
 	defer func() { hostKeyHook = nil }()
 	wrong, err := Driver{}.Open(context.Background(), driver.Config{
 		Config: cfgJSON(t, h, p, "SHA256:"+strings.Repeat("Q", 43), ""), Secrets: secJSON(testPass, ""), Dialer: loopDialer()})
@@ -1406,9 +1437,9 @@ func TestWrongPinIsNotHiddenByAnExpiredContext(t *testing.T) {
 		t.Fatalf("wrong pin, expired context: %v", err)
 	}
 	// The right pin with the same expiry: a timeout, in the auth stage.
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel2()
-	hostKeyHook = func() { <-ctx2.Done() }
+	ctx2 := newExpiring()
+	defer ctx2.cancel()
+	hostKeyHook = ctx2.expire
 	right := open(t, s, "")
 	st := right.Test(ctx2, testFile)
 	if len(st) != 2 || !st[0].OK || st[1].Name != "auth" || st[1].Code != driver.Timeout {

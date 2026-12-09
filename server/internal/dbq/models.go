@@ -22,19 +22,20 @@ type AgentGuidance struct {
 }
 
 type ApiToken struct {
-	ID         uuid.UUID
-	UserID     uuid.UUID
-	OrgID      *uuid.UUID
-	Kind       string
-	Name       string
-	TokenHash  []byte
-	Prefix     string
-	Scopes     []string
-	CreatedBy  *uuid.UUID
-	CreatedAt  time.Time
-	ExpiresAt  *time.Time
-	LastUsedAt *time.Time
-	RevokedAt  *time.Time
+	ID          uuid.UUID
+	UserID      uuid.UUID
+	OrgID       *uuid.UUID
+	Kind        string
+	Name        string
+	TokenHash   []byte
+	Prefix      string
+	Scopes      []string
+	CreatedBy   *uuid.UUID
+	CreatedAt   time.Time
+	ExpiresAt   *time.Time
+	LastUsedAt  *time.Time
+	RevokedAt   *time.Time
+	TeamLimited bool
 }
 
 type Attachment struct {
@@ -53,6 +54,26 @@ type Attachment struct {
 	CreatorID   *uuid.UUID
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+}
+
+type AuditLog struct {
+	ID          uuid.UUID
+	OrgID       *uuid.UUID
+	Action      string
+	ActorID     *uuid.UUID
+	Via         string
+	SubjectType *string
+	SubjectID   *uuid.UUID
+	Detail      *string
+	CreatedAt   time.Time
+}
+
+type AuditSetting struct {
+	OrgID              uuid.UUID
+	RetentionDays      int32
+	PendingDays        *int32
+	PendingEffectiveAt *time.Time
+	UpdatedAt          time.Time
 }
 
 type BackupChangeLog struct {
@@ -153,6 +174,14 @@ type BackupSetting struct {
 	UpdatedBy         *uuid.UUID
 }
 
+type CalendarFeed struct {
+	ID        uuid.UUID
+	OrgID     uuid.UUID
+	UserID    uuid.UUID
+	TokenHash []byte
+	CreatedAt time.Time
+}
+
 type ChatMention struct {
 	OrgID     uuid.UUID
 	DedupeKey string
@@ -194,6 +223,7 @@ type ChatService struct {
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
 	TeamID     uuid.UUID
+	HourlyCap  *int32
 }
 
 type Comment struct {
@@ -207,6 +237,48 @@ type Comment struct {
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
 	EditedAt   *time.Time
+}
+
+type CommentDraft struct {
+	ID        uuid.UUID
+	OrgID     uuid.UUID
+	UserID    uuid.UUID
+	IssueID   uuid.UUID
+	Body      string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type Customer struct {
+	ID        uuid.UUID
+	OrgID     uuid.UUID
+	Name      string
+	Domains   []string
+	OwnerID   *uuid.UUID
+	Status    string
+	Tier      string
+	Size      *int32
+	Revenue   *int64
+	Notes     string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type CustomerRequest struct {
+	ID             uuid.UUID
+	OrgID          uuid.UUID
+	CustomerID     uuid.UUID
+	Body           string
+	SourceUrl      *string
+	RequesterName  string
+	RequesterEmail string
+	Important      bool
+	RequestedAt    time.Time
+	IssueID        *uuid.UUID
+	ProjectID      *uuid.UUID
+	CreatedBy      *uuid.UUID
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 type Cycle struct {
@@ -243,18 +315,100 @@ type CycleSnapshot struct {
 	StartedPoints   int64
 }
 
+type Dashboard struct {
+	ID          uuid.UUID
+	OrgID       uuid.UUID
+	OwnerID     uuid.UUID
+	Scope       string
+	TeamID      *uuid.UUID
+	Name        string
+	Description string
+	Filters     string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type DashboardWidget struct {
+	ID          uuid.UUID
+	OrgID       uuid.UUID
+	DashboardID uuid.UUID
+	Kind        string
+	Title       string
+	Query       string
+	Position    int32
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
 type Document struct {
+	ID           uuid.UUID
+	OrgID        uuid.UUID
+	ProjectID    *uuid.UUID
+	Title        string
+	Content      string
+	Slug         string
+	CreatorID    *uuid.UUID
+	Version      int32
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	ArchivedAt   *time.Time
+	TeamID       *uuid.UUID
+	IssueID      *uuid.UUID
+	CycleID      *uuid.UUID
+	InitiativeID *uuid.UUID
+}
+
+type DocumentCommentThread struct {
+	OrgID      uuid.UUID
+	CommentID  uuid.UUID
+	Quote      *string
+	ResolvedAt *time.Time
+	ResolvedBy *uuid.UUID
+}
+
+type DocumentSubscription struct {
+	OrgID      uuid.UUID
+	DocumentID uuid.UUID
+	UserID     uuid.UUID
+	CreatedAt  time.Time
+}
+
+type DocumentTemplate struct {
+	ID        uuid.UUID
+	OrgID     uuid.UUID
+	TeamID    *uuid.UUID
+	Name      string
+	Title     string
+	Content   string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type DocumentVersion struct {
 	ID         uuid.UUID
 	OrgID      uuid.UUID
-	ProjectID  *uuid.UUID
+	DocumentID uuid.UUID
+	AuthorID   *uuid.UUID
 	Title      string
 	Content    string
-	Slug       string
-	CreatorID  *uuid.UUID
-	Version    int32
 	CreatedAt  time.Time
-	UpdatedAt  time.Time
-	ArchivedAt *time.Time
+}
+
+type EmailChange struct {
+	ID                 uuid.UUID
+	UserID             uuid.UUID
+	NewEmail           *string
+	CodeSalt           []byte
+	CodeHash           []byte
+	OldTokenHash       []byte
+	Attempts           int32
+	CreatedAt          time.Time
+	ExpiresAt          time.Time
+	NewConfirmedAt     *time.Time
+	ConfirmedSessionID *uuid.UUID
+	OldApprovedAt      *time.Time
+	ClosedAt           *time.Time
+	Outcome            *string
 }
 
 type Event struct {
@@ -268,6 +422,17 @@ type Event struct {
 	CreatedAt  time.Time
 	Scope      string
 	TeamIds    []uuid.UUID
+}
+
+type Favorite struct {
+	ID        uuid.UUID
+	OrgID     uuid.UUID
+	UserID    uuid.UUID
+	Kind      string
+	ProjectID *uuid.UUID
+	TeamID    *uuid.UUID
+	Position  int32
+	CreatedAt time.Time
 }
 
 type GitIdentity struct {
@@ -407,31 +572,105 @@ type ImportSession struct {
 	ClosedAt        *time.Time
 }
 
-type Issue struct {
+type InboundHook struct {
+	ID         uuid.UUID
+	OrgID      uuid.UUID
+	TeamID     uuid.UUID
+	Name       string
+	Kind       string
+	SecretHash []byte
+	Enabled    bool
+	CreatedBy  *uuid.UUID
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+type Initiative struct {
 	ID          uuid.UUID
 	OrgID       uuid.UUID
-	TeamID      uuid.UUID
-	Number      int32
-	Title       string
+	Name        string
 	Description string
-	StateID     uuid.UUID
-	Priority    int16
-	Estimate    *int32
-	AssigneeID  *uuid.UUID
-	CreatorID   *uuid.UUID
+	Content     string
+	Status      string
+	Priority    *int16
+	OwnerID     *uuid.UUID
+	TeamID      *uuid.UUID
+	TargetDate  *time.Time
+	Emoji       *string
 	ParentID    *uuid.UUID
-	ProjectID   *uuid.UUID
-	MilestoneID *uuid.UUID
-	CycleID     *uuid.UUID
-	DueDate     *time.Time
-	SortOrder   float64
 	Version     int32
+	ArchivedAt  *time.Time
+	CreatedBy   *uuid.UUID
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
-	StartedAt   *time.Time
-	CompletedAt *time.Time
-	CanceledAt  *time.Time
-	ArchivedAt  *time.Time
+}
+
+type InitiativeLabelAssignment struct {
+	OrgID        uuid.UUID
+	InitiativeID uuid.UUID
+	LabelID      uuid.UUID
+}
+
+type InitiativeProject struct {
+	OrgID        uuid.UUID
+	InitiativeID uuid.UUID
+	ProjectID    uuid.UUID
+	CreatedAt    time.Time
+}
+
+type InitiativeResource struct {
+	ID           uuid.UUID
+	OrgID        uuid.UUID
+	InitiativeID uuid.UUID
+	Label        string
+	Url          *string
+	DocumentID   *uuid.UUID
+	CreatedBy    *uuid.UUID
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+type InitiativeUpdate struct {
+	ID                  uuid.UUID
+	OrgID               uuid.UUID
+	InitiativeID        uuid.UUID
+	AuthorID            *uuid.UUID
+	Health              string
+	Body                string
+	CreatedAt           time.Time
+	EditedAt            *time.Time
+	EditedHealthChanged bool
+}
+
+type Issue struct {
+	ID              uuid.UUID
+	OrgID           uuid.UUID
+	TeamID          uuid.UUID
+	Number          int32
+	Title           string
+	Description     string
+	StateID         uuid.UUID
+	Priority        int16
+	Estimate        *int32
+	AssigneeID      *uuid.UUID
+	CreatorID       *uuid.UUID
+	ParentID        *uuid.UUID
+	ProjectID       *uuid.UUID
+	MilestoneID     *uuid.UUID
+	CycleID         *uuid.UUID
+	DueDate         *time.Time
+	SortOrder       float64
+	Version         int32
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	StartedAt       *time.Time
+	CompletedAt     *time.Time
+	CanceledAt      *time.Time
+	ArchivedAt      *time.Time
+	DelegateID      *uuid.UUID
+	SourceCommentID *uuid.UUID
+	CycleAddedAt    *time.Time
+	ImportedAt      *time.Time
 }
 
 type IssueActivity struct {
@@ -444,12 +683,47 @@ type IssueActivity struct {
 	From      []byte
 	To        []byte
 	CreatedAt time.Time
+	RuleName  *string
+}
+
+type IssueAlias struct {
+	OrgID     uuid.UUID
+	TeamID    uuid.UUID
+	Number    int32
+	IssueID   uuid.UUID
+	CreatedAt time.Time
 }
 
 type IssueCounter struct {
 	TeamID     uuid.UUID
 	OrgID      uuid.UUID
 	NextNumber int32
+}
+
+type IssueDescriptionVersion struct {
+	ID          uuid.UUID
+	OrgID       uuid.UUID
+	IssueID     uuid.UUID
+	AuthorID    *uuid.UUID
+	Description string
+	CreatedAt   time.Time
+}
+
+type IssueDraft struct {
+	ID          uuid.UUID
+	OrgID       uuid.UUID
+	UserID      uuid.UUID
+	TeamID      *uuid.UUID
+	Title       string
+	Description string
+	State       *string
+	Priority    int32
+	Assignee    *string
+	Labels      []string
+	DueDate     *time.Time
+	Estimate    *int32
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 type IssueLabel struct {
@@ -490,6 +764,36 @@ type IssueSubscription struct {
 	UpdatedAt time.Time
 }
 
+type IssueTemplate struct {
+	ID          uuid.UUID
+	OrgID       uuid.UUID
+	TeamID      *uuid.UUID
+	Name        string
+	Title       string
+	Description string
+	Priority    *int16
+	Estimate    *int32
+	AssigneeID  *uuid.UUID
+	ProjectID   *uuid.UUID
+	StateID     *uuid.UUID
+	IsDefault   bool
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type IssueTemplateLabel struct {
+	OrgID      uuid.UUID
+	TemplateID uuid.UUID
+	LabelID    uuid.UUID
+}
+
+type IssueTemplateSub struct {
+	OrgID         uuid.UUID
+	TemplateID    uuid.UUID
+	SubTemplateID uuid.UUID
+	Position      int16
+}
+
 type Label struct {
 	ID          uuid.UUID
 	OrgID       uuid.UUID
@@ -527,45 +831,48 @@ type Milestone struct {
 }
 
 type MrLink struct {
-	ID                uuid.UUID
-	OrgID             uuid.UUID
-	IssueID           uuid.UUID
-	RepoKey           string
-	Number            int64
-	Url               string
-	Title             string
-	State             string
-	SourceBranch      string
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
-	IntegrationID     uuid.UUID
-	Draft             bool
-	HeadSha           string
-	Review            string
-	Checks            string
-	Author            string
-	ProviderUpdatedAt *time.Time
-	RepoPath          string
-	ChecksUpdatedAt   *time.Time
-	ChecksDetail      json.RawMessage
+	ID                 uuid.UUID
+	OrgID              uuid.UUID
+	IssueID            uuid.UUID
+	RepoKey            string
+	Number             int64
+	Url                string
+	Title              string
+	State              string
+	SourceBranch       string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	IntegrationID      uuid.UUID
+	Draft              bool
+	HeadSha            string
+	Review             string
+	Checks             string
+	Author             string
+	ProviderUpdatedAt  *time.Time
+	RepoPath           string
+	ChecksUpdatedAt    *time.Time
+	ChecksDetail       json.RawMessage
+	RequestedReviewers []string
 }
 
 type Notification struct {
-	ID          uuid.UUID
-	OrgID       uuid.UUID
-	RecipientID uuid.UUID
-	Kind        string
-	IssueID     *uuid.UUID
-	ActorID     *uuid.UUID
-	Data        json.RawMessage
-	DedupeKey   string
-	EventSeq    *int64
-	InboxSeq    *int64
-	Inbox       bool
-	ReadAt      *time.Time
-	ArchivedAt  *time.Time
-	CreatedAt   time.Time
-	ProjectID   *uuid.UUID
+	ID           uuid.UUID
+	OrgID        uuid.UUID
+	RecipientID  uuid.UUID
+	Kind         string
+	IssueID      *uuid.UUID
+	ActorID      *uuid.UUID
+	Data         json.RawMessage
+	DedupeKey    string
+	EventSeq     *int64
+	InboxSeq     *int64
+	Inbox        bool
+	ReadAt       *time.Time
+	ArchivedAt   *time.Time
+	CreatedAt    time.Time
+	ProjectID    *uuid.UUID
+	SnoozedUntil *time.Time
+	DocumentID   *uuid.UUID
 }
 
 type NotificationCursor struct {
@@ -589,6 +896,7 @@ type NotificationEmail struct {
 	CreatedAt      time.Time
 	SentAt         *time.Time
 	ProjectID      *uuid.UUID
+	HoldUntil      *time.Time
 }
 
 type NotificationMailToken struct {
@@ -622,6 +930,14 @@ type NotificationUserSetting struct {
 	Delivery       string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+	DigestHour     *int16
+	TimeZone       *string
+	QuietStart     *int16
+	QuietEnd       *int16
+	QuietDays      int16
+	Quiet2Start    *int16
+	Quiet2End      *int16
+	Quiet2Days     int16
 }
 
 type OnboardingSkip struct {
@@ -632,16 +948,20 @@ type OnboardingSkip struct {
 }
 
 type Org struct {
-	ID                uuid.UUID
-	Slug              string
-	Name              string
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
-	TimeZone          string
-	DefaultTeamID     *uuid.UUID
-	AvatarKey         *string
-	AvatarContentType *string
-	AvatarVersion     int32
+	ID                  uuid.UUID
+	Slug                string
+	Name                string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	TimeZone            string
+	DefaultTeamID       *uuid.UUID
+	AvatarKey           *string
+	AvatarContentType   *string
+	AvatarVersion       int32
+	InitiativesEnabled  bool
+	PulseDefaultCadence string
+	PulseLastDueAt      *time.Time
+	PulseDueHour        int16
 }
 
 type OrgEventCounter struct {
@@ -678,6 +998,47 @@ type OrgMember struct {
 	Role       string
 	CreatedAt  time.Time
 	TeamAccess string
+}
+
+type OutboundWebhook struct {
+	ID              uuid.UUID
+	OrgID           uuid.UUID
+	TeamID          uuid.UUID
+	Name            string
+	Host            string
+	UrlEnc          []byte
+	SecretEnc       []byte
+	SecretPrevEnc   []byte
+	SecretPrevUntil *time.Time
+	SealScope       string
+	Resources       []string
+	Enabled         bool
+	LastOkAt        *time.Time
+	LastStatus      *int32
+	LastError       *string
+	UpdatedBy       *uuid.UUID
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	EventTypes      []string
+	ConsecutiveDead int32
+	AutoDisabledAt  *time.Time
+}
+
+type OutboundWebhookDelivery struct {
+	ID            uuid.UUID
+	OrgID         uuid.UUID
+	WebhookID     uuid.UUID
+	EventSeq      int64
+	EventType     string
+	State         string
+	SkipReason    *string
+	Attempts      int32
+	NextAttemptAt time.Time
+	LastStatus    *int32
+	LastError     *string
+	CreatedAt     time.Time
+	SentAt        *time.Time
+	RedeliveredAt *time.Time
 }
 
 type PersonalWebhook struct {
@@ -781,6 +1142,29 @@ type Project struct {
 	UpdateHour        int16
 	UpdateLastDueAt   *time.Time
 	Emoji             *string
+	Priority          *int16
+}
+
+type ProjectDependency struct {
+	ID        uuid.UUID
+	OrgID     uuid.UUID
+	BlockerID uuid.UUID
+	BlockedID uuid.UUID
+	CreatedBy *uuid.UUID
+	CreatedAt time.Time
+}
+
+type ProjectFollow struct {
+	OrgID              uuid.UUID
+	UserID             uuid.UUID
+	ProjectID          uuid.UUID
+	NewIssues          bool
+	ClosedIssues       bool
+	DescriptionChanges bool
+	Updates            bool
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	FromMembership     bool
 }
 
 type ProjectLabel struct {
@@ -796,6 +1180,42 @@ type ProjectLabelAssignment struct {
 	OrgID     uuid.UUID
 	ProjectID uuid.UUID
 	LabelID   uuid.UUID
+}
+
+type ProjectMember struct {
+	OrgID     uuid.UUID
+	ProjectID uuid.UUID
+	UserID    uuid.UUID
+	CreatedAt time.Time
+}
+
+type ProjectResource struct {
+	ID        uuid.UUID
+	OrgID     uuid.UUID
+	ProjectID uuid.UUID
+	Label     string
+	Url       string
+	SortOrder int32
+	CreatedBy *uuid.UUID
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type ProjectSnapshot struct {
+	ID              uuid.UUID
+	OrgID           uuid.UUID
+	ProjectID       uuid.UUID
+	TeamID          uuid.UUID
+	SnapshotDate    time.Time
+	ScopeCount      int32
+	StartedCount    int32
+	CompletedCount  int32
+	CanceledCount   int32
+	ScopePoints     int64
+	StartedPoints   int64
+	CompletedPoints int64
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 type ProjectStatus struct {
@@ -815,14 +1235,86 @@ type ProjectTeam struct {
 	TeamID    uuid.UUID
 }
 
+type ProjectTemplate struct {
+	ID               uuid.UUID
+	OrgID            uuid.UUID
+	TeamID           *uuid.UUID
+	Name             string
+	Description      string
+	Content          string
+	Emoji            *string
+	StatusID         *uuid.UUID
+	LeadID           *uuid.UUID
+	StartOffsetDays  *int32
+	TargetOffsetDays *int32
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+type ProjectTemplateIssue struct {
+	ID            uuid.UUID
+	OrgID         uuid.UUID
+	TemplateID    uuid.UUID
+	TeamID        uuid.UUID
+	ParentID      *uuid.UUID
+	MilestoneID   *uuid.UUID
+	Position      int32
+	Title         string
+	Description   string
+	Priority      *int16
+	Estimate      *int32
+	StateID       *uuid.UUID
+	AssigneeID    *uuid.UUID
+	DueOffsetDays *int32
+}
+
+type ProjectTemplateIssueLabel struct {
+	OrgID   uuid.UUID
+	IssueID uuid.UUID
+	LabelID uuid.UUID
+}
+
+type ProjectTemplateLabel struct {
+	OrgID      uuid.UUID
+	TemplateID uuid.UUID
+	LabelID    uuid.UUID
+}
+
+type ProjectTemplateMilestone struct {
+	ID               uuid.UUID
+	OrgID            uuid.UUID
+	TemplateID       uuid.UUID
+	Position         int32
+	Name             string
+	Description      string
+	TargetOffsetDays *int32
+}
+
+type ProjectTemplateTeam struct {
+	OrgID      uuid.UUID
+	TemplateID uuid.UUID
+	TeamID     uuid.UUID
+}
+
 type ProjectUpdate struct {
-	ID        uuid.UUID
+	ID                  uuid.UUID
+	OrgID               uuid.UUID
+	ProjectID           uuid.UUID
+	AuthorID            *uuid.UUID
+	Health              string
+	Body                string
+	CreatedAt           time.Time
+	EditedAt            *time.Time
+	EditedHealthChanged bool
+}
+
+type PulsePreference struct {
 	OrgID     uuid.UUID
-	ProjectID uuid.UUID
-	AuthorID  *uuid.UUID
-	Health    string
-	Body      string
-	CreatedAt time.Time
+	UserID    uuid.UUID
+	Cadence   *string
+	Sidebar   string
+	SeenAt    *time.Time
+	UpdatedAt time.Time
 }
 
 type PushDevice struct {
@@ -864,6 +1356,118 @@ type PushRelay struct {
 	UpdatedAt time.Time
 }
 
+type Reaction struct {
+	ID              uuid.UUID
+	OrgID           uuid.UUID
+	UserID          uuid.UUID
+	Emoji           string
+	IssueID         *uuid.UUID
+	CommentID       *uuid.UUID
+	ProjectUpdateID *uuid.UUID
+	CreatedAt       time.Time
+}
+
+type RecurringIssue struct {
+	ID            uuid.UUID
+	OrgID         uuid.UUID
+	TeamID        uuid.UUID
+	CreatorID     *uuid.UUID
+	Title         string
+	Description   string
+	Priority      int16
+	Estimate      *int32
+	AssigneeID    *uuid.UUID
+	DueInDays     *int32
+	Frequency     string
+	IntervalCount int32
+	StartDate     time.Time
+	Paused        bool
+	PausedReason  *string
+	FailCount     int16
+	LastError     *string
+	NextRunAt     time.Time
+	LastRunAt     *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	RunMinute     int16
+	Weekdays      int16
+	WaitForDone   bool
+	LastIssueID   *uuid.UUID
+}
+
+type RecurringIssueLabel struct {
+	OrgID       uuid.UUID
+	RecurringID uuid.UUID
+	LabelID     uuid.UUID
+	CreatedAt   time.Time
+}
+
+type Release struct {
+	ID        uuid.UUID
+	OrgID     uuid.UUID
+	TeamID    uuid.UUID
+	StageID   uuid.UUID
+	Name      string
+	Version   string
+	CreatedBy *uuid.UUID
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type ReleaseIssue struct {
+	OrgID     uuid.UUID
+	ReleaseID uuid.UUID
+	IssueID   uuid.UUID
+	CreatedAt time.Time
+}
+
+type ReleaseStage struct {
+	ID            uuid.UUID
+	OrgID         uuid.UUID
+	TeamID        uuid.UUID
+	Name          string
+	Position      int32
+	TargetStateID *uuid.UUID
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+type Reminder struct {
+	ID         uuid.UUID
+	OrgID      uuid.UUID
+	UserID     uuid.UUID
+	IssueID    *uuid.UUID
+	ProjectID  *uuid.UUID
+	DocumentID *uuid.UUID
+	RemindAt   time.Time
+	Attempts   int16
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+type SavedView struct {
+	ID          uuid.UUID
+	OrgID       uuid.UUID
+	OwnerID     uuid.UUID
+	Scope       string
+	Name        string
+	Description string
+	Version     int32
+	Config      json.RawMessage
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type SearchRecent struct {
+	ID      uuid.UUID
+	OrgID   uuid.UUID
+	UserID  uuid.UUID
+	Kind    string
+	Query   *string
+	IssueID *uuid.UUID
+	UsedAt  time.Time
+}
+
 type SetupToken struct {
 	ID         uuid.UUID
 	TokenHash  []byte
@@ -896,23 +1500,39 @@ type SignupRequest struct {
 }
 
 type Team struct {
-	ID                uuid.UUID
-	OrgID             uuid.UUID
-	Key               string
-	Name              string
-	Description       string
-	DefaultStateID    *uuid.UUID
-	ReviewStateID     *uuid.UUID
-	TestingStateID    *uuid.UUID
-	CyclesEnabled     bool
-	CycleLengthDays   int32
-	CycleStartWeekday int16
-	CycleStartTime    pgtype.Time
-	CycleTimezone     string
-	CycleRollover     bool
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
-	ArchivedAt        *time.Time
+	ID                    uuid.UUID
+	OrgID                 uuid.UUID
+	Key                   string
+	Name                  string
+	Description           string
+	DefaultStateID        *uuid.UUID
+	ReviewStateID         *uuid.UUID
+	TestingStateID        *uuid.UUID
+	CyclesEnabled         bool
+	CycleLengthDays       int32
+	CycleStartWeekday     int16
+	CycleStartTime        pgtype.Time
+	CycleTimezone         string
+	CycleRollover         bool
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	ArchivedAt            *time.Time
+	AutoCloseDays         *int32
+	AutoArchiveMonths     *int32
+	CycleCooldownDays     int32
+	CycleUpcomingCount    int32
+	CycleAutoAdd          bool
+	AutoCloseParent       bool
+	AutoCloseChildren     bool
+	CycleMeasure          string
+	DefaultEstimate       *int32
+	CycleLateHours        int32
+	CycleWeekendDays      []int16
+	TriageEnabled         bool
+	TriageRequirePriority bool
+	TriageMode            string
+	TriageRotation        string
+	TriageRulesMode       string
 }
 
 type TeamFollow struct {
@@ -945,6 +1565,63 @@ type TeamMember struct {
 	CreatedAt time.Time
 }
 
+type TeamTriageDuty struct {
+	OrgID     uuid.UUID
+	TeamID    uuid.UUID
+	UserID    uuid.UUID
+	Position  int32
+	CreatedAt time.Time
+}
+
+type TokenTeam struct {
+	OrgID   uuid.UUID
+	TokenID uuid.UUID
+	TeamID  uuid.UUID
+}
+
+type TriageRule struct {
+	ID              uuid.UUID
+	OrgID           uuid.UUID
+	TeamID          uuid.UUID
+	Position        int32
+	Name            string
+	Enabled         bool
+	MatchPriorities []int16
+	MatchUnassigned bool
+	MatchProjectID  *uuid.UUID
+	SetAssigneeID   *uuid.UUID
+	SetProjectID    *uuid.UUID
+	SetPriority     *int16
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type TriageRuleLabel struct {
+	OrgID   uuid.UUID
+	RuleID  uuid.UUID
+	LabelID uuid.UUID
+	Kind    string
+}
+
+type TriageSnooze struct {
+	OrgID         uuid.UUID
+	UserID        uuid.UUID
+	IssueID       uuid.UUID
+	SnoozedAt     time.Time
+	Until         *time.Time
+	UntilActivity bool
+}
+
+type TriageSuggestionDecision struct {
+	OrgID     uuid.UUID
+	IssueID   uuid.UUID
+	UserID    uuid.UUID
+	Kind      string
+	ValueID   uuid.UUID
+	Decision  string
+	DecidedAt time.Time
+}
+
 type User struct {
 	ID              uuid.UUID
 	Username        string
@@ -959,9 +1636,25 @@ type User struct {
 }
 
 type UserPreference struct {
-	UserID    uuid.UUID
-	Theme     string
-	UpdatedAt time.Time
+	UserID           uuid.UUID
+	Theme            string
+	UpdatedAt        time.Time
+	WhatsNewSeen     *string
+	HomeView         string
+	FirstDayOfWeek   int16
+	NameDisplay      string
+	SubmitKey        string
+	AutoAssignNew    bool
+	AutoAssignStart  bool
+	FontSize         string
+	UnderlineLinks   bool
+	PointerCursor    bool
+	DateFormat       string
+	ConvertEmoticons bool
+	Density          string
+	TimeFormat       string
+	TimeZone         string
+	InboxPrefs       []byte
 }
 
 type UserViewPreference struct {
@@ -974,6 +1667,13 @@ type UserViewPreference struct {
 	HideEmpty     bool
 	HiddenColumns []string
 	GroupBy       string
+	Display       []byte
+}
+
+type WebhookCursor struct {
+	OrgID     uuid.UUID
+	LastSeq   int64
+	UpdatedAt time.Time
 }
 
 type WorkflowState struct {

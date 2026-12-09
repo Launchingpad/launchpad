@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import type { Cycle } from '../../api/types';
+import { longDay } from '../../lib/dates';
 import { callsTo, joinServer, page } from '../../test/join';
 import { team } from '../../test/mockApi';
 import { currentLocation, renderApp } from '../../test/render';
@@ -162,6 +163,37 @@ describe('cycle options menu', () => {
     await waitFor(() => expect(callsTo(api, 'PATCH', '/cycles/cy3')).toHaveLength(1));
     // endsAt is the day AFTER the last day (exclusive), and no startsAt goes out.
     expect(callsTo(api, 'PATCH', '/cycles/cy3')[0]!.body).toEqual({ endsAt: dayAfter(chosen) });
+  });
+
+  it('picks the last day in the calendar; the first day of a running cycle has its calendar locked', async () => {
+    const api = server({ 'PATCH /api/v1/orgs/:org/cycles/:cycle': () => ({ json: cycles[0] }) });
+    const { user, menu } = await openMenu('/orbit/team/ORB/cycle/3');
+    await user.click(item(menu, /Change dates/));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('button', { name: 'Calendar for First day' })).toBeDisabled();
+    const days = cycleDays(cycles[0]!, on.cycleTimezone)!;
+    const chosen = dayAfter(days.last);
+    await user.click(within(dialog).getByRole('button', { name: 'Calendar for Last day' }));
+    await user.click(
+      await screen.findByRole('gridcell', { selected: false, name: `${longDay(chosen)}, Cycle 4 starts` }),
+    );
+    expect(within(dialog).getByLabelText('Last day')).toHaveValue(chosen);
+    await user.click(within(dialog).getByRole('button', { name: 'Save dates' }));
+    await waitFor(() => expect(callsTo(api, 'PATCH', '/cycles/cy3')).toHaveLength(1));
+    expect(callsTo(api, 'PATCH', '/cycles/cy3')[0]!.body).toEqual({ endsAt: dayAfter(chosen) });
+  });
+
+  it('marks the first and last day of the team cycles on the calendar (LAUN-376)', async () => {
+    server({ 'PATCH /api/v1/orgs/:org/cycles/:cycle': () => ({ json: cycles[0] }) });
+    const { user, menu } = await openMenu('/orbit/team/ORB/cycle/3');
+    await user.click(item(menu, /Change dates/));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Calendar for Last day' }));
+    const grid = await screen.findByRole('grid');
+    // Cycle 3 ends and cycle 4 starts the day after: the open month holds one of the two marks at least.
+    const marked = Array.from(grid.querySelectorAll('[data-mark]')).map((c) => c.getAttribute('aria-label'));
+    expect(marked.some((l) => l?.endsWith('Cycle 3 ends') || l?.endsWith('Cycle 4 starts'))).toBe(true);
+    expect(marked.every((l) => /Cycle \d (starts|ends)/.test(l ?? ''))).toBe(true);
   });
 
   it('a cycle with a mid-day end shows its end day as the last day and sends that day back as endsAt', async () => {

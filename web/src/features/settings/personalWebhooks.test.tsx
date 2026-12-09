@@ -15,7 +15,7 @@ const SLACK = 'https://hooks.slack.com/services/T0001/B0001/SECRETTOKEN123';
 interface Hook {
   id: string;
   name: string;
-  kind: 'slack' | 'discord' | 'fluxer' | 'custom';
+  kind: 'slack' | 'discord' | 'fluxer' | 'teams' | 'custom';
   host: string;
   events: string[];
   enabled: boolean;
@@ -85,6 +85,26 @@ function server(initial: List, routes: Record<string, Handler> = {}, role: 'admi
 const PATH = '/orbit/settings/personal-webhooks';
 
 describe('Personal webhooks page (LAUN-229)', () => {
+  it('a Teams webhook is listed with its own label and says "Accepted by Workflows"', async () => {
+    server({
+      ...base,
+      items: [
+        hook({
+          id: 'h2',
+          name: 'Chat',
+          kind: 'teams',
+          host: 'prod-1.westus.logic.azure.com',
+          lastOkAt: '2026-11-19T10:00:00Z',
+        }),
+      ],
+    });
+    renderApp(PATH);
+    expect((await screen.findAllByTestId('pwh-status')).map((s) => s.textContent)).toEqual([
+      'Accepted by Workflows',
+    ]);
+    expect(screen.getByText('Microsoft Teams')).toBeInTheDocument();
+  });
+
   it('is open to a plain member and listed in the Account group and the search', async () => {
     server({ ...base, items: [hook({ lastOkAt: '2026-11-01T10:00:00Z' })] });
     renderApp(PATH);

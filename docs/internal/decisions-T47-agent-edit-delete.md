@@ -50,3 +50,32 @@ agent) and "Delete". Extends `decisions-T10-agents.md` and
 10. **Web confirm text** says: tokens are removed, issues and comments stay
     with no author or assignee, it cannot be undone. Cancel is the default
     focus. Errors: `403`, `404` and `409` have fixed texts.
+
+## LAUN-417: rename and deactivate (PATCH)
+
+11. **`PATCH /api/v1/orgs/{org}/agents/{user}`** (admin scope, JSON only, `200`
+    with the `Member`). Body: `name` (trimmed, 1 to 200) and/or `active`
+    (boolean); an absent field keeps its value, an empty body or an unknown
+    field (`username`, `email`, `role`) is `400`. The target rules are the
+    delete's (#3): a human, an unknown name and another org's user are `404`.
+    An agent that is a member of another org is `409 conflict`, as in the
+    delete (#4): the write is install-wide on the `users` row, so one org's
+    admin must not rename or deactivate it for another org; nothing is
+    written, no audit row. `POST /agents` never makes such an agent. No migration: `users.deactivated_at` exists (0001).
+    - **Deactivate** sets `deactivated_at`; **reactivate** clears it. The auth
+      check (`auth/middleware.go`, and `GetTokenAuthState` for streams) refuses
+      every token of a deactivated user, so no token is usable while it is off.
+      Tokens are NOT revoked: reactivation brings them back, and an admin who
+      wants them gone revokes or deletes. Rows, team access and the membership
+      stay; the lookups that skip deactivated users (delegate, assignee by
+      name, recurring runs) already do.
+    - **No event** (T10 #5, #8 above: there is no member event type). **No
+      `Idempotency-Key`**: the PATCH sets a state, so a repeat is safe.
+    - **Audit**: `agent.updated` in `audit_log` in the same transaction, subject
+      the user id, detail one word (`renamed`, `deactivated`, `reactivated`,
+      `changed` for a rename with a state change). A request that changes
+      nothing is `200` and writes no row. Log line `audit: agent updated` has
+      the ids, the username and the new deactivated flag, never a name or token.
+    - **No MCP tool** (T47 deletes none; no agent-management MCP tool exists).
+      The web needs no change for the call; the audit page has a label for
+      `agent.updated`.

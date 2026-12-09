@@ -35,6 +35,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"devops/internal/audit"
 	"devops/internal/auth"
 	"devops/internal/database"
 	"devops/internal/dbq"
@@ -708,7 +709,9 @@ func (s *Service) Approve(ctx context.Context, org *auth.Org, p *auth.Principal,
 			}
 		}
 		created = true
-		return nil
+		// The audit row commits with the approval (decisions-T126 #1).
+		return audit.Write(ctx, q, audit.Entry{OrgID: &org.ID, Action: audit.SignupApproved, ActorID: &uid,
+			Via: audit.ViaFromKind(p.TokenKind), SubjectType: audit.SubjectSignup, SubjectID: &id})
 	})
 	if err != nil {
 		return Request{}, err
@@ -756,7 +759,11 @@ func (s *Service) Reject(ctx context.Context, org *auth.Org, p *auth.Principal, 
 			return fmt.Errorf("reject sign-up request: %w", err)
 		}
 		changed = row.Status != out.Status || row.Blocked != out.Blocked
-		return nil
+		if !changed {
+			return nil
+		}
+		return audit.Write(ctx, q, audit.Entry{OrgID: &org.ID, Action: audit.SignupRejected, ActorID: &uid,
+			Via: audit.ViaFromKind(p.TokenKind), SubjectType: audit.SubjectSignup, SubjectID: &id})
 	})
 	if err != nil {
 		return Request{}, err
@@ -773,7 +780,22 @@ func (s *Service) Reject(ctx context.Context, org *auth.Org, p *auth.Principal, 
 // It is the admin's way out when a flood holds the unconfirmed cap; the
 // 24-hour expiry frees it by itself too (decisions-T12 #10).
 func (s *Service) PurgeUnconfirmed(ctx context.Context, org *auth.Org, p *auth.Principal) (PurgeResult, error) {
-	n, err := dbq.New(s.pool).PurgeUnconfirmedSignups(ctx, org.ID)
+	var n int64
+	err := database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		q := dbq.New(tx)
+		var err error
+		if n, err = q.PurgeUnconfirmedSignups(ctx, org.ID); err != nil || n == 0 {
+			return err
+		}
+		// One row, in the same transaction. The detail is a size word, never
+		// the count (decisions-T126 #4).
+		detail := audit.DetailFew
+		if n >= audit.ManyThreshold {
+			detail = audit.DetailMany
+		}
+		return audit.Write(ctx, q, audit.Entry{OrgID: &org.ID, Action: audit.SignupsPurged, ActorID: &p.UserID,
+			Via: audit.ViaFromKind(p.TokenKind), SubjectType: audit.SubjectOrg, SubjectID: &org.ID, Detail: detail})
+	})
 	if err != nil {
 		return PurgeResult{}, fmt.Errorf("purge unconfirmed sign-up requests: %w", err)
 	}

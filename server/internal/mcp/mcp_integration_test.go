@@ -535,15 +535,37 @@ func TestIntegration_ReviewerProfile(t *testing.T) {
 	rofull := l.session(l.mint("read"), ProfileFull)
 	beforeRO := l.counts()
 	roWrites := map[string]map[string]any{
-		"save_issue (create)":           {"title": "read token", "team": "Orbit"},
-		"save_issue (update)":           {"id": is.Identifier, "title": "read token"},
-		"save_issue (relation)":         {"id": is.Identifier, "relatedTo": []string{"ORB-1"}},
-		"save_comment":                  {"issueId": is.Identifier, "body": "x"},
-		"save_comment (edit)":           {"id": "0190f5f0-0000-7000-8000-000000000001", "body": "x"},
-		"save_document (create)":        {"title": "read token"},
-		"save_document (update)":        {"id": doc["id"], "content": "read token"},
-		"save_project (create)":         {"name": "read token"},
-		"save_project_update":           {"project": "0190f5f0-0000-7000-8000-000000000001", "health": "on_track"},
+		"save_issue (create)":        {"title": "read token", "team": "Orbit"},
+		"save_issue (update)":        {"id": is.Identifier, "title": "read token"},
+		"save_issue (relation)":      {"id": is.Identifier, "relatedTo": []string{"ORB-1"}},
+		"save_comment":               {"issueId": is.Identifier, "body": "x"},
+		"save_comment (edit)":        {"id": "0190f5f0-0000-7000-8000-000000000001", "body": "x"},
+		"save_document (create)":     {"title": "read token"},
+		"save_document (update)":     {"id": doc["id"], "content": "read token"},
+		"save_project (create)":      {"name": "read token"},
+		"save_initiative (create)":   {"name": "read token"},
+		"save_initiative_resource":   {"initiative": "0190f5f0-0000-7000-8000-000000000001", "label": "x", "url": "https://example.com/"},
+		"update_team_cycle_settings": {"team": "ORB", "cycleLateHours": 6},
+		"delete_project":             {"project": "0190f5f0-0000-7000-8000-000000000001"},
+		"save_project_member":        {"project": "0190f5f0-0000-7000-8000-000000000001", "user": "me"},
+		"save_project_update":        {"project": "0190f5f0-0000-7000-8000-000000000001", "health": "on_track"},
+		"save_project_dependency": {"project": "0190f5f0-0000-7000-8000-000000000001",
+			"blockedBy": "0190f5f0-0000-7000-8000-000000000002"},
+		"save_release":                  {"team": "ORB", "name": "read token", "version": "1.0"},
+		"save_project_resource":         {"project": "0190f5f0-0000-7000-8000-000000000001", "label": "x", "url": "https://example.com/a"},
+		"react":                         {"issueId": is.Identifier, "emoji": "\U0001F44D"},
+		"resolve_comment":               {"commentId": "0190f5f0-0000-7000-8000-0000000000c1"},
+		"save_customer_request":         {"customer": "0190f5f0-0000-7000-8000-0000000000c1", "body": "read token"},
+		"save_recurring_issue":          {"team": "ORB", "title": "read token", "frequency": "daily"},
+		"delete_recurring_issue":        {"team": "ORB", "id": "0190f5f0-0000-7000-8000-000000000001"},
+		"triage_issue":                  {"issueId": is.Identifier, "action": "accept"},
+		"move_issue":                    {"issueId": is.Identifier, "team": "ORB"},
+		"save_issue_template":           {"name": "read token"},
+		"create_issues":                 {"team": "Orbit", "issues": []map[string]any{{"title": "read token"}}},
+		"save_milestone (create)":       {"project": "0190f5f0-0000-7000-8000-000000000001", "name": "read token"},
+		"save_milestone (update)":       {"id": "0190f5f0-0000-7000-8000-000000000001", "name": "read token"},
+		"save_cycle":                    {"id": "0190f5f0-0000-7000-8000-000000000001", "name": "read token"},
+		"save_issue_label":              {"name": "read token"},
 		"save_issue (links)":            {"id": is.Identifier, "state": "In Review", "links": []map[string]any{{"url": "https://gitlab.example/mr/9"}}},
 		"prepare_attachment_upload":     {"issue": is.Identifier, "filename": "a.png", "contentType": "image/png", "size": 4},
 		"create_attachment_from_upload": {"issue": is.Identifier, "assetUrl": "org/x/2026/y/a.png"},
@@ -771,5 +793,58 @@ func TestIntegration_DownloadAttachment(t *testing.T) {
 		if strings.Contains(s, "X-Amz-Signature") {
 			t.Error("a presigned signature is in the logs")
 		}
+	}
+}
+
+// LAUN-255: the issue template tools and the `template` argument of save_issue.
+func TestIntegration_IssueTemplates(t *testing.T) {
+	l := newLiveAPI(t)
+	admin := l.session(l.chen, ProfileFull) // the fixture admin: an agent token cannot get the admin scope here
+	var created map[string]any
+	admin.okJSON("save_issue_template", map[string]any{"name": "Bug", "team": "ORB", "title": "Bug: ", "priority": 2, "state": "Todo",
+		"labels": []string{"Feature"}, "isDefault": true}, &created)
+	id, _ := created["id"].(string)
+	if id == "" {
+		t.Fatalf("created = %v", created)
+	}
+	var org map[string]any
+	admin.okJSON("save_issue_template", map[string]any{"name": "Org note"}, &org)
+
+	var list Page[map[string]any]
+	admin.okJSON("list_issue_templates", map[string]any{"team": "ORB"}, &list)
+	if len(list.Items) == 0 {
+		t.Fatalf("list = %+v", list)
+	}
+
+	// Create from the template by name; an explicit title wins, the template fills the rest.
+	var iss liveIssue
+	admin.okJSON("save_issue", map[string]any{"title": "crash", "team": "ORB", "template": "Bug"}, &iss)
+	if iss.Title != "crash" || iss.State.Name != "Todo" || len(iss.Labels) != 1 {
+		t.Errorf("issue from template = %+v", iss)
+	}
+	// An update takes no template.
+	if r := admin.callTool("save_issue", map[string]any{"id": iss.Identifier, "template": "Bug"}); !r.IsError {
+		t.Errorf("update with template: %+v", r)
+	}
+	// An unknown template is an error that names no id.
+	if r := admin.callTool("save_issue", map[string]any{"title": "x", "team": "ORB", "template": "nope"}); !r.IsError {
+		t.Errorf("unknown template: %+v", r)
+	}
+	// Edit, then remove.
+	admin.okJSON("save_issue_template", map[string]any{"id": id, "name": "Bug report"}, nil)
+	if r := admin.callTool("save_issue_template", map[string]any{"id": id, "remove": true, "name": "x"}); !r.IsError {
+		t.Errorf("remove with other args: %+v", r)
+	}
+	admin.okJSON("save_issue_template", map[string]any{"id": id, "remove": true}, nil)
+	var after Page[map[string]any]
+	admin.okJSON("list_issue_templates", map[string]any{"team": "ORB"}, &after)
+	if len(after.Items) != len(list.Items)-1 {
+		t.Errorf("after remove %d, before %d", len(after.Items), len(list.Items))
+	}
+	// A token without admin scope reads, but cannot write.
+	rw := l.session(l.mint("read", "write"), ProfileFull)
+	rw.okJSON("list_issue_templates", map[string]any{}, nil)
+	if r := rw.callTool("save_issue_template", map[string]any{"name": "No"}); !r.IsError {
+		t.Errorf("write without admin scope: %+v", r)
 	}
 }

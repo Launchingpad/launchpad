@@ -3,6 +3,8 @@
 @import './themes.css';
 @import './fonts.css';
 @import './themeRules.css';
+/* LAUN-297: after the themes (the font size rule overrides their body size). */
+@import './prefs.css';
 
 *,
 *::before,

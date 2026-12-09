@@ -391,6 +391,12 @@ func (s *Service) fileAttachment(ctx context.Context, org *auth.Org, issueRef st
 		return dbq.InsertAttachmentParams{}, nil, fmt.Errorf("attachment key held: %w", err)
 	}
 	if held {
+		// A parallel attach of the same upload may have committed between the
+		// replayOf above and this check (LAUN-393): look again, so that the
+		// same issue still gets the row back and not a 409.
+		if existing, err := s.replayOf(ctx, org, issueID, id, in.UploadKey); err != nil || existing != nil {
+			return dbq.InsertAttachmentParams{}, existing, err
+		}
 		return dbq.InsertAttachmentParams{}, nil, conflict("this upload is already attached")
 	}
 	info, err := s.store.Head(ctx, in.UploadKey)
@@ -590,4 +596,52 @@ func attrEncode(s string) string {
 		b.WriteByte(hexUpper[c&15])
 	}
 	return b.String()
+}
+
+// DeleteAttachment removes an attachment for good (LAUN-331,
+// decisions-T49). Who may delete: the uploader, or an org admin with an
+// admin-scoped token (the comment rule). A hidden attachment is 404 before
+// the check. For a file the object is removed from the store INSIDE the
+// transaction, before the event: when the store fails, the transaction rolls
+// back, the row stays and the answer is a 500. An object that is already gone
+// counts as removed (Delete treats it so). events.Emit is the last statement;
+// the payload holds ids only.
+func (s *Service) DeleteAttachment(ctx context.Context, org *auth.Org, p *auth.Principal, id uuid.UUID) error {
+	scopeAll, scopeIDs := org.Access.Args()
+	return database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.q.WithTx(tx)
+		cur, err := q.LockAttachment(ctx, dbq.LockAttachmentParams{OrgID: org.ID, ID: id, AllTeams: scopeAll, TeamIds: scopeIDs})
+		if err != nil {
+			return notFound(err, "attachment")
+		}
+		moderator := org.Role == "admin" && p.HasScope(auth.ScopeAdmin)
+		if !moderator && (cur.CreatorID == nil || *cur.CreatorID != p.UserID) {
+			return httpx.Errorf(http.StatusForbidden, httpx.CodeForbidden,
+				"only the member who added an attachment, or an org admin with an admin-scoped token, can delete it")
+		}
+		if cur.ObjectKey != nil {
+			if s.store == nil {
+				return errAttachmentsOff
+			}
+			if err := s.store.Delete(ctx, *cur.ObjectKey); err != nil {
+				return fmt.Errorf("delete attachment object: %w", err)
+			}
+		}
+		n, err := q.DeleteAttachment(ctx, dbq.DeleteAttachmentParams{OrgID: org.ID, ID: id})
+		if err != nil {
+			return fmt.Errorf("delete attachment: %w", err)
+		}
+		if n != 1 {
+			return notFound(pgx.ErrNoRows, "attachment")
+		}
+		scope, err := issueEventScope(ctx, q, org.ID, cur.IssueID)
+		if err != nil {
+			return err
+		}
+		_, err = events.Emit(ctx, q, org.ID, events.Event{
+			Type: events.AttachmentDeleted, EntityType: "attachment", EntityID: id, ActorID: &p.UserID,
+			Payload: map[string]any{"id": id, "issueId": cur.IssueID, "kind": cur.Kind},
+		}, scope)
+		return err
+	})
 }

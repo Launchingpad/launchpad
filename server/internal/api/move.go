@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"devops/internal/audit"
 	"devops/internal/auth"
 	"devops/internal/httpx"
 	"devops/internal/setup"
@@ -62,6 +63,7 @@ func (s *Server) startMoveExport(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	s.auditInstall(r, audit.MoveExportStarted, "", nil)
 	w.Header().Set("Cache-Control", "no-store")
 	httpx.WriteJSON(w, http.StatusCreated, res)
 }

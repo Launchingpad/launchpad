@@ -15,7 +15,7 @@ export const CHAT_EVENTS = [
 ] as const;
 
 export type ChatEvent = (typeof CHAT_EVENTS)[number]['value'];
-export type ChatKind = 'slack' | 'discord' | 'fluxer' | 'custom';
+export type ChatKind = 'slack' | 'discord' | 'fluxer' | 'teams' | 'custom';
 
 export const CHAT_LIMIT_FALLBACK = 10;
 
@@ -71,6 +71,49 @@ export const CHAT_KINDS: {
           p.search === '' &&
           p.hash === '' &&
           /^\/api\/(v1\/)?webhooks\/[0-9]{1,24}\/[A-Za-z0-9_-]{1,128}$/.test(p.pathname)
+        );
+      } catch {
+        return false;
+      }
+    },
+  },
+  {
+    value: 'teams',
+    label: 'Microsoft Teams',
+    hint: 'In Teams, open the channel, choose Workflows, and use the template "Post to a channel when a webhook request is received". Copy the workflow URL it shows. Only logic.azure.com, api.powerplatform.com and webhook.office.com are accepted. Microsoft is retiring the older Office 365 connector webhooks, so use a workflow.',
+    placeholder: 'https://prod-00.westus.logic.azure.com:443/workflows/…',
+    problem:
+      'This is not a Teams webhook URL. It must start with https:// and name a host that ends in .logic.azure.com, .api.powerplatform.com or .webhook.office.com. Copy the whole URL of the workflow, with its query.',
+    test: (u) => {
+      // The raw text first: the URL class lower-cases a host, decodes nothing and turns a backslash into a slash.
+      if (
+        new TextEncoder().encode(u).length > 1024 ||
+        u.includes('\\') ||
+        [...u].some((c) => c <= ' ' || c === '\x7f')
+      )
+        return false;
+      const raw = /^https:\/\/([^/?#]*)([^?#]*)/.exec(u);
+      if (!raw || raw[1] !== raw[1]!.toLowerCase() || raw[2]!.includes('%')) return false;
+      try {
+        const p = new URL(u);
+        const rules: [string, string][] = [
+          ['.logic.azure.com', '/workflows/'],
+          ['.api.powerplatform.com', '/powerautomate/'],
+          ['.webhook.office.com', '/webhookb2/'],
+        ];
+        return (
+          p.protocol === 'https:' &&
+          p.username === '' &&
+          p.password === '' &&
+          p.hash === '' &&
+          (p.port === '' || p.port === '443') &&
+          rules.some(
+            ([suffix, path]) =>
+              p.hostname.endsWith(suffix) &&
+              p.hostname.length > suffix.length &&
+              p.pathname.startsWith(path) &&
+              p.pathname.length > path.length,
+          )
         );
       } catch {
         return false;

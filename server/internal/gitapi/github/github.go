@@ -185,11 +185,15 @@ var fullNameRE = regexp.MustCompile(`^([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,
 // exists for every call is "verify at build"; the fallback is the rebuilt
 // owner/name path). A 404 on the second path is the answer.
 func (c *Client) repoCall(ctx context.Context, repo scm.RepoRef, method, suffix string, q url.Values, body any) (*gitapi.Response, error) {
+	return c.repoCallWith(ctx, repo, method, suffix, q, body, gitapi.CallOptions{})
+}
+
+func (c *Client) repoCallWith(ctx context.Context, repo scm.RepoRef, method, suffix string, q url.Values, body any, opt gitapi.CallOptions) (*gitapi.Response, error) {
 	id, err := repoID(repo)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.c.Do(ctx, method, "/repositories/"+id+suffix, q, body)
+	resp, err := c.c.DoWith(ctx, method, "/repositories/"+id+suffix, q, body, opt)
 	if err == nil || !gitapi.Is404(err) {
 		return resp, err
 	}
@@ -201,7 +205,7 @@ func (c *Client) repoCall(ctx context.Context, repo scm.RepoRef, method, suffix 
 	if m == nil || !gitapi.SafeSegment(m[1]) || !gitapi.SafeSegment(m[2]) {
 		return nil, &gitapi.Error{Code: gitapi.CodeError}
 	}
-	return c.c.Do(ctx, method, "/repos/"+url.PathEscape(m[1])+"/"+url.PathEscape(m[2])+suffix, q, body)
+	return c.c.DoWith(ctx, method, "/repos/"+url.PathEscape(m[1])+"/"+url.PathEscape(m[2])+suffix, q, body, opt)
 }
 
 type hookJSON struct {
@@ -309,6 +313,9 @@ type prJSON struct {
 	User      struct {
 		Login string `json:"login"`
 	} `json:"user"`
+	RequestedReviewers *[]struct {
+		Login string `json:"login"`
+	} `json:"requested_reviewers"`
 	Head struct {
 		Ref  string `json:"ref"`
 		SHA  string `json:"sha"`
@@ -332,12 +339,19 @@ func (p prJSON) change() scm.Change {
 		state = "opened"
 	}
 	fork := p.Head.Repo == nil || p.Base.Repo == nil || p.Head.Repo.ID != p.Base.Repo.ID
-	return scm.Change{
+	ch := scm.Change{
 		Number: p.Number, URL: p.HTMLURL, Title: p.Title, SourceBranch: p.Head.Ref,
 		Description: p.Body, Author: p.User.Login, Draft: p.Draft, Fork: fork,
 		HeadSHA: p.Head.SHA, State: state, Review: scm.ReviewNone, Checks: scm.ChecksNone,
 		UpdatedAt: p.UpdatedAt,
 	}
+	if p.RequestedReviewers != nil {
+		ch.ReviewersKnown = true
+		for _, r := range *p.RequestedReviewers {
+			ch.Reviewers = append(ch.Reviewers, r.Login)
+		}
+	}
+	return ch
 }
 
 // GetChange reads one pull request. Its review and checks state are not read

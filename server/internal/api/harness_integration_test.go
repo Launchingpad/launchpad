@@ -22,6 +22,7 @@ import (
 
 	"devops/internal/auth"
 	"devops/internal/dbq"
+	"devops/internal/emailchange"
 	"devops/internal/events"
 	"devops/internal/idempotency"
 	"devops/internal/login"
@@ -53,6 +54,10 @@ type env struct {
 	// Sign-up requests and invites.
 	signup *signup.Service
 	smail  *textMailbox // every sign-up / invite email (sent in-request)
+
+	// Change my login email (LAUN-298, decisions-T88).
+	ec     *emailchange.Service
+	ecmail *textMailbox // every email-change email (sent in-request)
 }
 
 // envOpts changes how newEnvWith builds the server.
@@ -76,6 +81,8 @@ type envOpts struct {
 	configure func(e *env, s *Server) // last change to the server before Routes
 
 	signup signup.Options // the sign-up service (zero limits become "unlimited")
+	// emailChange is the email-change service (zero limits become "unlimited").
+	emailChange emailchange.Options
 	// trustedProxies is the server's TRUSTED_PROXY_CIDRS.
 	trustedProxies []netip.Prefix
 	// tracer sees every statement of the server's pool (T20
@@ -202,6 +209,29 @@ func newEnvWith(t *testing.T, o envOpts) *env {
 	sg.SyncMail = true
 	e.signup = signup.New(pool, log, sg)
 	s.Signup = e.signup
+	eo := o.emailChange
+	for _, v := range []*int{&eo.RequestsPerMinute, &eo.RequestBurst, &eo.ConfirmPerMinute, &eo.ConfirmBurst,
+		&eo.OldPerMinute, &eo.OldBurst, &eo.RequestsPerUserPerHour, &eo.RequestsPerAddressPerHour,
+		&eo.ConfirmPerUserPerHour, &eo.OldPerClientPerHour} {
+		unlimited(v)
+	}
+	if eo.Pepper == nil {
+		eo.Pepper = testPepper
+	}
+	e.ecmail = &textMailbox{}
+	e.ecmail.ready.Store(true)
+	if eo.Mailer == nil {
+		eo.Mailer = e.ecmail
+	}
+	if eo.PublicBaseURL == "" {
+		eo.PublicBaseURL = "https://launchpad.example.com"
+	}
+	eo.SyncMail = true
+	if eo.Now == nil {
+		eo.Now = o.now
+	}
+	e.ec = emailchange.New(pool, log, eo)
+	s.EmailChange = e.ec
 	s.TrustedProxies = o.trustedProxies
 	s.SecureCookies = !o.local
 	e.names = auth.CookieNamesFor(s.SecureCookies)

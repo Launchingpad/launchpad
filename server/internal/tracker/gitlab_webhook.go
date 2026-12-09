@@ -285,6 +285,13 @@ func (s *Service) HandleSCMEvent(ctx context.Context, hook GitHook, deliveryKeys
 			}
 		}
 
+		// LAUN-243: a URL whose host is not the connection's web host is not
+		// stored (the change request is linked without a web URL).
+		ev := ev // intended shadow: vetEventURL edits this copy, so a retried transaction starts from the original
+		if err := s.vetEventURL(ctx, q, hook, &ev); err != nil {
+			return err
+		}
+
 		var status string
 		var evs []events.Scoped
 		if plan.Checks {
@@ -332,59 +339,91 @@ func changeLabel(ev scm.Event) string {
 
 // moveByRule moves a locked issue to the target of mv when mayMoveTo allows
 // it: the team's rule for the event, or the built-in move to the review or
-// testing state (decisions-T44). It writes the history row (source: the
-// provider, no actor) and returns the issue.updated event, or nil when nothing
-// moved.
+// testing state (decisions-T44), or a release stage's target (decisions-T119).
+// It writes the history row (source: the provider, no actor for a webhook; the
+// caller for a release stage) and returns the issue.updated event, or nil when nothing
+// moved, and the events of the sub-issue automation it ran (LAUN-259).
 func (s *Service) moveByRule(ctx context.Context, q *dbq.Queries, orgID uuid.UUID, cur dbq.Issue,
-	mv gitMove, identifier, source string, mr map[string]any) (*events.Event, error) {
+	mv gitMove, identifier, source string, mr map[string]any, actor *uuid.UUID) (*events.Event, []events.Event, error) {
 	targetID := mv.target
 	// No target (no anchor state, or a rule of "no move"), an archived issue
 	// (never changed silently, as in the cycle rollover) or the issue is there
 	// already: nothing to do.
 	if targetID == nil || cur.ArchivedAt != nil || *targetID == cur.StateID {
-		return nil, nil
+		return nil, nil, nil
 	}
 	from, err := q.GetStateByIDSystem(ctx, dbq.GetStateByIDSystemParams{OrgID: orgID, ID: cur.StateID})
 	if err != nil {
-		return nil, fmt.Errorf("current state: %w", err)
+		return nil, nil, fmt.Errorf("current state: %w", err)
 	}
 	to, err := q.GetStateByIDSystem(ctx, dbq.GetStateByIDSystemParams{OrgID: orgID, ID: *targetID})
 	if err != nil {
-		return nil, fmt.Errorf("target state: %w", err)
+		return nil, nil, fmt.Errorf("target state: %w", err)
 	}
 	// A rule's state belongs to the issue's team (the composite FK and the
 	// rules are read per team); the check keeps a wrong row from moving an
 	// issue into another team's state.
 	if to.TeamID != cur.TeamID || !mayMoveTo(mv, from, to) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	started, completed, canceled := stateTimestamps(to.Type, s.now(), cur.StartedAt, cur.CompletedAt, cur.CanceledAt)
 	// Top of the new column (decisions-T14). linkAndMove holds the team's
 	// rank lock.
 	rank, err := topRank(ctx, q, orgID, cur.TeamID, to.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	// Auto-add (LAUN-268): a move into a started or completed state gives an
+	// issue with no cycle the team's current one.
+	cycleID := cur.CycleID
+	changes := []string{"state", "sortOrder"}
+	if cur.CycleID == nil {
+		added, err := s.autoAddCycle(ctx, q, orgID, cur.TeamID, from.Type, to.Type)
+		if err != nil {
+			return nil, nil, err
+		}
+		if added != nil {
+			cycleID = added
+			changes = append(changes, "cycleId")
+		}
+	}
+	if err := holdActiveState(ctx, q, orgID, to.ID); err != nil {
+		return nil, nil, err
 	}
 	updated, err := q.UpdateIssue(ctx, dbq.UpdateIssueParams{
 		OrgID: orgID, ID: cur.ID, Title: cur.Title, Description: cur.Description, StateID: to.ID,
-		Priority: cur.Priority, Estimate: cur.Estimate, AssigneeID: cur.AssigneeID, ParentID: cur.ParentID,
-		ProjectID: cur.ProjectID, MilestoneID: cur.MilestoneID, CycleID: cur.CycleID, DueDate: cur.DueDate,
+		Priority: cur.Priority, Estimate: cur.Estimate, AssigneeID: cur.AssigneeID, DelegateID: cur.DelegateID, ParentID: cur.ParentID,
+		ProjectID: cur.ProjectID, MilestoneID: cur.MilestoneID, CycleID: cycleID, DueDate: cur.DueDate,
 		StartedAt: started, CompletedAt: completed, CanceledAt: canceled, SortOrder: rank,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("move issue: %w", err)
+		return nil, nil, fmt.Errorf("move issue: %w", err)
 	}
 	if err := q.InsertStateChange(ctx, dbq.InsertStateChangeParams{
-		OrgID: orgID, IssueID: cur.ID, FromStateID: &from.ID, ToStateID: to.ID, Source: source,
+		OrgID: orgID, IssueID: cur.ID, FromStateID: &from.ID, ToStateID: to.ID, ActorID: actor, Source: source,
 	}); err != nil {
-		return nil, fmt.Errorf("insert state change: %w", err)
+		return nil, nil, fmt.Errorf("insert state change: %w", err)
+	}
+	// Sub-issue automation (LAUN-259): the caller holds the team's rank lock.
+	cascaded, err := s.runSubIssueAutomation(ctx, q, orgID, updated, to, actor)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cycleID != cur.CycleID {
+		toSnap, err := snapCycle(ctx, q, orgID, cycleID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := insertActivity(ctx, q, orgID, cur.ID, nil, source, activityRow{ActCycle, nil, toSnap}); err != nil {
+			return nil, nil, err
+		}
 	}
 	return &events.Event{
-		Type: events.IssueUpdated, EntityType: "issue", EntityID: cur.ID,
+		Type: events.IssueUpdated, EntityType: "issue", EntityID: cur.ID, ActorID: actor,
 		Payload: map[string]any{
-			"id": cur.ID, "identifier": identifier, "changes": []string{"state", "sortOrder"}, "version": updated.Version, "sortOrder": rank, "stateId": to.ID,
+			"id": cur.ID, "identifier": identifier, "changes": changes, "version": updated.Version, "sortOrder": rank, "stateId": to.ID,
 			"fromStateId": from.ID, "toStateId": to.ID, "source": source, "mergeRequest": mr,
 			"teamId": cur.TeamID, "assigneeId": cur.AssigneeID,
 		},
-	}, nil
+	}, cascaded, nil
 }

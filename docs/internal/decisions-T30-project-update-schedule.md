@@ -16,7 +16,8 @@ knew the word (`ProjectUpdateID` on a comment).
    FK `(org_id, project_id)` and `ON DELETE CASCADE`, `author_id` (`ON DELETE
    SET NULL`), `health` (`on_track|at_risk|off_track`, a CHECK), `body`
    (a text body, shown as plain text; agents may write markdown; at most 50 000 characters, a CHECK and an API check), `created_at`.
-   No `updated_at`: v1 is create, list and read only. No edit, no delete (the
+   No `updated_at`: v1 was create, list and read only. No edit, no delete (AMENDED by
+   decisions-T71, LAUN-280: the author may edit, the author or an org admin may delete; the original text follows) (the
    task allowed this when edit/delete is not simple; a post is a record).
 2. **Routes**: `GET|POST /projects/{project}/updates`,
    `GET /projects/{project}/updates/{update}`. Read scope for GET, write scope

@@ -1,4 +1,6 @@
+import { priorityLabel } from '../../lib/priority';
 import type { Project } from '../../api/types';
+import { formatDayAs, type DateFormat } from '../../lib/dates';
 
 export type ProjectState = Project['state'];
 
@@ -13,11 +15,15 @@ export function sortProjects(list: Project[]): Project[] {
   );
 }
 
-/** A date-only value (`2026-11-03`) as "3 Nov 2026" without a time zone shift. */
-export function formatDay(day: string | null | undefined): string {
+/**
+ * A date-only value (`2026-11-03`) as "3 Nov 2026" without a time zone shift. With the person's date format
+ * `dmy` or `mdy` (LAUN-376, decisions-T128 #1) the numeric form, "03/11/2026" or "11/03/2026", instead.
+ */
+export function formatDay(day: string | null | undefined, fmt: DateFormat = 'iso'): string {
   if (!day) return '';
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
   if (!m) return day;
+  if (fmt !== 'iso') return formatDayAs(day, fmt);
   const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 }
@@ -91,3 +97,17 @@ export function groupByProduct(list: Project[], products: GroupProduct[]): Proje
 
 /** Kind order of the list and the sort: live work first, finished last. */
 export const KIND_ORDER = ORDER;
+
+/**
+ * Group by priority (LAUN-275): Urgent, High, Medium, Low, then No priority. An empty group is left out. The rows keep
+ * the order they came in. The group `id` is the priority number as text.
+ */
+export function groupByPriority(list: Project[]): ProjectGroup[] {
+  return [1, 2, 3, 4, 0]
+    .map((v) => ({
+      id: String(v),
+      name: priorityLabel(v),
+      projects: list.filter((p) => (p.priority ?? 0) === v),
+    }))
+    .filter((g) => g.projects.length > 0);
+}

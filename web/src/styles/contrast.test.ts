@@ -9,7 +9,7 @@ function block(selector: RegExp): Record<string, string> {
   if (!m) throw new Error(`block not found: ${selector}`);
   const body = css.slice(m.index + m[0].length, css.indexOf('}', m.index + m[0].length));
   return Object.fromEntries(
-    [...body.matchAll(/--([a-z-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)].map((x) => [x[1]!, x[2]!]),
+    [...body.matchAll(/--([a-z0-9-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)].map((x) => [x[1]!, x[2]!]),
   );
 }
 const light = block(/:root\s*\{/);
@@ -120,4 +120,28 @@ describe('sidebar group header and count (LAUN-64)', () => {
   it('the sidebar itself is --surface', () => {
     expect(decl('.sidebar', 'background')).toBe('surface');
   });
+});
+
+// LAUN-304: the series colours of the Insights charts are graphics, so WCAG 1.4.11 asks 3:1 on every background
+// a chart can sit on (the page, the card and the surfaces).
+describe('Insights chart colours (LAUN-304)', () => {
+  const CHARTS = Array.from({ length: 8 }, (_, i) => `chart-${i + 1}`);
+  for (const [name, theme] of [
+    ['light', light],
+    ['dark (OS)', darkOs],
+    ['dark (manual)', darkManual],
+  ] as const) {
+    it(`${name}: every series colour is at least 3:1 on every background`, () => {
+      for (const c of CHARTS) {
+        expect(theme[c], `${c} is defined`).toMatch(/^#[0-9a-f]{6}$/i);
+        for (const bg of ['bg', 'bg-page', 'bg-card', 'surface', 'surface-hover', 'card-surface']) {
+          const r = ratio(theme[c]!, theme[bg]!);
+          expect(r, `${c} ${theme[c]} on ${bg} ${theme[bg]} = ${r.toFixed(2)}`).toBeGreaterThanOrEqual(3);
+        }
+      }
+    });
+    it(`${name}: the series colours are all different`, () => {
+      expect(new Set(CHARTS.map((c) => theme[c])).size).toBe(CHARTS.length);
+    });
+  }
 });

@@ -8,8 +8,9 @@ SELECT * FROM orgs WHERE slug = $1;
 -- caller sees that team in that org (T20 #9): the access of each membership
 -- is read here, as auth.NewTeamAccess builds it (an admin or the flag 'all'
 -- sees every team; anything else only its team_members rows: fail closed).
-SELECT o.id, o.slug, o.name, o.created_at, o.time_zone, t.key AS default_team_key, m.role,
-       o.avatar_version, (o.avatar_key IS NOT NULL)::boolean AS has_avatar
+-- default_team_id lets a team-limited token (T67) drop a name it must not see.
+SELECT o.id, o.slug, o.name, o.created_at, o.time_zone, t.key AS default_team_key, t.id AS default_team_id, m.role,
+       o.avatar_version, (o.avatar_key IS NOT NULL)::boolean AS has_avatar, o.initiatives_enabled
 FROM orgs o
 JOIN org_members m ON m.org_id = o.id
 LEFT JOIN teams t ON t.org_id = o.id AND t.id = o.default_team_id
@@ -54,6 +55,19 @@ FROM org_members m
 JOIN users u ON u.id = m.user_id
 WHERE m.org_id = $1 AND u.username = $2 AND u.deactivated_at IS NULL;
 
+-- name: GetDelegateCandidate :one
+-- scope: org
+-- An org member by username for the issue delegate check (LAUN-265): is it an
+-- agent, and does it see the team (as ListNotifyEligibleUsers: an org admin, an
+-- 'all' member, or a team_members row; any other value fails closed).
+SELECT u.id, u.is_agent,
+       (m.role = 'admin' OR m.team_access = 'all'
+        OR EXISTS (SELECT 1 FROM team_members tm
+                   WHERE tm.org_id = m.org_id AND tm.user_id = m.user_id AND tm.team_id = sqlc.arg('team_id')::uuid))::bool AS sees_team
+FROM org_members m
+JOIN users u ON u.id = m.user_id
+WHERE m.org_id = sqlc.arg('org_id') AND u.username = sqlc.arg('username') AND u.deactivated_at IS NULL;
+
 -- name: GetUserByUsername :one
 -- scope: none
 SELECT * FROM users WHERE username = $1;
@@ -69,7 +83,7 @@ RETURNING *;
 -- The org with its default team's key (LAUN-56). The key is null when the
 -- caller cannot see the default team (T20 #9).
 SELECT o.id, o.slug, o.name, o.created_at, o.time_zone, t.key AS default_team_key,
-       o.avatar_version, (o.avatar_key IS NOT NULL)::boolean AS has_avatar
+       o.avatar_version, (o.avatar_key IS NOT NULL)::boolean AS has_avatar, o.initiatives_enabled
 FROM orgs o
 LEFT JOIN teams t ON t.org_id = o.id AND t.id = o.default_team_id
   AND (sqlc.arg(all_teams)::bool OR t.id = ANY(sqlc.arg(team_ids)::uuid[]))
@@ -77,8 +91,12 @@ WHERE o.id = sqlc.arg(id);
 
 -- name: LockOrg :one
 -- scope: none
-SELECT * FROM orgs WHERE id = $1 FOR UPDATE;
+-- FOR NO KEY UPDATE, not FOR UPDATE: events.Emit locks org_event_counters and
+-- then needs KEY SHARE on the org row (events_org_id_fkey); FOR UPDATE would
+-- deadlock with any event-emitting write in the org (LAUN-193). It still
+-- serialises PATCH /orgs among themselves.
+SELECT * FROM orgs WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: UpdateOrg :exec
 -- scope: none
-UPDATE orgs SET name = $2, time_zone = $3, default_team_id = $4, updated_at = now() WHERE id = $1;
+UPDATE orgs SET name = $2, time_zone = $3, default_team_id = $4, initiatives_enabled = $5, updated_at = now() WHERE id = $1;

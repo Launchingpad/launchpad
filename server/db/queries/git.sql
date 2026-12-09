@@ -290,3 +290,9 @@ JOIN git_integrations g ON g.org_id = m.org_id AND g.id = m.integration_id
 WHERE m.org_id = $1 AND g.enabled AND m.team_id IS NULL
 ORDER BY m.repo_path, m.id
 LIMIT 21;
+
+-- LAUN-243: the connection's web base URL, to check the host of a change
+-- request URL a webhook payload or a backfill answer carries.
+-- name: GetGitIntegrationBaseURL :one
+-- scope: system
+SELECT base_url FROM git_integrations WHERE org_id = $1 AND id = $2;

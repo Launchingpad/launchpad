@@ -53,9 +53,11 @@ export function ColumnsControl({
   const what = {
     state: 'statuses',
     assignee: 'assignees',
+    delegate: 'delegates',
     priority: 'priorities',
     label: 'labels',
     project: 'projects',
+    milestone: 'milestones',
   }[kind];
 
   const flip = (col: Group) => {

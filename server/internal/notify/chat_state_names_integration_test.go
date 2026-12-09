@@ -17,7 +17,7 @@ import (
 // of the given kind, consumes the feed and returns the issue and its row.
 func (w *swo) stateChangeRow(t *testing.T, kind string) {
 	t.Helper()
-	hooks := map[string]string{"slack": hookURL, "discord": discordHook, "fluxer": fluxerHook, "custom": customHook}
+	hooks := map[string]string{"slack": hookURL, "discord": discordHook, "fluxer": fluxerHook, "teams": teamsHook, "custom": customHook}
 	w.putService(w.org.ID, kind, "Chan", hooks[kind], "state_change")
 	is := w.createIssue("chen", tracker.CreateIssueInput{})
 	w.consume()
@@ -44,12 +44,22 @@ func (w *swo) lastText(t *testing.T) string {
 			return s
 		}
 	}
+	// Teams: message > attachments[0].content.body[0].text
+	if at, ok := body["attachments"].([]any); ok && len(at) == 1 {
+		if c, ok := at[0].(map[string]any)["content"].(map[string]any); ok {
+			if b, ok := c["body"].([]any); ok && len(b) == 1 {
+				if s, ok := b[0].(map[string]any)["text"].(string); ok {
+					return s
+				}
+			}
+		}
+	}
 	t.Fatalf("no text in %v", body)
 	return ""
 }
 
 func TestChat_StateChangeNamesBothStates(t *testing.T) {
-	for _, kind := range []string{"slack", "discord", "fluxer", "custom"} {
+	for _, kind := range []string{"slack", "discord", "fluxer", "teams", "custom"} {
 		t.Run(kind, func(t *testing.T) {
 			w := newChatWorld(t)
 			w.stateChangeRow(t, kind)
