@@ -47,8 +47,7 @@
   display: contents;
 }
 .filterBar .filterToggle,
-.filterBar .selectToggle,
-.card .cardDate {
+.filterBar .selectToggle {
   display: none;
 }
 .search {
@@ -124,13 +123,14 @@
   display: grid;
   /* LAUN-233: the labels column is as wide as its content (as `auto` was) up to `.labels { max-width }`, but the title
      keeps at least 120px: the labels get only the space left after that, and `.labels` clips what does not fit.
-     LAUN-235: a theme widens the state and date columns through the two variables (Terminal: a tag, a mono date). */
+     LAUN-235 / LAUN-356: a theme widens the state, who and date columns through the three variables (Terminal: a tag, a mono date). */
   /* prettier-ignore */
-  grid-template-columns: 20px 18px 74px var(--row-state, 18px) minmax(120px, 1fr) minmax(0, max-content) 28px var(--row-date, 40px);
+  grid-template-columns: 20px 18px 74px var(--row-state, 18px) minmax(120px, 1fr) minmax(0, max-content) var(--row-who, 28px) var(--row-date, 40px);
   align-items: center;
   gap: 8px;
   padding: 0 16px;
-  min-height: 36px;
+  /* LAUN-354: Compact density (prefs.css) sets --row-min; unset it is the old 36px. */
+  min-height: var(--row-min, 36px);
   border-bottom: 1px solid var(--border);
 }
 /* LAUN-50: the title link is stretched over the whole row or card (::after). Controls sit above it.
@@ -311,6 +311,26 @@
 .assignee {
   display: inline-flex;
   justify-content: center;
+}
+.delegate {
+  /* LAUN-389: a small badge on the corner of the assignee cell. It is out of the flow, so it adds no width
+     and the row grid stays as it is. The avatar inside is scaled down to fit it. */
+  position: absolute;
+  right: 0;
+  bottom: -2px;
+  width: 12px;
+  height: 12px;
+  overflow: hidden;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--bg);
+}
+.delegate > * {
+  transform: scale(0.55);
+  transform-origin: top left;
+}
+/* Terminal draws "@handle" in the cell: a badge would overlap it. The delegate stays in the title and for screen readers. */
+:global(:root[data-look='terminal']) .delegate {
+  display: none;
 }
 .noAssignee {
   width: 20px;
@@ -555,7 +575,7 @@ body.dragActive .column .colAdd {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 0 0 8px;
+  padding: 0 16px 8px; /* LAUN-180: the board gutter, so the text lines up with the cards */
   color: var(--muted);
   font-size: 12px;
 }
@@ -652,6 +672,56 @@ body.dragActive .column .colAdd {
   color: var(--text);
   overflow-wrap: anywhere;
   text-decoration: none;
+}
+/* LAUN-326: the card's Copy menu. Hidden until the card is hovered or holds focus (or the menu is open);
+   always shown on a phone or a touch screen. It stays focusable while hidden, so Tab reveals it. */
+.copyMenu {
+  display: inline-flex;
+}
+.copyBtn {
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+}
+.card:hover .copyBtn,
+.card:focus-within .copyBtn,
+.copyBtn[aria-expanded='true'] {
+  opacity: 1;
+}
+.copyBtn:hover,
+.copyBtn[aria-expanded='true'] {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.copyItem {
+  display: block;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.copyItem:hover,
+.copyItem:focus-visible {
+  background: var(--surface-hover);
+}
+/* A touch screen wider than a phone has no hover either. */
+@media (hover: none) {
+  .copyBtn {
+    opacity: 1;
+  }
 }
 .cardTitle .titleText {
   white-space: normal;
@@ -998,6 +1068,11 @@ body.dragActive .column .colAdd {
     grid-area: a;
     align-self: start;
   }
+  /* LAUN-356: on a phone the "@handle" is capped so the title column is not squeezed. */
+  :global(:root[data-look='terminal']) .row .assignee {
+    max-width: 8ch;
+    overflow: hidden;
+  }
   .row .prio {
     grid-area: p;
   }
@@ -1056,10 +1131,8 @@ body.dragActive .column .colAdd {
   .cardMeta {
     gap: 8px;
   }
-  .card .cardDate {
-    display: block;
-    color: var(--muted);
-    font-size: 12px;
+  .copyBtn {
+    opacity: 1;
   }
 }
 
@@ -1106,6 +1179,11 @@ body.dragActive .column .colAdd {
 :global(:root[data-look='terminal']) .row {
   --row-state: 44px;
   --row-date: 60px;
+  --row-who: 96px; /* LAUN-356: "@handle" instead of the avatar */
+}
+:global(:root[data-look='terminal']) .row .assignee {
+  min-width: 0;
+  justify-content: flex-start;
 }
 :global(:root[data-look='terminal']) .row.focused {
   box-shadow: none;
@@ -1149,4 +1227,142 @@ body.dragActive .column .colAdd {
 :global(:root[data-look='terminal']) .count::after {
   content: ')';
   content: ')' / '';
+}
+
+/* LAUN-238 start (decisions-T42-themes.md #25). Paper: a small "LAUNCHPAD" eyebrow line over the issue list title.
+   Terminal: a "$" prompt before the issue list title, and the active view button in inverse video. The marks are
+   decoration (empty alt text after "/"): the heading name does not change. */
+:global(:root[data-look='paper']) .listTitle::before {
+  content: 'LAUNCHPAD';
+  content: 'LAUNCHPAD' / '';
+  display: block;
+  margin-bottom: 2px;
+  color: var(--muted);
+  font: 400 10px/1.2 var(--mono);
+  letter-spacing: 0.14em;
+}
+:global(:root[data-look='terminal']) .listTitle::before {
+  content: '$ ';
+  content: '$ ' / '';
+  color: var(--accent);
+}
+:global(:root[data-look='terminal'])
+  .viewToggle
+  button[type='button'][aria-pressed='true']:not(.primary):not(.ghost):not(.dangerSolid),
+:global(:root[data-look='terminal'])
+  .viewToggle
+  button[type='button'][aria-pressed='true']:not(.primary):not(.ghost):not(.dangerSolid):hover:not(
+    :disabled
+  ) {
+  background: var(--text);
+  color: var(--bg);
+}
+/* The monospace chips are wide: a narrower search box keeps the view toggle on the first row at 1280px. */
+:global(:root[data-look='terminal']) .search input {
+  width: 70px;
+}
+/* LAUN-238 end */
+
+/* LAUN-292: the My issues tabs. Same look as the Reviews tabs; only existing tokens. */
+.myTabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 4px 16px 0;
+  padding: 2px;
+  width: fit-content;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.myTab {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: 6px;
+  color: var(--muted);
+  text-decoration: none;
+}
+.myTab:hover {
+  color: var(--text);
+}
+.myTabOn {
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--border);
+}
+
+/* LAUN-289: the Display panel. The shell and the rows are the Columns panel's. */
+.displayField {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 8px;
+}
+.displayField select {
+  min-width: 0;
+  max-width: 60%;
+}
+/* Row properties that have no grid cell of their own sit with the labels. */
+.rowExtra {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+/* A card's Created or Updated line, chosen in the Display panel: shown at every width. */
+.card .cardStamp {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.advSummary {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+/* LAUN-401: board swimlanes. Only existing tokens; the Linear board (no lanes) is untouched. */
+.lanes {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+.lane .board {
+  flex: none;
+  height: 360px;
+}
+.laneHead {
+  margin: 0;
+  padding: 8px 16px 0;
+  font-size: 13px;
+  font-weight: 500;
+}
+.laneToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: 0;
+  padding: 2px 4px;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  border-radius: var(--radius);
+}
+.laneChev,
+.laneChevOpen {
+  display: inline-flex;
+}
+.laneChev {
+  transform: rotate(-90deg);
 }

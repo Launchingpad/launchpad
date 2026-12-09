@@ -31,7 +31,9 @@ export async function unwrap<T>(p: Promise<Result<T>>): Promise<T> {
   }
   if (!r.response.ok) {
     const err = toApiError(r.response, r.error);
-    if (err.status === 401) unauthorizedHandler?.();
+    // A 401 means the session is gone, except `invalid_code`: a wrong or expired code of a logged-in person
+    // (the email change, LAUN-298) or a dead link of a public page. The session is fine then.
+    if (err.status === 401 && err.code !== 'invalid_code') unauthorizedHandler?.();
     throw err;
   }
   return r.data as T;

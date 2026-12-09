@@ -50,7 +50,10 @@ func rankBetween(lo, hi float64) (float64, bool) {
 
 // rankLock serialises the placements and creations of one team. It is taken
 // before any row lock of the transaction (a rebalance writes many rows, so a
-// transaction that held one of them first could deadlock with it).
+// transaction that held one of them first could deadlock with it). One
+// exception, on purpose: DeleteIssue and DeleteTeam lock the recurring schedule
+// rows first, the order of the recurring job (schedule row, then rank lock;
+// LAUN-418, LAUN-420).
 func rankLock(ctx context.Context, tx pgx.Tx, teamID uuid.UUID) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('devops:issue-rank:' || $1::text, 0))`, teamID); err != nil {
 		return fmt.Errorf("rank lock: %w", err)

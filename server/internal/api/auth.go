@@ -125,6 +125,7 @@ func (s *Server) verifyLoginCode(w http.ResponseWriter, r *http.Request) {
 		s.failLogin(w, r, err)
 		return
 	}
+	s.auditLogin(r, sess.Body.User.ID, sess.Body.Orgs, native)
 	if native {
 		// LAUN-122: the token is in the body only. No cookie, no CSRF value.
 		w.Header().Set("Cache-Control", "no-store")

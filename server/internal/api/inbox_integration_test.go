@@ -587,3 +587,75 @@ func TestInbox_StreamEnds(t *testing.T) {
 		t.Fatalf("%d stream subscriptions leaked", n)
 	}
 }
+
+// TestInbox_FilterAndSearch: kinds and q are applied on the server over every page; the issue carries priority
+// and assignee (LAUN-362, decisions-T133).
+func TestInbox_FilterAndSearch(t *testing.T) {
+	e := newEnv(t)
+	chen := e.user("chen")
+	claude := e.user("claude")
+	a := e.createIssue(e.chen, map[string]any{"title": "Alpha crash", "priority": 1, "assignee": "claude"})
+	b := e.createIssue(e.chen, map[string]any{"title": "Beta 100% slow", "priority": 4})
+	c := e.createIssue(e.chen, map[string]any{"title": "Gamma_one", "priority": 2})
+	now := time.Now()
+	na := e.addNote(chen.ID, a.ID, "assigned", true, now, "")
+	nb := e.addNote(chen.ID, b.ID, "comment", true, now.Add(time.Second), "")
+	nc := e.addNote(chen.ID, c.ID, "mention", true, now.Add(2*time.Second), "")
+	// Another person's row is never matched.
+	e.addNote(claude.ID, a.ID, "assigned", true, now, "")
+
+	want := func(query string, ids ...uuid.UUID) {
+		t.Helper()
+		got := e.inbox(e.chen, query).Items
+		if len(got) != len(ids) {
+			t.Fatalf("%s: %d rows, want %d", query, len(got), len(ids))
+		}
+		for i, id := range ids {
+			if got[i].ID != id {
+				t.Fatalf("%s: row %d is %s", query, i, got[i].ID)
+			}
+		}
+	}
+	// The shape: priority and assignee.
+	first := e.inbox(e.chen, "?q=alpha").Items[0]
+	if first.Issue.Priority != 1 || first.Issue.Assignee == nil || first.Issue.Assignee.Username != "claude" {
+		t.Fatalf("issue %+v", first.Issue)
+	}
+	if e.inbox(e.chen, "?q=beta").Items[0].Issue.Assignee != nil {
+		t.Fatal("an unassigned issue has an assignee")
+	}
+	want("", nc, nb, na)
+	want("?kinds=assigned,comment", nb, na)
+	want("?kinds=mention", nc)
+	want("?q=ALPHA", na)
+	want("?q=urgent", na)  // priority word
+	want("?q=claude", na)  // assignee
+	want("?q=low", nb)     // priority word
+	want("?q=comment", nb) // kind
+	want("?q=100%25", nb)  // a wildcard is a plain character
+	want("?q=_", nc)       // so is the underscore: only Gamma_one has one
+	want("?q=%25", nb)     // only Beta has a percent sign
+	want("?q=alpha+beta")  // every word must match one row
+	want("?q=high&kinds=mention", nc)
+	want("?q=zzz")
+	// Paging stays inside the filter.
+	p := e.inbox(e.chen, "?kinds=assigned,comment&limit=1")
+	if len(p.Items) != 1 || p.NextCursor == nil || p.Items[0].ID != nb {
+		t.Fatalf("page %+v", p)
+	}
+	if p2 := e.inbox(e.chen, "?kinds=assigned,comment&limit=1&cursor="+*p.NextCursor); len(p2.Items) != 1 || p2.Items[0].ID != na || p2.NextCursor != nil {
+		t.Fatalf("page 2 %+v", p2)
+	}
+	// Refusals.
+	// A NUL, a control character or invalid UTF-8 is a 400, never a database error.
+	for _, q := range []string{"?q=%00", "?q=a%00b", "?q=a%01", "?q=%ff%fe", "?q=bell%07"} {
+		if r := e.do("GET", inboxPath+q, e.chen, nil); r.status != 400 || r.errCode(t) != "validation_failed" {
+			t.Fatalf("%s: %d %s", q, r.status, r.body)
+		}
+	}
+	for _, q := range []string{"?kinds=review_request", "?kinds=assigned,,comment", "?q=" + strings.Repeat("a", 201), "?q=a+b+c+d+e+f+g+h+i"} {
+		if r := e.do("GET", inboxPath+q, e.chen, nil); r.status != 400 || r.errCode(t) != "validation_failed" {
+			t.Fatalf("%s: %d %s", q, r.status, r.body)
+		}
+	}
+}

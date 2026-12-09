@@ -316,7 +316,7 @@ func (r *run) fileRow(i int, title, subtitle string, meta []byte, updated time.T
 // textFiles writes the rows of the files only a text refers to.
 func (r *run) textFiles() error {
 	for i, fp := range r.p.Files {
-		if fp.AttachmentID != "" {
+		if fp.AttachmentID != "" || r.skippedIssues[fp.IssueID] {
 			continue
 		}
 		if err := r.fileRow(i, fp.Filename, "", nil, fp.At); err != nil {

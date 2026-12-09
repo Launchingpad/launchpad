@@ -28,6 +28,21 @@ func (q *Queries) DeleteIssueLabel(ctx context.Context, arg DeleteIssueLabelPara
 	return err
 }
 
+const deleteLabel = `-- name: DeleteLabel :exec
+DELETE FROM labels WHERE org_id = $1 AND id = $2
+`
+
+type DeleteLabelParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// scope: admin
+func (q *Queries) DeleteLabel(ctx context.Context, arg DeleteLabelParams) error {
+	_, err := q.db.Exec(ctx, deleteLabel, arg.OrgID, arg.ID)
+	return err
+}
+
 const findLabels = `-- name: FindLabels :many
 SELECT id, org_id, name, color, description, parent_id, created_at, archived_at, team_id FROM labels
 WHERE org_id = $1 AND archived_at IS NULL
@@ -314,4 +329,69 @@ func (q *Queries) ListLabelsWithCounts(ctx context.Context, arg ListLabelsWithCo
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockLabel = `-- name: LockLabel :one
+SELECT id, org_id, name, color, description, parent_id, created_at, archived_at, team_id FROM labels WHERE org_id = $1 AND id = $2 AND archived_at IS NULL FOR UPDATE
+`
+
+type LockLabelParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// scope: admin (decisions-T134-issue-label-edit #3: admin-scope route, org admins see every team).
+func (q *Queries) LockLabel(ctx context.Context, arg LockLabelParams) (Label, error) {
+	row := q.db.QueryRow(ctx, lockLabel, arg.OrgID, arg.ID)
+	var i Label
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.Name,
+		&i.Color,
+		&i.Description,
+		&i.ParentID,
+		&i.CreatedAt,
+		&i.ArchivedAt,
+		&i.TeamID,
+	)
+	return i, err
+}
+
+const updateLabel = `-- name: UpdateLabel :one
+UPDATE labels SET name = $3, color = $4, description = $5
+WHERE org_id = $1 AND id = $2
+RETURNING id, org_id, name, color, description, parent_id, created_at, archived_at, team_id
+`
+
+type UpdateLabelParams struct {
+	OrgID       uuid.UUID
+	ID          uuid.UUID
+	Name        string
+	Color       string
+	Description string
+}
+
+// scope: admin
+func (q *Queries) UpdateLabel(ctx context.Context, arg UpdateLabelParams) (Label, error) {
+	row := q.db.QueryRow(ctx, updateLabel,
+		arg.OrgID,
+		arg.ID,
+		arg.Name,
+		arg.Color,
+		arg.Description,
+	)
+	var i Label
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.Name,
+		&i.Color,
+		&i.Description,
+		&i.ParentID,
+		&i.CreatedAt,
+		&i.ArchivedAt,
+		&i.TeamID,
+	)
+	return i, err
 }

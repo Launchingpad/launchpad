@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { baseRoutes, mockApi, type Handler, type MockRequest } from '../../test/mockApi';
 import { currentLocation, renderApp } from '../../test/render';
 import { saveText } from './NotificationsPage';
@@ -8,7 +8,17 @@ import { ApiError } from '../../api/errors';
 
 // LAUN-36: Settings > Notifications and the unsubscribe page (decisions-T13 #38, #25).
 
-const EVENTS = ['assigned', 'mention', 'comment', 'state_change', 'new_issue', 'project_update_due'] as const;
+const EVENTS = [
+  'assigned',
+  'mention',
+  'comment',
+  'state_change',
+  'new_issue',
+  'project_update_due',
+  'change_request',
+  'project_follow',
+  'pulse_summary',
+] as const;
 const DEFAULTS: Record<string, { email: 'on' | 'off'; inbox: 'on' | 'off' }> = {
   assigned: { email: 'on', inbox: 'on' },
   mention: { email: 'on', inbox: 'on' },
@@ -16,6 +26,9 @@ const DEFAULTS: Record<string, { email: 'on' | 'off'; inbox: 'on' | 'off' }> = {
   state_change: { email: 'off', inbox: 'on' },
   new_issue: { email: 'off', inbox: 'on' },
   project_update_due: { email: 'on', inbox: 'on' },
+  change_request: { email: 'off', inbox: 'on' },
+  project_follow: { email: 'off', inbox: 'on' },
+  pulse_summary: { email: 'off', inbox: 'on' },
 };
 
 type Val = 'on' | 'off' | null;
@@ -29,6 +42,20 @@ interface Store {
   follows: string[];
   global: Record<string, Cols>;
   team: Record<string, Cols>; // keyed by event, for team1
+  projectFollows?: {
+    projectId: string;
+    projectName: string;
+    newIssues: boolean;
+    closedIssues: boolean;
+    descriptionChanges: boolean;
+    updates: boolean;
+    createdAt: string;
+  }[];
+  delivery?: 'immediate' | 'hourly' | 'daily';
+  digestHour?: number | null;
+  timeZone?: string | null;
+  quietHours?: { start: string; end: string; days: number[] } | null;
+  quietHours2?: { start: string; end: string; days: number[] } | null;
 }
 
 /** A tiny fake of the server's resolution: team, else global, else default; master off wins for email. */
@@ -49,6 +76,11 @@ function view(st: Store) {
   return {
     emailEnabled: st.emailEnabled,
     includeExcerpt: st.includeExcerpt,
+    delivery: st.delivery ?? 'immediate',
+    digestHour: st.digestHour ?? null,
+    timeZone: st.timeZone ?? null,
+    quietHours: st.quietHours ?? null,
+    quietHours2: st.quietHours2 ?? null,
     mail: { available: st.mailAvailable },
     push: { available: st.pushAvailable ?? false, hasDevice: st.pushDevice ?? st.pushAvailable ?? false },
     follows: st.follows,
@@ -68,7 +100,7 @@ function view(st: Store) {
       requiresFollow: ev === 'new_issue',
       // project_update_due has no team level (LAUN-196): the server lists no teams for it
       teams:
-        ev === 'project_update_due'
+        ev === 'project_update_due' || ev === 'project_follow' || ev === 'pulse_summary'
           ? []
           : [
               {
@@ -121,7 +153,18 @@ function server(
         emailEnabled?: boolean | null;
         includeExcerpt?: boolean | null;
         events?: Record<string, Record<string, Val>>;
+        delivery?: 'immediate' | 'hourly' | 'daily' | null;
+        digestHour?: number | null;
+        timeZone?: string | null;
+        quietHours?: { start: string; end: string; days: number[] } | null;
+        quietHours2?: { start: string; end: string; days: number[] } | null;
       };
+      if (b.delivery !== undefined) st.delivery = b.delivery ?? 'immediate';
+      if (b.digestHour !== undefined) st.digestHour = b.digestHour;
+      if (b.timeZone !== undefined) st.timeZone = b.timeZone;
+      if (b.quietHours !== undefined) st.quietHours = b.quietHours;
+      if (b.quietHours === null) st.quietHours2 = null;
+      if (b.quietHours2 !== undefined) st.quietHours2 = b.quietHours2;
       if (b.emailEnabled !== undefined) st.emailEnabled = b.emailEnabled ?? true;
       if (b.includeExcerpt !== undefined) st.includeExcerpt = b.includeExcerpt ?? false;
       for (const [ev, cols] of Object.entries(b.events ?? {}))
@@ -140,6 +183,16 @@ function server(
     },
     'DELETE /api/v1/orgs/:org/me/teams/:team/follow': () => {
       st.follows = [];
+      return { status: 204 };
+    },
+    'GET /api/v1/orgs/:org/me/project-follows': () => ({ json: { items: st.projectFollows ?? [] } }),
+    'PUT /api/v1/orgs/:org/me/projects/:project/follow': (r: MockRequest) => {
+      const f = st.projectFollows?.find((x) => x.projectId === r.params.project);
+      Object.assign(f!, r.body);
+      return { json: f };
+    },
+    'DELETE /api/v1/orgs/:org/me/projects/:project/follow': (r: MockRequest) => {
+      st.projectFollows = (st.projectFollows ?? []).filter((x) => x.projectId !== r.params.project);
       return { status: 204 };
     },
     ...opts.routes,
@@ -205,6 +258,64 @@ describe('Settings, Notifications: Push channel (LAUN-197)', () => {
   });
 });
 
+// LAUN-277: the followed projects, with the four choices of each.
+describe('Settings, Notifications: followed projects (LAUN-277)', () => {
+  const follow = {
+    projectId: 'p1',
+    projectName: 'Launch',
+    newIssues: true,
+    closedIssues: true,
+    descriptionChanges: false,
+    updates: true,
+    createdAt: '2026-11-19T10:00:00Z',
+  };
+
+  it('says so when no project is followed', async () => {
+    server({ role: 'member' });
+    renderApp('/orbit/settings/notifications');
+    expect(await screen.findByText('You follow no project.')).toBeInTheDocument();
+  });
+
+  it('lists a follow, saves one choice as a patch, and unfollows', async () => {
+    const { api, st } = server({ role: 'member', store: { projectFollows: [{ ...follow }] } });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/notifications');
+    const group = await screen.findByRole('group', { name: 'Launch' });
+    expect(within(group).getByRole('link', { name: 'Open' })).toHaveAttribute('href', '/orbit/projects/p1');
+    const sw = within(group).getByRole('switch', { name: 'Description changes in Launch' });
+    expect(sw).toHaveAttribute('aria-checked', 'false');
+    await user.click(sw);
+    await waitFor(() => expect(writes(api)).toHaveLength(1));
+    expect(writes(api)[0]!.url.pathname).toBe('/api/v1/orgs/orbit/me/projects/p1/follow');
+    expect(writes(api)[0]!.body).toEqual({ descriptionChanges: true });
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('group', { name: 'Launch' })).getByRole('switch', {
+          name: 'Description changes in Launch',
+        }),
+      ).toHaveAttribute('aria-checked', 'true'),
+    );
+    await user.click(screen.getByRole('button', { name: 'Unfollow Launch' }));
+    await waitFor(() => expect(st.projectFollows).toHaveLength(0));
+    expect(await screen.findByText('You follow no project.')).toBeInTheDocument();
+  });
+
+  it('shows no section when the server refuses the list', async () => {
+    server({
+      role: 'member',
+      routes: {
+        'GET /api/v1/orgs/:org/me/project-follows': () => ({
+          status: 403,
+          json: { error: 'no', code: 'forbidden' },
+        }),
+      },
+    });
+    renderApp('/orbit/settings/notifications');
+    expect(await screen.findByRole('radiogroup', { name: 'Assigned to me, email' })).toBeInTheDocument();
+    expect(screen.queryByText('Followed projects')).not.toBeInTheDocument();
+  });
+});
+
 describe('Settings, Notifications: access', () => {
   it('a plain member opens it, sees only Notifications in the sidebar, and not the admin pages', async () => {
     server({ role: 'member' });
@@ -217,11 +328,14 @@ describe('Settings, Notifications: access', () => {
         .map((a) => a.textContent),
     ).toEqual([
       'Notifications',
+      'Profile',
       'Sessions',
       'Connected accounts',
       'Mobile devices',
       'Personal webhooks',
+      'Calendar',
       'Appearance',
+      'Preferences',
     ]);
   });
 
@@ -302,7 +416,7 @@ describe('Settings, Notifications: global section', () => {
     await user.click(master);
     await waitFor(() => expect(master).toHaveAttribute('aria-checked', 'false'));
     expect(writes(api).at(-1)?.body).toEqual({ emailEnabled: false });
-    expect(screen.getAllByText('Off: email is turned off above')).toHaveLength(6);
+    expect(screen.getAllByText('Off: email is turned off above')).toHaveLength(9);
     const excerpt = screen.getByRole('switch', { name: 'Include a short excerpt' });
     await user.click(excerpt);
     await waitFor(() => expect(excerpt).toHaveAttribute('aria-checked', 'true'));
@@ -328,8 +442,9 @@ describe('Settings, Notifications: radio buttons (LAUN-136)', () => {
     server();
     renderApp('/orbit/settings/notifications');
     await screen.findByRole('radiogroup', { name: 'Mentions, email' });
-    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
-    expect(screen.getAllByRole('radiogroup')).toHaveLength(12); // 6 events x email, inbox
+    // The event choices are radios. The only selects are the delivery ones (LAUN-295).
+    expect(screen.getAllByRole('combobox').map((c) => c.id)).toEqual(['delivery-mode', 'time-zone']);
+    expect(screen.getAllByRole('radiogroup')).toHaveLength(18); // 9 events x email, inbox
     const g = screen.getByRole('radiogroup', { name: 'Mentions, inbox' });
     expect(within(g).getAllByRole('radio')).toHaveLength(3);
     // one name per group, so the arrows stay inside it
@@ -551,5 +666,226 @@ describe('Unsubscribe page', () => {
     await user.click(await screen.findByRole('button', { name: 'Turn off these emails' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Too many requests');
     expect(screen.getByRole('button', { name: 'Turn off these emails' })).toBeEnabled();
+  });
+});
+
+// LAUN-296: Settings, Notifications, Pulse (own cadence, sidebar, and the org default for an admin).
+describe('Settings, Notifications: Pulse (LAUN-296)', () => {
+  const pulse = (over: Record<string, unknown> = {}) => ({
+    cadence: null,
+    effectiveCadence: 'never',
+    orgDefault: 'never',
+    dueHour: 8,
+    sidebar: 'always',
+    unseen: 0,
+    ...over,
+  });
+
+  it('saves the own cadence and sidebar choice; a member has no org default', async () => {
+    let cur = pulse();
+    const { api } = server({
+      role: 'member',
+      routes: {
+        'GET /api/v1/orgs/:org/me/pulse': () => ({ json: cur }),
+        'PUT /api/v1/orgs/:org/me/pulse': (r: MockRequest) => {
+          cur = { ...cur, ...(r.body as object) };
+          return { json: cur };
+        },
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/notifications');
+    const sel = await screen.findByRole('combobox', { name: 'Pulse summary' });
+    expect(screen.queryByRole('combobox', { name: 'Organisation default for the Pulse summary' })).toBeNull();
+    await user.selectOptions(sel, 'weekdays');
+    await waitFor(() => expect(writes(api)).toHaveLength(1));
+    expect(writes(api)[0]!.body).toEqual({ cadence: 'weekdays' });
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Pulse in the sidebar' }), 'badge');
+    await waitFor(() => expect(writes(api)).toHaveLength(2));
+    expect(writes(api)[1]!.body).toEqual({ sidebar: 'badge' });
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Pulse summary' }), 'default');
+    await waitFor(() => expect(writes(api)).toHaveLength(3));
+    expect(writes(api)[2]!.body).toEqual({ cadence: null });
+  });
+
+  it('lets an admin set the org default', async () => {
+    const { api } = server({
+      role: 'admin',
+      routes: {
+        'GET /api/v1/orgs/:org/me/pulse': () => ({ json: pulse() }),
+        'PUT /api/v1/orgs/:org/pulse/default': (r: MockRequest) => ({
+          json: pulse({ orgDefault: (r.body as { cadence?: string }).cadence ?? 'never' }),
+        }),
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/notifications');
+    const sel = await screen.findByRole('combobox', { name: 'Organisation default for the Pulse summary' });
+    await user.selectOptions(sel, 'mondays');
+    await waitFor(() => expect(writes(api)).toHaveLength(1));
+    expect(writes(api)[0]!.url.pathname).toBe('/api/v1/orgs/orbit/pulse/default');
+    expect(writes(api)[0]!.body).toEqual({ cadence: 'mondays' });
+  });
+
+  it('shows no Pulse section when the server refuses', async () => {
+    server({
+      role: 'member',
+      routes: {
+        'GET /api/v1/orgs/:org/me/pulse': () => ({ status: 403, json: { error: 'no', code: 'forbidden' } }),
+      },
+    });
+    renderApp('/orbit/settings/notifications');
+    await screen.findByRole('heading', { name: 'Notifications' });
+    await waitFor(() => expect(screen.queryByRole('combobox', { name: 'Pulse summary' })).toBeNull());
+  });
+});
+
+// LAUN-295: email delivery and quiet hours (decisions-T97).
+describe('Settings, Notifications: delivery and quiet hours (LAUN-295)', () => {
+  it('shows Right away by default, with no digest time and no quiet window', async () => {
+    server({ role: 'member' });
+    renderApp('/orbit/settings/notifications');
+    const mode = await screen.findByRole('combobox', { name: 'Send email' });
+    expect(mode).toHaveValue('immediate');
+    expect(screen.queryByRole('combobox', { name: 'Digest time' })).not.toBeInTheDocument();
+    expect(screen.getByRole('switch', { name: 'Turn on quiet hours' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    expect(screen.queryByLabelText('From')).not.toBeInTheDocument();
+    expect(screen.getByText(/never a comment excerpt/)).toBeInTheDocument();
+  });
+
+  it('a daily digest sends the mode, the hour 08 and this device zone in one save, then shows the hour', async () => {
+    const { api } = server({ role: 'member' });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/notifications');
+    await user.selectOptions(await screen.findByRole('combobox', { name: 'Send email' }), 'daily');
+    await waitFor(() => expect(writes(api)).toHaveLength(1));
+    const body = writes(api)[0]!.body as Record<string, unknown>;
+    expect(body.delivery).toBe('daily');
+    expect(body.digestHour).toBe(8);
+    expect(typeof body.timeZone).toBe('string');
+    const hour = await screen.findByRole('combobox', { name: 'Digest time' });
+    expect(hour).toHaveValue('8');
+    await user.selectOptions(hour, '17');
+    await waitFor(() => expect(writes(api)).toHaveLength(2));
+    expect(writes(api)[1]!.body).toEqual({ digestHour: 17 });
+  });
+
+  it('saves a chosen time zone as is', async () => {
+    const { api } = server({ role: 'member', store: { delivery: 'hourly', timeZone: 'Europe/London' } });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/notifications');
+    const zone = await screen.findByRole('combobox', { name: 'Time zone' });
+    expect(zone).toHaveValue('Europe/London');
+    await user.selectOptions(zone, 'America/New_York');
+    await waitFor(() => expect(writes(api)).toHaveLength(1));
+    expect(writes(api)[0]!.body).toEqual({ timeZone: 'America/New_York' });
+  });
+
+  it('quiet hours: on sends the default window, times and days save, off sends null', async () => {
+    const { api } = server({ role: 'member', store: { timeZone: 'Europe/London' } });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/notifications');
+    await user.click(await screen.findByRole('switch', { name: 'Turn on quiet hours' }));
+    await waitFor(() => expect(writes(api)).toHaveLength(1));
+    expect(writes(api)[0]!.body).toEqual({
+      quietHours: { start: '22:00', end: '07:00', days: [0, 1, 2, 3, 4, 5, 6] },
+    });
+    const start = await screen.findByLabelText('From');
+    expect(start).toHaveValue('22:00');
+    expect(screen.getByLabelText('Until')).toHaveValue('07:00');
+    // Saturday and Sunday off.
+    await user.click(screen.getByRole('checkbox', { name: 'Saturday' }));
+    await waitFor(() => expect(writes(api)).toHaveLength(2));
+    expect(writes(api)[1]!.body).toEqual({
+      quietHours: { start: '22:00', end: '07:00', days: [0, 1, 2, 3, 4, 5] },
+    });
+    await user.click(screen.getByRole('switch', { name: 'Turn on quiet hours' }));
+    await waitFor(() => expect(writes(api)).toHaveLength(3));
+    expect(writes(api)[2]!.body).toEqual({ quietHours: null });
+    await waitFor(() => expect(screen.queryByLabelText('From')).not.toBeInTheDocument());
+  });
+
+  it('a second quiet window: on sends the weekend default, its own times and days save, off sends null (LAUN-379)', async () => {
+    const { api } = server({
+      role: 'member',
+      store: {
+        timeZone: 'Europe/London',
+        quietHours: { start: '22:00', end: '07:00', days: [0, 1, 2, 3, 4] },
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/notifications');
+    expect(screen.queryByLabelText('From (second window)')).not.toBeInTheDocument();
+    await user.click(await screen.findByRole('switch', { name: 'Add a second window' }));
+    await waitFor(() => expect(writes(api)).toHaveLength(1));
+    expect(writes(api)[0]!.body).toEqual({ quietHours2: { start: '23:00', end: '09:00', days: [5, 6] } });
+    const from2 = await screen.findByLabelText('From (second window)');
+    expect(from2).toHaveValue('23:00');
+    expect(screen.getByLabelText('From')).toHaveValue('22:00');
+    await user.click(screen.getByRole('checkbox', { name: 'Sunday (second window)' }));
+    await waitFor(() => expect(writes(api)).toHaveLength(2));
+    expect(writes(api)[1]!.body).toEqual({ quietHours2: { start: '23:00', end: '09:00', days: [0, 5, 6] } });
+    await user.click(screen.getByRole('switch', { name: 'Add a second window' }));
+    await waitFor(() => expect(writes(api)).toHaveLength(3));
+    expect(writes(api)[2]!.body).toEqual({ quietHours2: null });
+    await waitFor(() => expect(screen.queryByLabelText('From (second window)')).not.toBeInTheDocument());
+  });
+
+  it('the last day cannot be unchecked, and a refused save shows a fixed text', async () => {
+    server({
+      role: 'member',
+      store: { timeZone: 'Europe/London', quietHours: { start: '22:00', end: '07:00', days: [5] } },
+      routes: {
+        'PUT /api/v1/orgs/:org/me/notification-settings': () => ({
+          status: 400,
+          json: { error: 'bad', code: 'validation_failed' },
+        }),
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/notifications');
+    expect(await screen.findByRole('checkbox', { name: 'Friday' })).toBeDisabled();
+    await user.click(screen.getByRole('checkbox', { name: 'Monday' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not save. Try again.');
+  });
+
+  it('when the device gives no zone, hourly says to choose a zone first and sends nothing', async () => {
+    const spy = vi
+      .spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions')
+      .mockReturnValue({ timeZone: undefined } as unknown as Intl.ResolvedDateTimeFormatOptions);
+    try {
+      const { api } = server({ role: 'member' });
+      const user = userEvent.setup();
+      renderApp('/orbit/settings/notifications');
+      await user.selectOptions(await screen.findByRole('combobox', { name: 'Send email' }), 'hourly');
+      expect(await screen.findByRole('alert')).toHaveTextContent('Choose a time zone first.');
+      expect(writes(api)).toHaveLength(0);
+      await user.click(screen.getByRole('switch', { name: 'Turn on quiet hours' }));
+      expect(screen.getByRole('alert')).toHaveTextContent('Choose a time zone first.');
+      expect(writes(api)).toHaveLength(0);
+      // Choosing a zone saves it and clears the message; then hourly works.
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Time zone' }), 'Europe/London');
+      await waitFor(() => expect(writes(api)).toHaveLength(1));
+      expect(writes(api)[0]!.body).toEqual({ timeZone: 'Europe/London' });
+      expect(screen.queryByText('Choose a time zone first.')).not.toBeInTheDocument();
+      await user.selectOptions(screen.getByRole('combobox', { name: 'Send email' }), 'hourly');
+      await waitFor(() => expect(writes(api)).toHaveLength(2));
+      expect(writes(api)[1]!.body).toEqual({ delivery: 'hourly' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('lists the events whose email is off, and nothing when the master switch is off', async () => {
+    server({ role: 'member' });
+    renderApp('/orbit/settings/notifications');
+    expect(
+      await screen.findByText(
+        /Email is off for: Status changes, New issues, Change requests, Followed project activity, Pulse summary\./,
+      ),
+    ).toBeInTheDocument();
   });
 });

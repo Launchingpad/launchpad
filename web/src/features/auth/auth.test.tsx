@@ -73,13 +73,15 @@ describe('login (mocked server)', () => {
     expect(await screen.findByRole('heading', { name: 'All issues' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Sign in to Launchpad 🚀' })).not.toBeInTheDocument();
 
-    // Logout.
+    // Logout. LAUN-266: drafts of this browser go with the session.
+    localStorage.setItem('lp.draft.issue.u1.orbit', '{"at":1,"v":{"title":"x","description":""}}');
     await user.click(screen.getByRole('button', { name: 'User menu' }));
     await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
     expect(await screen.findByRole('heading', { name: 'Sign in to Launchpad 🚀' })).toBeInTheDocument();
     const logout = api.calls.find((c) => c.url.pathname === '/api/v1/auth/logout')!;
     expect(logout.headers.get('X-CSRF-Token')).toBe('csrf-1');
     expect(state.loggedIn).toBe(false);
+    expect(localStorage.getItem('lp.draft.issue.u1.orbit')).toBeNull();
   });
 
   it('a failed logout (500) shows a message, keeps the person signed in, and keeps the CSRF token', async () => {

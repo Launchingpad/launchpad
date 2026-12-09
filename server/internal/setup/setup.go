@@ -32,6 +32,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"devops/internal/audit"
 	"devops/internal/auth"
 	"devops/internal/database"
 	"devops/internal/dbq"
@@ -215,13 +216,22 @@ func GrantPlatformAdmin(ctx context.Context, pool *pgxpool.Pool, username string
 	if u.IsPlatformAdmin {
 		return true, nil
 	}
-	n, err := q.SetPlatformAdmin(ctx, u.ID)
+	err = database.InTx(ctx, pool, func(tx pgx.Tx) error {
+		tq := dbq.New(tx)
+		n, err := tq.SetPlatformAdmin(ctx, u.ID)
+		if err != nil {
+			return fmt.Errorf("grant platform admin: %w", err)
+		}
+		if n != 1 {
+			// Changed between the read and the write: say so rather than guess.
+			return fmt.Errorf("the user changed while granting; run the command again")
+		}
+		// Host access: no actor, via "cli" (decisions-T126 #2).
+		return audit.Write(ctx, tq, audit.Entry{Action: audit.PlatformAdminAdded, Via: audit.ViaCLI,
+			SubjectType: audit.SubjectUser, SubjectID: &u.ID})
+	})
 	if err != nil {
-		return false, fmt.Errorf("grant platform admin: %w", err)
-	}
-	if n != 1 {
-		// Changed between the read and the write: say so rather than guess.
-		return false, fmt.Errorf("the user changed while granting; run the command again")
+		return false, err
 	}
 	return false, nil
 }
@@ -381,6 +391,11 @@ func (s *Service) Complete(ctx context.Context, in Request) (login.Session, Resp
 			Orgs:      []login.Org{{ID: org.ID, Slug: org.Slug, Name: org.Name, Role: "admin"}},
 			CSRFToken: sess.CSRF,
 			Token:     tok,
+		}
+		// The first session is a login: one row, with the setup (decisions-T126 #6).
+		if err := audit.Write(ctx, q, audit.Entry{OrgID: &org.ID, Action: audit.LoginSucceeded, ActorID: &u.ID, Via: audit.ViaSession,
+			SubjectType: audit.SubjectUser, SubjectID: &u.ID, Detail: audit.DetailWeb}); err != nil {
+			return err
 		}
 		// Last write of the transaction (AGENTS.md conventions).
 		_, err = events.Emit(ctx, q, org.ID, events.Event{

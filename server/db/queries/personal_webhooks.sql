@@ -164,3 +164,18 @@ WHERE id IN (
   ORDER BY o.created_at
   LIMIT sqlc.arg('batch_size')
 );
+
+-- LAUN-295 (T97 #21): quiet hours defer a post to the end of the window. The row
+-- stays pending and no attempt is counted.
+-- name: DeferPersonalWebhookOutbox :execrows
+-- scope: system
+UPDATE personal_webhook_outbox SET state = 'pending', next_attempt_at = sqlc.arg('until')
+WHERE org_id = $1 AND id = $2 AND state = 'sending';
+
+-- name: ReleaseHeldPersonalWebhookOutbox :execrows
+-- scope: own
+-- A change of the owner's quiet setting: their deferred posts are due again.
+UPDATE personal_webhook_outbox o SET next_attempt_at = sqlc.arg('now')
+FROM personal_webhooks w
+WHERE o.org_id = $1 AND w.org_id = o.org_id AND w.id = o.webhook_id AND w.user_id = $2
+  AND o.state = 'pending' AND o.attempts = 0 AND o.next_attempt_at > sqlc.arg('now');

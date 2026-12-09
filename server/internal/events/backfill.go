@@ -272,7 +272,7 @@ type facts struct {
 	relation                                         map[uuid.UUID][2]uuid.UUID
 	team                                             map[uuid.UUID]bool
 	projectTeams, productTeams                       map[uuid.UUID][]uuid.UUID
-	documentProject, labelTeam                       map[uuid.UUID]*uuid.UUID
+	documentProject, documentTeam, labelTeam         map[uuid.UUID]*uuid.UUID
 }
 
 func newFacts() *facts {
@@ -282,7 +282,7 @@ func newFacts() *facts {
 		updateProject: map[uuid.UUID]uuid.UUID{}, comment: map[uuid.UUID]commentTarget{},
 		relation: map[uuid.UUID][2]uuid.UUID{}, team: map[uuid.UUID]bool{},
 		projectTeams: map[uuid.UUID][]uuid.UUID{}, productTeams: map[uuid.UUID][]uuid.UUID{},
-		documentProject: map[uuid.UUID]*uuid.UUID{}, labelTeam: map[uuid.UUID]*uuid.UUID{},
+		documentProject: map[uuid.UUID]*uuid.UUID{}, documentTeam: map[uuid.UUID]*uuid.UUID{}, labelTeam: map[uuid.UUID]*uuid.UUID{},
 	}
 	for t := range numTables {
 		f.loaded[t] = map[uuid.UUID]bool{}
@@ -413,6 +413,7 @@ func (f *facts) load(ctx context.Context, q *dbq.Queries, org uuid.UUID) error {
 		}
 		for _, r := range rows {
 			f.documentProject[r.ID] = r.ProjectID
+			f.documentTeam[r.ID] = firstTeam(r.TeamID, r.IssueTeamID, r.CycleTeamID, r.InitiativeTeamID)
 		}
 	}
 	if want := ids(tProjectUpdate); len(want) > 0 {
@@ -508,7 +509,8 @@ func (p payload) ids(key string) ([]uuid.UUID, bool) {
 var orgKinds = []string{
 	ProjectStatusCreated, ProjectStatusUpdated, ProjectStatusDeleted, ProjectStatusesReordered,
 	ProjectLabelCreated, ProjectLabelUpdated, ProjectLabelDeleted,
-	OrgUpdated, OnboardingStepChanged, GitIdentityRemoved, SlackUpdated, PushUpdated,
+	OrgUpdated, OnboardingStepChanged, GitIdentityRemoved, SlackUpdated, PushUpdated, PulseDue,
+	CustomerCreated, CustomerUpdated, CustomerDeleted, // LAUN-287: a customer is org-wide
 }
 
 // place is the rule of #57 for one row: the scope Emit gives the type (#54,
@@ -529,7 +531,7 @@ func (f *facts) place(r dbq.ListLegacyEventsRow) (Scope, bool) {
 			return s, true
 		}
 		return f.teamScope(p) // a deleted issue: the payload's teamId
-	case AttachmentCreated:
+	case AttachmentCreated, AttachmentDeleted:
 		if iss, ok := get(f, tAttachment, f.attachmentIssue, id); ok {
 			return f.issueScope(iss)
 		}
@@ -582,14 +584,21 @@ func (f *facts) place(r dbq.ListLegacyEventsRow) (Scope, bool) {
 		return f.teamScope(p)
 	case ProjectCreated, ProjectUpdated, ProjectDeleted, ProjectUpdateDue:
 		return f.projectScope(id)
-	case ProjectUpdateCreated:
+	case ProjectUpdateCreated, ProjectUpdateEdited, ProjectUpdateDeleted:
 		if proj, ok := get(f, tProjectUpdate, f.updateProject, id); ok {
 			return f.projectScope(proj)
 		}
 		if proj, ok := p.id("projectId"); ok {
 			return f.projectScope(proj)
 		}
-	case MilestoneCreated, MilestoneUpdated:
+	case ProjectResourceReordered: // the entity is the project
+		return f.projectScope(id)
+	case ProjectResourceCreated, ProjectResourceUpdated, ProjectResourceDeleted:
+		// The entity is the resource (not loaded, and gone after a delete); the payload names the project.
+		if proj, ok := p.id("projectId"); ok {
+			return f.projectScope(proj)
+		}
+	case MilestoneCreated, MilestoneUpdated, MilestoneDeleted, MilestoneConverted:
 		if proj, ok := get(f, tMilestone, f.milestoneProject, id); ok {
 			return f.projectScope(proj)
 		}
@@ -605,7 +614,19 @@ func (f *facts) place(r dbq.ListLegacyEventsRow) (Scope, bool) {
 		if proj, ok := p.id("projectId"); ok {
 			return f.projectScope(proj)
 		}
-	case LabelCreated:
+	case CustomerRequestCreated, CustomerRequestUpdated, CustomerRequestDeleted:
+		// LAUN-287: the payload names the issue or the project the request was
+		// on (or neither: org-wide). A gone issue or project stays legacy.
+		if issue, ok := p.id("issueId"); ok {
+			return f.issueScope(issue)
+		}
+		if proj, ok := p.id("projectId"); ok {
+			return f.projectScope(proj)
+		}
+		if p.isNull("issueId") && p.isNull("projectId") {
+			return ScopeOrg(), true
+		}
+	case LabelCreated, LabelUpdated, LabelDeleted:
 		if team, ok := get(f, tLabel, f.labelTeam, id); ok {
 			if team == nil {
 				return ScopeOrg(), true // an org label (#8)
@@ -620,7 +641,7 @@ func (f *facts) place(r dbq.ListLegacyEventsRow) (Scope, bool) {
 			}
 			return ScopeTeams(teams...), true
 		}
-	case ProductCreated, ProductDeleted, ProductTeamsChanged:
+	case ProductCreated, ProductDeleted, ProductTeamsChanged, ProjectTemplateCreated, ProjectTemplateUpdated, ProjectTemplateDeleted:
 		// The payload names the teams, so every team it names is in the
 		// all-of scope (#9, build notes 6a): a deleted team makes it stricter.
 		teams, ok := p.ids("teamIds")
@@ -645,6 +666,16 @@ func (f *facts) place(r dbq.ListLegacyEventsRow) (Scope, bool) {
 			return ScopeOrg(), true
 		}
 	case ChatServiceUpdated:
+		return f.teamScope(p)
+	case WebhookUpdated:
+		return ScopeAdmin(), true // integration data, by type (T90 #23)
+	case IssueTemplateCreated, IssueTemplateUpdated, IssueTemplateDeleted,
+		DocumentTemplateCreated, DocumentTemplateUpdated, DocumentTemplateDeleted:
+		// LAUN-255: the payload holds the team id (null for an org template), so
+		// a deleted template is placed too, while its team exists.
+		if p.isNull("teamId") {
+			return ScopeOrg(), true
+		}
 		return f.teamScope(p)
 	case MemberAccessChanged:
 		// Who sees which team is admin data (#33, #48). A legacy row of this
@@ -694,8 +725,22 @@ func (f *facts) documentScope(doc uuid.UUID) (Scope, bool) {
 	if !ok {
 		return Scope{}, false
 	}
+	if team := f.documentTeam[doc]; team != nil {
+		return ScopeTeams(*team), true // a team, issue or cycle parent (T100 #7)
+	}
 	if proj == nil {
 		return ScopeOrg(), true
 	}
 	return f.projectScope(*proj)
+}
+
+// firstTeam is the resolved team of a document parent: the team itself, else
+// the issue's, else the cycle's; nil when none is set (T100 #5).
+func firstTeam(ts ...*uuid.UUID) *uuid.UUID {
+	for _, t := range ts {
+		if t != nil {
+			return t
+		}
+	}
+	return nil
 }

@@ -1,4 +1,5 @@
-import type { Issue, StateType, WorkflowState } from '../api/types';
+import type { Issue, NameDisplay, StateType, WorkflowState } from '../api/types';
+import { personName } from './prefs';
 import { PRIORITIES, priorityRank } from './priority';
 import type { GroupKey, SortKey } from '../features/issues/filters';
 
@@ -23,6 +24,8 @@ export interface Group {
   value?: string | number | null;
   /** A label's color, for the column header. */
   tint?: string;
+  /** LAUN-292: a focus-order group of My issues: the header has no status icon. */
+  plain?: boolean;
 }
 
 /** Group by status name, ordered by state type then board position. */
@@ -79,6 +82,8 @@ export function groupKeyOf(kind: GroupKey, i: Issue): string {
   switch (kind) {
     case 'assignee':
       return i.assignee?.username ?? NONE_KEY;
+    case 'delegate':
+      return i.delegate?.username ?? NONE_KEY;
     case 'priority':
       return String(i.priority);
     case 'label':
@@ -86,6 +91,8 @@ export function groupKeyOf(kind: GroupKey, i: Issue): string {
       return i.labels[0]?.name.toLowerCase() ?? NONE_KEY;
     case 'project':
       return i.projectId ?? NONE_KEY;
+    case 'milestone':
+      return i.milestoneId ?? NONE_KEY;
     default:
       return i.state.name;
   }
@@ -93,40 +100,64 @@ export function groupKeyOf(kind: GroupKey, i: Issue): string {
 
 export interface GroupSources {
   states: WorkflowState[];
-  members: { username: string; name: string }[];
+  members: { username: string; name: string; isAgent?: boolean }[];
   labels: { name: string; color: string }[];
   projects: { id: string; name: string }[];
+  /** LAUN-279: the project's milestones in list order, each with the glyph its progress draws. */
+  milestones?: { id: string; name: string; type: StateType; color: string }[];
+  /** LAUN-297: how the assignee columns are named (default full names). */
+  nameDisplay?: NameDisplay;
 }
 
 /** Board columns for any group-by. Names sort A to Z; the "none" column is last (priority: the fixed order). */
 export function boardGroups(kind: GroupKey, issues: Issue[], src: GroupSources, sort: SortKey): Group[] {
   if (kind === 'state') return boardColumns(issues, src.states, sort);
   const cols = new Map<string, Group>();
-  const add = (g: Omit<Group, 'type' | 'color' | 'issues'> & { color?: string }) => {
+  const add = (g: Omit<Group, 'type' | 'color' | 'issues'> & { color?: string; type?: StateType }) => {
     if (!cols.has(g.key))
       cols.set(g.key, { type: 'unstarted', color: g.color ?? '#8a8f98', issues: [], kind, ...g });
   };
   if (kind === 'priority') {
     for (const p of PRIORITIES) add({ key: String(p.value), name: p.label, value: p.value });
   } else if (kind === 'assignee') {
-    for (const m of [...src.members].sort((a, b) => a.name.localeCompare(b.name)))
-      add({ key: m.username, name: m.name, value: m.username });
+    const shown = (m: { username: string; name: string }) => personName(m, src.nameDisplay ?? 'full');
+    for (const m of [...src.members].sort((a, b) => shown(a).localeCompare(shown(b))))
+      add({ key: m.username, name: shown(m), value: m.username });
+  } else if (kind === 'delegate') {
+    const shown = (m: { username: string; name: string }) => personName(m, src.nameDisplay ?? 'full');
+    for (const m of [...src.members.filter((x) => x.isAgent)].sort((a, b) =>
+      shown(a).localeCompare(shown(b)),
+    ))
+      add({ key: m.username, name: shown(m), value: m.username });
   } else if (kind === 'label') {
     for (const l of [...src.labels].sort((a, b) => a.name.localeCompare(b.name)))
       add({ key: l.name.toLowerCase(), name: l.name, value: l.name, tint: l.color });
+  } else if (kind === 'milestone') {
+    // The order of the list (the sort order of the milestones), not A to Z.
+    for (const m of src.milestones ?? [])
+      add({ key: m.id, name: m.name, value: m.id, type: m.type, color: m.color });
   } else {
     for (const p of [...src.projects].sort((a, b) => a.name.localeCompare(b.name)))
       add({ key: p.id, name: p.name, value: p.id });
   }
-  const none = { assignee: 'Unassigned', label: 'No label', project: 'No project' }[kind as string];
+  const none = {
+    assignee: 'Unassigned',
+    delegate: 'No delegate',
+    label: 'No label',
+    project: 'No project',
+    milestone: 'No milestone',
+  }[kind as string];
   if (none) add({ key: NONE_KEY, name: none, value: null });
   for (const i of issues) {
     const key = groupKeyOf(kind, i);
     // A value the lists do not hold (a deactivated member, an archived project): still a column, so no card is lost.
     if (!cols.has(key)) {
-      if (kind === 'assignee') add({ key, name: i.assignee?.name ?? key, value: key });
+      if (kind === 'assignee')
+        add({ key, name: i.assignee ? personName(i.assignee, src.nameDisplay ?? 'full') : key, value: key });
+      else if (kind === 'delegate')
+        add({ key, name: i.delegate ? personName(i.delegate, src.nameDisplay ?? 'full') : key, value: key });
       else if (kind === 'label') add({ key, name: i.labels[0]?.name ?? key, value: i.labels[0]?.name });
-      else add({ key, name: 'Other project', value: key });
+      else add({ key, name: kind === 'milestone' ? 'Other milestone' : 'Other project', value: key });
     }
     cols.get(key)!.issues.push(i);
   }

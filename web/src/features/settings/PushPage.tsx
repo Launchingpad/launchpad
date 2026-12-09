@@ -9,6 +9,7 @@ import { PUSH_WORDS, pushErrorText, relaySecretProblem, relayUrlProblem } from '
 import org from './organisation.module.css';
 import styles from './push.module.css';
 import ui from '../../styles/ui.module.css';
+import { mediumDate, useDisplayFormats } from '../../lib/time';
 
 function hostOf(raw: string): string {
   try {
@@ -19,7 +20,7 @@ function hostOf(raw: string): string {
 }
 
 function when(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return mediumDate(iso);
 }
 
 /**
@@ -51,6 +52,7 @@ export function PushPage() {
 }
 
 function PushBody({ relay }: { relay: PushRelay }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const save = useSavePushRelay();
   const remove = useRemovePushRelay();
   const test = useTestPush();

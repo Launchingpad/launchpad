@@ -12,13 +12,15 @@ import { ApiError } from '../../api/errors';
 
 const SLACK = 'https://hooks.slack.com/services/T0001/B0001/SECRETTOKEN123';
 const DISCORD = 'https://discord.com/api/webhooks/123456789/SECRETTOKEN123';
+const TEAMS =
+  'https://prod-12.westus.logic.azure.com:443/workflows/0123abcd/triggers/manual/paths/invoke?api-version=2016-06-01&sig=FAKESIG';
 const FLUXER = 'https://fluxer.example.com/api/webhooks/123456789/SECRETTOKEN123';
 const CUSTOM = 'https://chat.example.com/hooks/SECRETTOKEN123';
 
 interface Svc {
   id: string;
   name: string;
-  kind: 'slack' | 'discord' | 'fluxer' | 'custom';
+  kind: 'slack' | 'discord' | 'fluxer' | 'teams' | 'custom';
   host: string;
   teamId: string;
   events: string[];
@@ -30,6 +32,7 @@ interface Svc {
   updatedAt: string;
   rateCappedCount: number;
   lastRateCappedAt: string | null;
+  hourlyCap: number | null;
 }
 interface List {
   available: boolean;
@@ -53,6 +56,7 @@ const svc = (over: Partial<Svc> = {}): Svc => ({
   updatedAt: '2026-10-31T10:00:00Z',
   rateCappedCount: 0,
   lastRateCappedAt: null,
+  hourlyCap: 60,
   ...over,
 });
 const base: List = { available: true, linksAvailable: true, limit: 10, items: [] };
@@ -124,6 +128,25 @@ describe('Chat services page (LAUN-204)', () => {
     expect(screen.queryByText(/someone who is not an agent/)).toBeNull();
   });
 
+  it('a Teams service says "Accepted by Workflows", not "Working"', async () => {
+    server({
+      ...base,
+      items: [
+        svc({
+          id: 't1',
+          name: 'Teams',
+          kind: 'teams',
+          host: 'prod-1.westus.logic.azure.com',
+          lastOkAt: '2026-11-19T10:00:00Z',
+        }),
+      ],
+    });
+    renderApp(PATH);
+    const rows = await screen.findAllByTestId('chat-status');
+    expect(rows.map((r) => r.textContent)).toEqual(['Accepted by Workflows']);
+    expect(screen.getByText('Microsoft Teams')).toBeInTheDocument();
+  });
+
   it('lists the services with name, kind, host and a status chip, and never a URL', async () => {
     server({
       ...base,
@@ -166,18 +189,20 @@ describe('Chat services page (LAUN-204)', () => {
       teamId: 'team1',
       webhookUrl: SLACK,
       events: ['assigned', 'comment'],
+      hourlyCap: 60,
     });
     expect(await screen.findByText('Engineering')).toBeInTheDocument();
     expect(document.body.innerHTML).not.toContain('SECRETTOKEN123');
   });
 
-  it('adds a Discord, a Fluxer and a custom service with their kind', async () => {
+  it('adds a Discord, a Fluxer, a Teams and a custom service with their kind', async () => {
     const api = server(base);
     const user = userEvent.setup();
     renderApp(PATH);
     for (const [kind, label, url] of [
       ['discord', 'Discord', DISCORD],
       ['fluxer', 'Fluxer', FLUXER],
+      ['teams', 'Microsoft Teams', TEAMS],
       ['custom', 'Custom webhook', CUSTOM],
     ] as const) {
       await user.click(await screen.findByRole('button', { name: 'Add service' }));
@@ -347,6 +372,63 @@ describe('Chat services page (LAUN-204)', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Edit Eng' })).toHaveFocus());
   });
 
+  it('the hourly cap: 60 on Add, empty sends null, a bad value sends nothing (LAUN-210)', async () => {
+    const api = server(base);
+    const user = userEvent.setup();
+    renderApp(PATH);
+    await user.click(await screen.findByRole('button', { name: 'Add service' }));
+    const dlg = await screen.findByRole('dialog', { name: 'Add a chat service' });
+    const cap = within(dlg).getByLabelText('Hourly cap (empty = no cap)');
+    expect(cap).toHaveValue(60);
+    await user.type(within(dlg).getByLabelText('Name'), 'Eng');
+    await user.type(within(dlg).getByLabelText('Webhook URL'), SLACK);
+    await user.clear(cap);
+    await user.type(cap, '20000');
+    await user.click(within(dlg).getByRole('button', { name: 'Add service' }));
+    expect(await within(dlg).findByRole('alert')).toHaveTextContent('from 1 to 10000');
+    expect(api.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+    await user.clear(cap);
+    await user.click(within(dlg).getByRole('button', { name: 'Add service' }));
+    await waitFor(() => expect(api.calls.filter((c) => c.method === 'POST')).toHaveLength(1));
+    expect(api.calls.find((c) => c.method === 'POST')!.body).toMatchObject({ hourlyCap: null });
+  });
+
+  it('text the number field cannot parse is an error, never "no cap" (LAUN-210)', async () => {
+    const api = server({ ...base, items: [svc({ hourlyCap: 60 })] });
+    const user = userEvent.setup();
+    renderApp(PATH);
+    await user.click(await screen.findByRole('button', { name: 'Edit Engineering' }));
+    const dlg = await screen.findByRole('dialog');
+    const cap = within(dlg).getByLabelText('Hourly cap (empty = no cap)');
+    await user.clear(cap);
+    // A browser keeps value '' and sets validity.badInput for text like "1e"; jsdom does not.
+    Object.defineProperty(cap, 'validity', { value: { badInput: true } });
+    await user.click(within(dlg).getByRole('button', { name: 'Save' }));
+    expect(await within(dlg).findByRole('alert')).toHaveTextContent('from 1 to 10000');
+    expect(api.calls.filter((c) => c.method === 'PATCH')).toHaveLength(0);
+  });
+
+  it('the hourly cap can be changed and cleared on Edit, and is not sent when unchanged (LAUN-210)', async () => {
+    const api = server({ ...base, items: [svc({ hourlyCap: 60 })] });
+    const user = userEvent.setup();
+    renderApp(PATH);
+    await user.click(await screen.findByRole('button', { name: 'Edit Engineering' }));
+    let dlg = await screen.findByRole('dialog');
+    const cap = within(dlg).getByLabelText('Hourly cap (empty = no cap)');
+    expect(cap).toHaveValue(60);
+    await user.clear(cap);
+    await user.type(cap, '120');
+    await user.click(within(dlg).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(api.calls.find((c) => c.method === 'PATCH')!.body).toEqual({ hourlyCap: 120 });
+    await user.click(await screen.findByRole('button', { name: 'Edit Engineering' }));
+    dlg = await screen.findByRole('dialog');
+    await user.clear(within(dlg).getByLabelText('Hourly cap (empty = no cap)'));
+    await user.click(within(dlg).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.calls.filter((c) => c.method === 'PATCH')).toHaveLength(2));
+    expect(api.calls.filter((c) => c.method === 'PATCH')[1]!.body).toEqual({ hourlyCap: null });
+  });
+
   it('edit with a new URL and the switch off sends them; no change sends nothing', async () => {
     const api = server({ ...base, items: [svc({ kind: 'custom', host: 'chat.example.com' })] });
     const user = userEvent.setup();
@@ -451,7 +533,7 @@ describe('Chat services page (LAUN-204)', () => {
     renderApp(PATH);
     expect(await screen.findByText(/Last post failed\. The service refused the post/)).toBeInTheDocument();
     expect(screen.getByTestId('chat-capped')).toHaveTextContent(
-      'The hourly limit dropped 3 posts in the last day',
+      'The hourly cap (60) dropped 3 posts in the last day',
     );
     expect(screen.getByText(/cannot be opened with this server key/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Send test message to Broken' })).toHaveAttribute(
@@ -584,7 +666,7 @@ describe('Chat services page (LAUN-204)', () => {
     const user = userEvent.setup();
     renderApp('/orbit/settings/notifications');
     const search = await screen.findByRole('searchbox', { name: 'Search settings' });
-    for (const q of ['slack', 'discord', 'fluxer']) {
+    for (const q of ['slack', 'discord', 'fluxer', 'teams']) {
       await user.clear(search);
       await user.type(search, q);
       expect(await screen.findByRole('link', { name: /Chat services/ })).toBeInTheDocument();
@@ -733,6 +815,21 @@ describe('chatErrorText', () => {
     expect(t('fluxer', CUSTOM)).toBe(false);
     expect(t('fluxer', FLUXER + '?x=1')).toBe(false);
     expect(t('fluxer', 'http://fluxer.example.com/api/webhooks/1/a')).toBe(false);
+    expect(t('teams', TEAMS)).toBe(true);
+    expect(t('teams', 'https://example.webhook.office.com/webhookb2/a@b/IncomingWebhook/c/d')).toBe(true);
+    expect(t('teams', 'https://prod-1.westus.logic.azure.com/workflows/a/b?sig=x')).toBe(true);
+    expect(t('teams', CUSTOM)).toBe(false);
+    expect(t('teams', 'http://prod-1.westus.logic.azure.com/workflows/a/b')).toBe(false);
+    expect(t('teams', 'https://evil-logic.azure.com/workflows/a/b')).toBe(false);
+    expect(t('teams', 'https://prod-1.westus.logic.azure.com:8443/workflows/a/b')).toBe(false);
+    expect(t('teams', 'https://prod-1.westus.logic.azure.com/hooks/a')).toBe(false);
+    expect(t('teams', 'https://PROD-1.westus.logic.azure.com/workflows/a/b?sig=x')).toBe(false);
+    expect(t('teams', 'https://prod-1.westus.logic.azure.com/workflows/%61/b?sig=x')).toBe(false);
+    expect(t('teams', 'https://prod-1.westus.logic.azure.com/workflows/a\\b?sig=x')).toBe(false);
+    expect(t('teams', 'https://prod-1.westus.logic.azure.com/workflows/a/b?sig=' + 'x'.repeat(1100))).toBe(
+      false,
+    );
+    expect(t('teams', 'https://logic.azure.com/workflows/a/b')).toBe(false);
     expect(t('custom', CUSTOM)).toBe(true);
     expect(t('custom', 'http://chat.example.com/h')).toBe(false);
     expect(t('custom', 'https://u:p@chat.example.com/h')).toBe(false);

@@ -38,6 +38,7 @@ const proj = (id: string, name: string, over: Partial<Project> = {}): Project =>
     avatarUrl: null,
     emoji: null,
     issueCounts: { total: 0, scope: 0, done: 0, started: 0, canceled: 0 },
+    dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
     ...over,
   });
 
@@ -49,6 +50,7 @@ const projects = [
     description: 'Ship it',
     // 4 issues, one canceled: 2 done of 3 in scope
     issueCounts: { total: 4, scope: 3, done: 2, started: 1, canceled: 1 },
+    dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
   }),
   proj(ID2, 'Beta', { state: 'planned' }),
 ];
@@ -111,6 +113,30 @@ describe('Projects in the sidebar', () => {
     const nav = await screen.findByRole('navigation', { name: 'Primary' });
     await screen.findByRole('heading', { name: 'Alpha launch' });
     expect(within(nav).getByRole('link', { name: 'Projects' })).toHaveAttribute('aria-current', 'page');
+  });
+});
+
+describe('Initiatives on the project page (LAUN-387)', () => {
+  it('links to the initiatives that hold the project', async () => {
+    const api = server({
+      'GET /api/v1/orgs/:org/initiatives': () => ({
+        json: page([{ id: '01c00000-0000-7000-8000-000000000001', name: 'Ship v2' }]),
+      }),
+    });
+    renderApp(`/orbit/projects/${ID1}`);
+    const list = await screen.findByRole('list', { name: 'Initiatives with this project' });
+    expect(within(list).getByRole('link', { name: /Ship v2/ })).toHaveAttribute(
+      'href',
+      '/orbit/initiatives/01c00000-0000-7000-8000-000000000001',
+    );
+    expect(callsTo(api, 'GET', '/initiatives')[0]!.url.search).toContain(`project=${ID1}`);
+  });
+
+  it('shows nothing when there is none', async () => {
+    server();
+    renderApp(`/orbit/projects/${ID1}`);
+    await screen.findByRole('heading', { name: 'Alpha launch' });
+    expect(screen.queryByRole('list', { name: 'Initiatives with this project' })).toBeNull();
   });
 });
 
@@ -327,6 +353,40 @@ describe('Delete a project (LAUN-191)', () => {
     renderApp(`/orbit/projects/${ID2}`);
     await screen.findByRole('button', { name: 'Edit project' });
     expect(screen.queryByRole('button', { name: 'Delete project' })).not.toBeInTheDocument();
+  });
+});
+
+describe('Save as template (LAUN-380)', () => {
+  it('posts the name to save-as-template and links to the templates page', async () => {
+    const api = server({
+      'POST /api/v1/orgs/:org/projects/:project/save-as-template': () => ({
+        status: 201,
+        json: { id: '01c00000-0000-7000-8000-000000000001', name: 'Beta template' },
+      }),
+    });
+    const user = userEvent.setup();
+    renderApp(`/orbit/projects/${ID2}`);
+    await user.click(await screen.findByRole('button', { name: 'Save as template' }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Save template' }));
+    expect(await within(dialog).findByRole('status')).toHaveTextContent('Template saved');
+    const calls = callsTo(api, 'POST', `/projects/${ID2}/save-as-template`);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body).toMatchObject({ name: 'Beta template' });
+  });
+
+  it('is hidden from a member', async () => {
+    joinServer({
+      role: 'member',
+      routes: {
+        'GET /api/v1/orgs/:org/projects/:project': () => ({ json: projects[2] }),
+        'GET /api/v1/orgs/:org/milestones': () => ({ json: page([]) }),
+        'GET /api/v1/orgs/:org/issues': () => ({ json: page([]) }),
+      },
+    });
+    renderApp(`/orbit/projects/${ID2}`);
+    await screen.findByRole('button', { name: 'Edit project' });
+    expect(screen.queryByRole('button', { name: 'Save as template' })).not.toBeInTheDocument();
   });
 });
 

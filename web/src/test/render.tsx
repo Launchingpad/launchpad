@@ -49,13 +49,19 @@ import { onUnauthorized } from '../api/client';
 import { keys } from '../api/keys';
 
 /** The router location of the last `renderApp`, for tests that check the URL. */
-export const currentLocation = { pathname: '', search: '', go: (_delta: number) => {} };
+export const currentLocation = {
+  pathname: '',
+  search: '',
+  state: null as unknown,
+  go: (_delta: number) => {},
+};
 function LocationProbe() {
   const l = useLocation();
   const nav = useNavigate();
   currentLocation.go = (d) => nav(d); // history back / forward, as the browser button does
   currentLocation.pathname = l.pathname;
   currentLocation.search = l.search;
+  currentLocation.state = l.state;
   return null;
 }
 

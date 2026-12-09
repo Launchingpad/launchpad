@@ -1,6 +1,7 @@
 package tracker
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -99,5 +100,43 @@ func TestWithEventFields(t *testing.T) {
 	next, _ = withEventFields(cur, scm.Event{OccurredAt: *at(1)})
 	if !next.ProviderUpdatedAt.Equal(*at(5)) {
 		t.Fatalf("stored time moved back: %v", next.ProviderUpdatedAt)
+	}
+}
+
+// LAUN-309: the reviewer list is lower-cased, cleaned, de-duplicated and cut to
+// 50; an event that did not read it keeps the stored one; a read replaces it.
+func TestReviewers_CleanAndReplace(t *testing.T) {
+	long := make([]string, 0, 80)
+	for i := 0; i < 80; i++ {
+		long = append(long, "User"+string(rune('a'+i%26))+strings.Repeat("x", i))
+	}
+	got := cleanReviewers(append([]string{"Alice", "ALICE", "", "  bob  "}, long...))
+	if len(got) != maxMRReviewers || got[0] != "alice" || got[1] != "bob" {
+		t.Fatalf("cleaned = %d %v", len(got), got[:3])
+	}
+	for _, h := range got {
+		if h != strings.ToLower(h) || len([]rune(h)) > maxMRAuthorRunes {
+			t.Fatalf("handle %q not lower case or too long", h)
+		}
+	}
+	cur := mrLinkRow{Reviewers: []string{"alice"}}
+	if next, _ := withEventFields(cur, scm.Event{Title: "t"}); len(next.Reviewers) != 1 || next.Reviewers[0] != "alice" {
+		t.Fatalf("an event that read no list changed it: %v", next.Reviewers)
+	}
+	next, _ := withEventFields(cur, scm.Event{ReviewersRead: true, Reviewers: []string{"Carol"}})
+	if len(next.Reviewers) != 1 || next.Reviewers[0] != "carol" || sameLink(cur, next) {
+		t.Fatalf("a read list must replace the stored one: %v", next.Reviewers)
+	}
+	if next, _ := withEventFields(cur, scm.Event{ReviewersRead: true}); len(next.Reviewers) != 0 {
+		t.Fatalf("an empty list read must clear: %v", next.Reviewers)
+	}
+}
+
+// A look-alike login must not match an ASCII claim: U+212A (Kelvin) would fold
+// to 'k' and U+0130 to 'i' under strings.ToLower. Such handles are dropped.
+func TestReviewers_NoUnicodeFolding(t *testing.T) {
+	got := cleanReviewers([]string{"Kevin", "Kevin", "admİn", "Admin", "café"})
+	if !slices.Equal(got, []string{"kevin", "admin"}) {
+		t.Fatalf("cleaned = %q", got)
 	}
 }

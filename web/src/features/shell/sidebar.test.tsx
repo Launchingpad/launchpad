@@ -59,10 +59,10 @@ describe('sidebar without products', () => {
   ])('is the flat Teams list as before (%s)', async (_n, products) => {
     serve({ teams: [mkTeam('ALP'), mkTeam('BET')], products });
     renderApp('/orbit/issues');
-    await screen.findByRole('link', { name: /ALP/ });
+    await screen.findByRole('link', { name: /^ALP(?! archive| Triage)/ });
     // Same shape as before products: each team row sits straight under the nav, with no group around it.
     for (const key of ['ALP', 'BET']) {
-      const link = within(nav()).getByRole('link', { name: new RegExp(key) });
+      const link = within(nav()).getByRole('link', { name: new RegExp(`^${key}(?! archive| Triage)`) });
       expect(link.parentElement?.parentElement).toBe(nav());
     }
     expect(within(nav()).queryByRole('group')).toBeNull();
@@ -87,10 +87,14 @@ describe('sidebar groups', () => {
     expect(alpha).toHaveAttribute('aria-expanded', 'true');
     expect(alpha.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(
-      within(screen.getByRole('group', { name: 'Alpha' })).getByRole('link', { name: /ALP/ }),
+      within(screen.getByRole('group', { name: 'Alpha' })).getByRole('link', {
+        name: /^ALP(?! archive| Triage)/,
+      }),
     ).toBeVisible();
     expect(
-      within(screen.getByRole('group', { name: 'Other teams' })).getByRole('link', { name: /ZED/ }),
+      within(screen.getByRole('group', { name: 'Other teams' })).getByRole('link', {
+        name: /^ZED(?! archive| Triage)/,
+      }),
     ).toBeVisible();
   });
 
@@ -103,7 +107,9 @@ describe('sidebar groups', () => {
     await screen.findByRole('button', { name: 'Alpha' });
     expect(within(nav()).queryByRole('button', { name: 'Old' })).toBeNull();
     expect(
-      within(screen.getByRole('group', { name: 'Other teams' })).getByRole('link', { name: /OLD/ }),
+      within(screen.getByRole('group', { name: 'Other teams' })).getByRole('link', {
+        name: /^OLD(?! archive| Triage)/,
+      }),
     ).toBeVisible();
   });
 
@@ -114,7 +120,7 @@ describe('sidebar groups', () => {
     });
     renderApp('/orbit/team/ALP');
     await screen.findByRole('button', { name: 'Beta' });
-    const both = rows(/ALP/);
+    const both = rows(/^ALP(?! archive| Triage)/);
     expect(both).toHaveLength(2);
     for (const l of both) expect(l).toHaveAttribute('aria-current', 'page');
     // The Cycles link and the team menu are under each row, each named by its group.
@@ -166,11 +172,11 @@ describe('collapse', () => {
     await user.keyboard('{Enter}');
     expect(alpha).toHaveAttribute('aria-expanded', 'false');
     // Not rendered (a CSS-hidden row would still be in the tab order in some browsers).
-    expect(rows(/ALP/)).toHaveLength(0);
+    expect(rows(/^ALP(?! archive| Triage)/)).toHaveLength(0);
     expect(alpha).not.toHaveAttribute('aria-controls');
     await user.keyboard(' ');
     expect(alpha).toHaveAttribute('aria-expanded', 'true');
-    expect(rows(/ALP/)).toHaveLength(1);
+    expect(rows(/^ALP(?! archive| Triage)/)).toHaveLength(1);
     expect(alpha).toHaveAttribute('aria-controls');
   });
 
@@ -189,7 +195,9 @@ describe('collapse', () => {
     await user.tab();
     expect(document.activeElement).toBe(within(nav()).getByRole('link', { name: 'Open product Beta' }));
     await user.tab();
-    expect(document.activeElement).toBe(within(nav()).getByRole('link', { name: /BET/ }));
+    expect(document.activeElement).toBe(
+      within(nav()).getByRole('link', { name: /^BET(?! archive| Triage)/ }),
+    );
   });
 
   it('keeps the choice in localStorage under the product id', async () => {
@@ -231,7 +239,7 @@ describe('collapse', () => {
     const beta = await screen.findByRole('button', { name: 'Beta' });
     expect(beta).toHaveAttribute('aria-expanded', 'false');
     // Go to a team of Alpha: Beta stays closed. Then go to Beta's team by the palette.
-    await user.click(within(nav()).getByRole('link', { name: /ALP/ }));
+    await user.click(within(nav()).getByRole('link', { name: /^ALP(?! archive| Triage)/ }));
     expect(beta).toHaveAttribute('aria-expanded', 'false');
     await user.click(screen.getAllByRole('button', { name: /Search/ })[0]!);
     await user.type(await screen.findByRole('combobox'), 'Team BET');
@@ -302,7 +310,7 @@ describe('events', () => {
     const data = { teams: [mkTeam('ALP'), mkTeam('BET')], products: [] as Product[] };
     serve(data);
     renderApp('/orbit/issues');
-    await screen.findByRole('link', { name: /ALP/ });
+    await screen.findByRole('link', { name: /^ALP(?! archive| Triage)/ });
     expect(within(nav()).queryByRole('button', { name: 'Alpha' })).toBeNull();
 
     // An admin makes a product and puts ALP in it (in another tab); the server tells us.
@@ -322,10 +330,14 @@ describe('events', () => {
     });
     expect(await screen.findByRole('button', { name: 'Alpha' })).toBeInTheDocument();
     expect(
-      within(screen.getByRole('group', { name: 'Alpha' })).getByRole('link', { name: /ALP/ }),
+      within(screen.getByRole('group', { name: 'Alpha' })).getByRole('link', {
+        name: /^ALP(?! archive| Triage)/,
+      }),
     ).toBeVisible();
     expect(
-      within(screen.getByRole('group', { name: 'Other teams' })).getByRole('link', { name: /BET/ }),
+      within(screen.getByRole('group', { name: 'Other teams' })).getByRole('link', {
+        name: /^BET(?! archive| Triage)/,
+      }),
     ).toBeVisible();
 
     // And a later change takes a team out again.
@@ -343,7 +355,7 @@ describe('events', () => {
       });
     });
     await waitFor(() => expect(within(nav()).queryByRole('button', { name: 'Alpha' })).toBeNull());
-    expect(within(nav()).getByRole('link', { name: /BET/ })).toBeVisible();
+    expect(within(nav()).getByRole('link', { name: /^BET(?! archive| Triage)/ })).toBeVisible();
   });
 });
 

@@ -57,7 +57,7 @@ and the web screens come later.
 6. **The first cycle** of a team with no cycles starts at the latest cadence
    boundary (weekday and time, local) at or before now. So enabling cycles
    on a Wednesday makes the current cycle start on the last Sunday.
-7. **A cadence change shapes new cycles only.** Existing cycles keep their
+7. **A cadence change shapes new cycles only.** (T70 #2 to #4: a team cooldown shifts the next start.) Existing cycles keep their
    dates. A new cycle always starts where the last one ends, so the chain
    has no gap. A length or time change applies from the next new cycle. A
    weekday change applies only to a team with no cycles: a chained cycle
@@ -107,7 +107,7 @@ and the web screens come later.
     **Failure is per team**: a team whose run fails (for example a zone
     that no longer loads) is logged and skipped, and the other teams still
     run; its next run tries again.
-13. **Rollover.** With `cycle_rollover` on, the issues of the ended cycle
+13. **Rollover.** (T70 #2 to #4: a team cooldown shifts the next start.) With `cycle_rollover` on, the issues of the ended cycle
     whose state type is not `completed` or `canceled`, and that are not
     archived, move to its successor (#12) in the same transaction.
     Each moved issue gets `version + 1`, a new `updated_at` and one
@@ -257,7 +257,7 @@ and the web screens come later.
 
 ## Turning cycles back on (review nit)
 
-34. **After a long pause, the chain restarts at the current cycle.** When
+34. **After a long pause, the chain restarts at the current cycle.** (T70 #2 to #4: a team cooldown shifts the next start.) When
     the team PATCH turns `cyclesEnabled` from off to on and more than one
     whole cycle has been missed (the cycle after the last one has already
     ended), the next cycle starts at the current cadence boundary

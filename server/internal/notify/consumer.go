@@ -216,6 +216,14 @@ type issuePayload struct {
 	changes     []string
 	fromState   *uuid.UUID
 	toState     *uuid.UUID
+	mrOutcome   string // the outcome word of a linked change request (LAUN-311), else ""
+	// automationActor is the person whose change started a sub-issue
+	// automation cascade (LAUN-259, decisions-T74 #10): an id only.
+	automationActor *uuid.UUID
+	reason          string
+	// triageOnDuty: the people on duty for a new Triage issue (LAUN-283,
+	// decisions-T106 #6), set by the tracker only for a team in notify mode.
+	triageOnDuty []uuid.UUID
 }
 
 func decodeIssuePayload(raw json.RawMessage) (issuePayload, error) {
@@ -248,10 +256,28 @@ func decodeIssuePayload(raw json.RawMessage) (issuePayload, error) {
 	if p.toState, _, err = getID("toStateId"); err != nil {
 		return p, err
 	}
+	if v, ok := m["mrOutcome"]; ok {
+		var o string
+		if err := json.Unmarshal(v, &o); err != nil {
+			return p, poison{"bad mrOutcome"}
+		}
+		if ValidOutcome(o) {
+			p.mrOutcome = o // an unknown word is ignored, not a poison event
+		}
+	}
+	if p.automationActor, _, err = getID("automationActor"); err != nil {
+		return p, err
+	}
 	if v, ok := m["changes"]; ok {
 		if err := json.Unmarshal(v, &p.changes); err != nil {
 			return p, poison{"bad changes"}
 		}
+	}
+	if v, ok := m["triageOnDuty"]; ok {
+		_ = json.Unmarshal(v, &p.triageOnDuty) // ids only; a bad value reads as nobody
+	}
+	if v, ok := m["reason"]; ok {
+		_ = json.Unmarshal(v, &p.reason) // a fixed word; anything else reads as no reason
 	}
 	return p, nil
 }
@@ -267,13 +293,34 @@ type candidate struct {
 
 // precedence is the order of decisions-T13 #13.
 var precedence = map[Event]int{
-	EventMention: 0, EventAssigned: 1, EventComment: 2, EventStateChange: 3, EventNewIssue: 4,
+	EventMention: 0, EventAssigned: 1, EventComment: 2, EventStateChange: 3, EventNewIssue: 4, EventChangeRequest: 5,
 }
 
-// process makes the notifications of one event. It returns how many
+// process makes the notifications of one event: the issue and project
+// reminder kinds first, then the project follows (LAUN-277), which never
+// poison an event and give nobody a second notification from it.
+func (c *Consumer) process(ctx context.Context, q *dbq.Queries, org uuid.UUID, ev dbq.ListEventsAfterSystemRow) (notifs, emails, pushes int, err error) {
+	notifs, emails, pushes, err = c.processCore(ctx, q, org, ev)
+	if err != nil {
+		return notifs, emails, pushes, err
+	}
+	n, e, p, err := c.processProjectFollows(ctx, q, org, ev)
+	if err != nil {
+		return notifs + n, emails + e, pushes + p, err
+	}
+	n2, e2, p2, err := c.processPulse(ctx, q, org, ev)
+	if err != nil {
+		return notifs + n + n2, emails + e + e2, pushes + p + p2, err
+	}
+	// Document subscriptions (LAUN-395): inbox rows only.
+	n3, err := c.processDocumentSubscriptions(ctx, q, org, ev)
+	return notifs + n + n2 + n3, emails + e + e2, pushes + p + p2, err
+}
+
+// processCore makes the notifications of one event. It returns how many
 // notification rows and outbox rows it made. All reads come before the
 // first write, so a poison event leaves nothing behind.
-func (c *Consumer) process(ctx context.Context, q *dbq.Queries, org uuid.UUID, ev dbq.ListEventsAfterSystemRow) (notifs, emails, pushes int, err error) {
+func (c *Consumer) processCore(ctx context.Context, q *dbq.Queries, org uuid.UUID, ev dbq.ListEventsAfterSystemRow) (notifs, emails, pushes int, err error) {
 	var issueID uuid.UUID
 	var pl issuePayload
 	var commentID *uuid.UUID
@@ -285,6 +332,19 @@ func (c *Consumer) process(ctx context.Context, q *dbq.Queries, org uuid.UUID, e
 		issueID = ev.EntityID
 		if pl, err = decodeIssuePayload(ev.Payload); err != nil {
 			return 0, 0, 0, err
+		}
+		// A move made by the sub-issue automation has no actor. The person
+		// whose change started the cascade is treated as the actor here, so
+		// they get no "state changed" for each sub-issue (decisions-T74 #10).
+		// ev is a copy: the event row is not changed.
+		if ev.ActorID == nil && pl.automationActor != nil {
+			ev.ActorID = pl.automationActor
+		}
+		// A team automation (LAUN-257, decisions-T80 #9) notifies nobody: no
+		// inbox row, mail, push, chat post or personal webhook. A bulk close
+		// would flood every channel.
+		if ev.Type == events.IssueUpdated && (pl.reason == "auto_close" || pl.reason == "auto_archive") {
+			return 0, 0, 0, nil
 		}
 	case events.CommentCreated, events.CommentUpdated:
 		var p struct {
@@ -371,8 +431,17 @@ func (c *Consumer) process(ctx context.Context, q *dbq.Queries, org uuid.UUID, e
 		for _, u := range followers {
 			addCand(u, candidate{kind: EventNewIssue, key: evKey(EventNewIssue), data: map[string]any{}})
 		}
+		for _, u := range pl.triageOnDuty {
+			addCand(u, candidate{kind: EventNewIssue, key: evKey(EventNewIssue), data: map[string]any{}})
+		}
 		mentionText, mentionPrefix, mentionIDpart, mentionData = issue.Description, "mention:i:", issueID, map[string]any{}
 	case events.IssueUpdated:
+		if slices.Contains(pl.changes, "state") {
+			// An issue moved into Triage is a new Triage issue for the people on duty.
+			for _, u := range pl.triageOnDuty {
+				addCand(u, candidate{kind: EventNewIssue, key: evKey(EventNewIssue), data: map[string]any{}})
+			}
+		}
 		if slices.Contains(pl.changes, "assignee") {
 			if a := assignee(); a != nil {
 				addCand(*a, candidate{kind: EventAssigned, key: evKey(EventAssigned), data: map[string]any{}})
@@ -392,6 +461,17 @@ func (c *Consumer) process(ctx context.Context, q *dbq.Queries, org uuid.UUID, e
 			}
 			for _, u := range recips {
 				addCand(u, candidate{kind: EventStateChange, key: evKey(EventStateChange), data: data})
+			}
+		}
+		// A linked change request was approved, got changes requested, or was
+		// merged or closed without moving the issue (LAUN-311, decisions-T68).
+		// Only the assignee is told, never a member picked by a git handle
+		// claim (T34 #2, T57 #1). A merge or close that moved the issue also makes
+		// a state change candidate, which precedence puts first: the assignee gets
+		// exactly one, the state change when it is on, else this one.
+		if pl.mrOutcome != "" && slices.Contains(pl.changes, "changeRequests") {
+			if a := assignee(); a != nil {
+				addCand(*a, candidate{kind: EventChangeRequest, key: evKey(EventChangeRequest), data: map[string]any{"outcome": pl.mrOutcome}})
 			}
 		}
 		if slices.Contains(pl.changes, "description") {
@@ -908,7 +988,7 @@ func (c *Consumer) enqueueChat(ctx context.Context, q *dbq.Queries, org uuid.UUI
 	}
 	seq := ev.Seq
 	for i, sv := range svcs {
-		for _, k := range Events { // a fixed order
+		for _, k := range ChatEvents { // a fixed order
 			key, ok := kinds[k]
 			if !ok || !wants[i][k] {
 				continue

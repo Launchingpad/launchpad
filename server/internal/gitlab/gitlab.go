@@ -111,6 +111,11 @@ type MergeRequestEvent struct {
 		Draft          *bool `json:"draft"`
 		WorkInProgress *bool `json:"work_in_progress"`
 	} `json:"object_attributes"`
+	// Reviewers is the merge request's reviewer list (top level of the
+	// payload). Nil when the payload has no field.
+	Reviewers *[]struct {
+		Username string `json:"username"`
+	} `json:"reviewers"`
 	Changes struct {
 		Draft          *BoolChange `json:"draft"`
 		WorkInProgress *BoolChange `json:"work_in_progress"`
@@ -167,6 +172,12 @@ func (e MergeRequestEvent) Event() scm.Event {
 		Number: e.Attrs.IID, URL: e.Attrs.URL, Title: e.Attrs.Title,
 		SourceBranch: e.Attrs.SourceBranch, Description: e.Attrs.Description,
 		Draft: e.IsDraft(), HeadSHA: e.Attrs.LastCommit.ID, OccurredAt: parseTime(e.Attrs.UpdatedAt),
+	}
+	if e.Reviewers != nil {
+		ev.ReviewersRead = true
+		for _, r := range *e.Reviewers {
+			ev.Reviewers = append(ev.Reviewers, r.Username)
+		}
 	}
 	switch e.Attrs.Action {
 	case "open":

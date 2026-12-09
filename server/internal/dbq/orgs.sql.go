@@ -12,6 +12,39 @@ import (
 	"github.com/google/uuid"
 )
 
+const getDelegateCandidate = `-- name: GetDelegateCandidate :one
+SELECT u.id, u.is_agent,
+       (m.role = 'admin' OR m.team_access = 'all'
+        OR EXISTS (SELECT 1 FROM team_members tm
+                   WHERE tm.org_id = m.org_id AND tm.user_id = m.user_id AND tm.team_id = $1::uuid))::bool AS sees_team
+FROM org_members m
+JOIN users u ON u.id = m.user_id
+WHERE m.org_id = $2 AND u.username = $3 AND u.deactivated_at IS NULL
+`
+
+type GetDelegateCandidateParams struct {
+	TeamID   uuid.UUID
+	OrgID    uuid.UUID
+	Username string
+}
+
+type GetDelegateCandidateRow struct {
+	ID       uuid.UUID
+	IsAgent  bool
+	SeesTeam bool
+}
+
+// scope: org
+// An org member by username for the issue delegate check (LAUN-265): is it an
+// agent, and does it see the team (as ListNotifyEligibleUsers: an org admin, an
+// 'all' member, or a team_members row; any other value fails closed).
+func (q *Queries) GetDelegateCandidate(ctx context.Context, arg GetDelegateCandidateParams) (GetDelegateCandidateRow, error) {
+	row := q.db.QueryRow(ctx, getDelegateCandidate, arg.TeamID, arg.OrgID, arg.Username)
+	var i GetDelegateCandidateRow
+	err := row.Scan(&i.ID, &i.IsAgent, &i.SeesTeam)
+	return i, err
+}
+
 const getMembership = `-- name: GetMembership :one
 SELECT role, team_access FROM org_members WHERE org_id = $1 AND user_id = $2
 `
@@ -35,7 +68,7 @@ func (q *Queries) GetMembership(ctx context.Context, arg GetMembershipParams) (G
 }
 
 const getOrgBySlug = `-- name: GetOrgBySlug :one
-SELECT id, slug, name, created_at, updated_at, time_zone, default_team_id, avatar_key, avatar_content_type, avatar_version FROM orgs WHERE slug = $1
+SELECT id, slug, name, created_at, updated_at, time_zone, default_team_id, avatar_key, avatar_content_type, avatar_version, initiatives_enabled, pulse_default_cadence, pulse_last_due_at, pulse_due_hour FROM orgs WHERE slug = $1
 `
 
 // scope: none
@@ -53,13 +86,17 @@ func (q *Queries) GetOrgBySlug(ctx context.Context, slug string) (Org, error) {
 		&i.AvatarKey,
 		&i.AvatarContentType,
 		&i.AvatarVersion,
+		&i.InitiativesEnabled,
+		&i.PulseDefaultCadence,
+		&i.PulseLastDueAt,
+		&i.PulseDueHour,
 	)
 	return i, err
 }
 
 const getOrgFull = `-- name: GetOrgFull :one
 SELECT o.id, o.slug, o.name, o.created_at, o.time_zone, t.key AS default_team_key,
-       o.avatar_version, (o.avatar_key IS NOT NULL)::boolean AS has_avatar
+       o.avatar_version, (o.avatar_key IS NOT NULL)::boolean AS has_avatar, o.initiatives_enabled
 FROM orgs o
 LEFT JOIN teams t ON t.org_id = o.id AND t.id = o.default_team_id
   AND ($1::bool OR t.id = ANY($2::uuid[]))
@@ -73,14 +110,15 @@ type GetOrgFullParams struct {
 }
 
 type GetOrgFullRow struct {
-	ID             uuid.UUID
-	Slug           string
-	Name           string
-	CreatedAt      time.Time
-	TimeZone       string
-	DefaultTeamKey *string
-	AvatarVersion  int32
-	HasAvatar      bool
+	ID                 uuid.UUID
+	Slug               string
+	Name               string
+	CreatedAt          time.Time
+	TimeZone           string
+	DefaultTeamKey     *string
+	AvatarVersion      int32
+	HasAvatar          bool
+	InitiativesEnabled bool
 }
 
 // scope: team
@@ -98,6 +136,7 @@ func (q *Queries) GetOrgFull(ctx context.Context, arg GetOrgFullParams) (GetOrgF
 		&i.DefaultTeamKey,
 		&i.AvatarVersion,
 		&i.HasAvatar,
+		&i.InitiativesEnabled,
 	)
 	return i, err
 }
@@ -162,7 +201,7 @@ func (q *Queries) GetUserByUsername(ctx context.Context, username string) (User,
 const insertOrg = `-- name: InsertOrg :one
 INSERT INTO orgs (slug, name) VALUES ($1, $2)
 ON CONFLICT (slug) DO NOTHING
-RETURNING id, slug, name, created_at, updated_at, time_zone, default_team_id, avatar_key, avatar_content_type, avatar_version
+RETURNING id, slug, name, created_at, updated_at, time_zone, default_team_id, avatar_key, avatar_content_type, avatar_version, initiatives_enabled, pulse_default_cadence, pulse_last_due_at, pulse_due_hour
 `
 
 type InsertOrgParams struct {
@@ -185,6 +224,10 @@ func (q *Queries) InsertOrg(ctx context.Context, arg InsertOrgParams) (Org, erro
 		&i.AvatarKey,
 		&i.AvatarContentType,
 		&i.AvatarVersion,
+		&i.InitiativesEnabled,
+		&i.PulseDefaultCadence,
+		&i.PulseLastDueAt,
+		&i.PulseDueHour,
 	)
 	return i, err
 }
@@ -326,8 +369,8 @@ func (q *Queries) ListOrgMembers(ctx context.Context, orgID uuid.UUID) ([]ListOr
 }
 
 const listOrgsForUser = `-- name: ListOrgsForUser :many
-SELECT o.id, o.slug, o.name, o.created_at, o.time_zone, t.key AS default_team_key, m.role,
-       o.avatar_version, (o.avatar_key IS NOT NULL)::boolean AS has_avatar
+SELECT o.id, o.slug, o.name, o.created_at, o.time_zone, t.key AS default_team_key, t.id AS default_team_id, m.role,
+       o.avatar_version, (o.avatar_key IS NOT NULL)::boolean AS has_avatar, o.initiatives_enabled
 FROM orgs o
 JOIN org_members m ON m.org_id = o.id
 LEFT JOIN teams t ON t.org_id = o.id AND t.id = o.default_team_id
@@ -339,15 +382,17 @@ ORDER BY o.slug
 `
 
 type ListOrgsForUserRow struct {
-	ID             uuid.UUID
-	Slug           string
-	Name           string
-	CreatedAt      time.Time
-	TimeZone       string
-	DefaultTeamKey *string
-	Role           string
-	AvatarVersion  int32
-	HasAvatar      bool
+	ID                 uuid.UUID
+	Slug               string
+	Name               string
+	CreatedAt          time.Time
+	TimeZone           string
+	DefaultTeamKey     *string
+	DefaultTeamID      *uuid.UUID
+	Role               string
+	AvatarVersion      int32
+	HasAvatar          bool
+	InitiativesEnabled bool
 }
 
 // scope: own
@@ -355,6 +400,7 @@ type ListOrgsForUserRow struct {
 // caller sees that team in that org (T20 #9): the access of each membership
 // is read here, as auth.NewTeamAccess builds it (an admin or the flag 'all'
 // sees every team; anything else only its team_members rows: fail closed).
+// default_team_id lets a team-limited token (T67) drop a name it must not see.
 func (q *Queries) ListOrgsForUser(ctx context.Context, userID uuid.UUID) ([]ListOrgsForUserRow, error) {
 	rows, err := q.db.Query(ctx, listOrgsForUser, userID)
 	if err != nil {
@@ -371,9 +417,11 @@ func (q *Queries) ListOrgsForUser(ctx context.Context, userID uuid.UUID) ([]List
 			&i.CreatedAt,
 			&i.TimeZone,
 			&i.DefaultTeamKey,
+			&i.DefaultTeamID,
 			&i.Role,
 			&i.AvatarVersion,
 			&i.HasAvatar,
+			&i.InitiativesEnabled,
 		); err != nil {
 			return nil, err
 		}
@@ -386,10 +434,14 @@ func (q *Queries) ListOrgsForUser(ctx context.Context, userID uuid.UUID) ([]List
 }
 
 const lockOrg = `-- name: LockOrg :one
-SELECT id, slug, name, created_at, updated_at, time_zone, default_team_id, avatar_key, avatar_content_type, avatar_version FROM orgs WHERE id = $1 FOR UPDATE
+SELECT id, slug, name, created_at, updated_at, time_zone, default_team_id, avatar_key, avatar_content_type, avatar_version, initiatives_enabled, pulse_default_cadence, pulse_last_due_at, pulse_due_hour FROM orgs WHERE id = $1 FOR NO KEY UPDATE
 `
 
 // scope: none
+// FOR NO KEY UPDATE, not FOR UPDATE: events.Emit locks org_event_counters and
+// then needs KEY SHARE on the org row (events_org_id_fkey); FOR UPDATE would
+// deadlock with any event-emitting write in the org (LAUN-193). It still
+// serialises PATCH /orgs among themselves.
 func (q *Queries) LockOrg(ctx context.Context, id uuid.UUID) (Org, error) {
 	row := q.db.QueryRow(ctx, lockOrg, id)
 	var i Org
@@ -404,19 +456,24 @@ func (q *Queries) LockOrg(ctx context.Context, id uuid.UUID) (Org, error) {
 		&i.AvatarKey,
 		&i.AvatarContentType,
 		&i.AvatarVersion,
+		&i.InitiativesEnabled,
+		&i.PulseDefaultCadence,
+		&i.PulseLastDueAt,
+		&i.PulseDueHour,
 	)
 	return i, err
 }
 
 const updateOrg = `-- name: UpdateOrg :exec
-UPDATE orgs SET name = $2, time_zone = $3, default_team_id = $4, updated_at = now() WHERE id = $1
+UPDATE orgs SET name = $2, time_zone = $3, default_team_id = $4, initiatives_enabled = $5, updated_at = now() WHERE id = $1
 `
 
 type UpdateOrgParams struct {
-	ID            uuid.UUID
-	Name          string
-	TimeZone      string
-	DefaultTeamID *uuid.UUID
+	ID                 uuid.UUID
+	Name               string
+	TimeZone           string
+	DefaultTeamID      *uuid.UUID
+	InitiativesEnabled bool
 }
 
 // scope: none
@@ -426,6 +483,7 @@ func (q *Queries) UpdateOrg(ctx context.Context, arg UpdateOrgParams) error {
 		arg.Name,
 		arg.TimeZone,
 		arg.DefaultTeamID,
+		arg.InitiativesEnabled,
 	)
 	return err
 }

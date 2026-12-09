@@ -978,3 +978,48 @@ func TestRun_importedProjectGetsAStatusOfItsKind(t *testing.T) {
 		t.Fatalf("kind %s after the Linear change", kind)
 	}
 }
+
+// LAUN-378 (decisions-T93 #39): a number an alias holds (an old identifier of
+// a moved issue) is skipped, never an error.
+func TestRun_skipsARowWhoseNumberAnAliasHolds(t *testing.T) {
+	t.Run("an alias of an issue the importer did not make", func(t *testing.T) {
+		e := newImpEnv(t)
+		is, err := e.svc.CreateIssue(context.Background(), e.org, e.chen, tracker.CreateIssueInput{Team: "ORB", Title: "moved away"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		testdb.MustExec(t, e.pool, `INSERT INTO issue_aliases (org_id, team_id, number, issue_id)
+			SELECT org_id, team_id, 2557, id FROM issues WHERE id = '`+is.ID.String()+`'`)
+		rep, err := e.run(fixtureExport(), false)
+		if err != nil {
+			t.Fatalf("an alias clash must skip, got %v", err)
+		}
+		if n := e.count(`SELECT count(*) FROM issues WHERE number = 2557`); n != 0 {
+			t.Errorf("the aliased number was written: %d", n)
+		}
+		if n := e.count(`SELECT count(*) FROM issues WHERE number = 3404`); n != 1 {
+			t.Errorf("the other issues are written: %d", n)
+		}
+		if rep.Counts[EntIssue].Skip < 1 {
+			t.Errorf("skip count %+v", rep.Counts[EntIssue])
+		}
+		// A re-run is the same.
+		if _, err := e.run(fixtureExport(), false); err != nil {
+			t.Fatalf("re-run: %v", err)
+		}
+	})
+	t.Run("an issue the importer made, moved away since", func(t *testing.T) {
+		e := newImpEnv(t)
+		e.mustRun(fixtureExport(), false)
+		before := e.count(`SELECT count(*) FROM issues`)
+		testdb.MustExec(t, e.pool, `WITH m AS (UPDATE issues SET number = 9999 WHERE number = 2557 RETURNING org_id, team_id, id)
+			INSERT INTO issue_aliases (org_id, team_id, number, issue_id) SELECT org_id, team_id, 2557, id FROM m`)
+		e.mustRun(fixtureExport(), false)
+		if n := e.count(`SELECT count(*) FROM issues`); n != before {
+			t.Errorf("issues %d, want %d", n, before)
+		}
+		if n := e.count(`SELECT count(*) FROM issues WHERE number = 2557`); n != 0 {
+			t.Errorf("the old number came back: %d", n)
+		}
+	})
+}

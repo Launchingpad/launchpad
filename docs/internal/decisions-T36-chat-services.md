@@ -21,7 +21,7 @@ the post content, the sender and the secret rules, and borrows from
    rate cap dropped). The cap is checked inside the create transaction under a
    lock on the org row (`FOR NO KEY UPDATE`), so concurrent creates cannot pass
    it. Over the cap is `409 integration_limit`; a taken name is `409 conflict`.
-3. **Kinds.** `slack`, `discord`, `custom`. The kind of a service never changes
+3. **Kinds.** `slack`, `discord`, `custom` (later `fluxer`, and `teams`: see `decisions-T63-chat-teams.md`). The kind of a service never changes
    (the URL is checked against it). Each service is one webhook to one channel:
    no per-person addressing, as T33 #1.
 
@@ -151,7 +151,7 @@ the post content, the sender and the secret rules, and borrows from
     minutes, expiry 24 hours, retries 1m, 5m, 30m, 2h, 12h then dead, fixed-word
     `last_error`, claim skipped on 0 rows affected, 30-day prune, fair
     per-org selection with at most 10 rows per org per pass and 200 in all). The
-    rate cap (60 an hour) is **per service**, counted from its own sent rows, and
+    rate cap is **per service** (60 an hour here; since LAUN-210 a setting of each service, default 60, see `decisions-T50-chat-hourly-cap.md`), counted from its own sent rows, and
     the cap count shown to the admin is per service. A kind dispatches the URL
     check and the body shape; the client and dialer are shared. Permanent
     failures (`chat_gone`, `chat_rejected`, `chat_blocked`, `chat_redirect`) are

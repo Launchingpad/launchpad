@@ -45,27 +45,29 @@ UPDATE mr_links SET
     url = $1, title = $2, source_branch = $3, state = $4,
     draft = $5, head_sha = $6, review = $7, author = $8,
     repo_path = $9, provider_updated_at = $10,
-    checks = CASE WHEN $11::boolean THEN 'none' ELSE checks END,
-    checks_detail = CASE WHEN $11::boolean THEN '{}'::jsonb ELSE checks_detail END,
-    checks_updated_at = CASE WHEN $11::boolean THEN NULL ELSE checks_updated_at END,
+    requested_reviewers = $11::text[],
+    checks = CASE WHEN $12::boolean THEN 'none' ELSE checks END,
+    checks_detail = CASE WHEN $12::boolean THEN '{}'::jsonb ELSE checks_detail END,
+    checks_updated_at = CASE WHEN $12::boolean THEN NULL ELSE checks_updated_at END,
     updated_at = now()
-WHERE org_id = $12 AND id = $13
+WHERE org_id = $13 AND id = $14
 `
 
 type ApplyMRLinkParams struct {
-	Url               string
-	Title             string
-	SourceBranch      string
-	State             string
-	Draft             bool
-	HeadSha           string
-	Review            string
-	Author            string
-	RepoPath          string
-	ProviderUpdatedAt *time.Time
-	ResetChecks       bool
-	OrgID             uuid.UUID
-	ID                uuid.UUID
+	Url                string
+	Title              string
+	SourceBranch       string
+	State              string
+	Draft              bool
+	HeadSha            string
+	Review             string
+	Author             string
+	RepoPath           string
+	ProviderUpdatedAt  *time.Time
+	RequestedReviewers []string
+	ResetChecks        bool
+	OrgID              uuid.UUID
+	ID                 uuid.UUID
 }
 
 // The write of a link row the caller has locked. Go computed every value.
@@ -83,6 +85,7 @@ func (q *Queries) ApplyMRLink(ctx context.Context, arg ApplyMRLinkParams) error 
 		arg.Author,
 		arg.RepoPath,
 		arg.ProviderUpdatedAt,
+		arg.RequestedReviewers,
 		arg.ResetChecks,
 		arg.OrgID,
 		arg.ID,
@@ -91,14 +94,24 @@ func (q *Queries) ApplyMRLink(ctx context.Context, arg ApplyMRLinkParams) error 
 }
 
 const findIssuesByKeyNumber = `-- name: FindIssuesByKeyNumber :many
-SELECT i.id, i.team_id, t.key AS team_key, i.number
+SELECT i.id, i.team_id, t.key AS team_key, i.number, t.key AS ref_key, i.number AS ref_number
 FROM issues i
 JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
 WHERE i.org_id = $1
   AND t.key = ANY($2::text[])
   AND i.number = ANY($3::integer[])
   AND t.archived_at IS NULL
-ORDER BY i.id
+UNION ALL
+SELECT i.id, i.team_id, ct.key, i.number, ot.key, a.number
+FROM issue_aliases a
+JOIN teams ot ON ot.org_id = a.org_id AND ot.id = a.team_id
+JOIN issues i ON i.org_id = a.org_id AND i.id = a.issue_id
+JOIN teams ct ON ct.org_id = i.org_id AND ct.id = i.team_id
+WHERE a.org_id = $1
+  AND ot.key = ANY($2::text[])
+  AND a.number = ANY($3::integer[])
+  AND ct.archived_at IS NULL
+ORDER BY id
 `
 
 type FindIssuesByKeyNumberParams struct {
@@ -108,14 +121,19 @@ type FindIssuesByKeyNumberParams struct {
 }
 
 type FindIssuesByKeyNumberRow struct {
-	ID      uuid.UUID
-	TeamID  uuid.UUID
-	TeamKey string
-	Number  int32
+	ID        uuid.UUID
+	TeamID    uuid.UUID
+	TeamKey   string
+	Number    int32
+	RefKey    string
+	RefNumber int32
 }
 
 // Candidate issues for the identifiers an MR names. The pairs are filtered
 // exactly in Go; both arrays use indexes (teams key, issues team+number).
+// The second branch is LAUN-256 (decisions-T93 #25): an issue that moved to
+// another team is named by its OLD identifier. ref_key and ref_number are the
+// identifier the MR NAMED; team_key and number are the issue's current ones.
 // scope: system
 func (q *Queries) FindIssuesByKeyNumber(ctx context.Context, arg FindIssuesByKeyNumberParams) ([]FindIssuesByKeyNumberRow, error) {
 	rows, err := q.db.Query(ctx, findIssuesByKeyNumber, arg.OrgID, arg.Keys, arg.Numbers)
@@ -131,6 +149,8 @@ func (q *Queries) FindIssuesByKeyNumber(ctx context.Context, arg FindIssuesByKey
 			&i.TeamID,
 			&i.TeamKey,
 			&i.Number,
+			&i.RefKey,
+			&i.RefNumber,
 		); err != nil {
 			return nil, err
 		}
@@ -191,6 +211,49 @@ func (q *Queries) GetGitlabProjectMapping(ctx context.Context, arg GetGitlabProj
 	return i, err
 }
 
+const getIssueMRLink = `-- name: GetIssueMRLink :one
+SELECT l.id, l.integration_id, g.provider, l.repo_key, l.repo_path, l.number, l.url, l.head_sha
+FROM mr_links l
+JOIN git_integrations g ON g.org_id = l.org_id AND g.id = l.integration_id
+WHERE l.org_id = $1 AND l.issue_id = $2 AND l.id = $3
+`
+
+type GetIssueMRLinkParams struct {
+	OrgID   uuid.UUID
+	IssueID uuid.UUID
+	ID      uuid.UUID
+}
+
+type GetIssueMRLinkRow struct {
+	ID            uuid.UUID
+	IntegrationID uuid.UUID
+	Provider      string
+	RepoKey       string
+	RepoPath      string
+	Number        int64
+	Url           string
+	HeadSha       string
+}
+
+// One link of an issue for the diff route (LAUN-333, decisions-T55). The caller
+// resolved the issue under the team scope first; the link must belong to it.
+// scope: resolved
+func (q *Queries) GetIssueMRLink(ctx context.Context, arg GetIssueMRLinkParams) (GetIssueMRLinkRow, error) {
+	row := q.db.QueryRow(ctx, getIssueMRLink, arg.OrgID, arg.IssueID, arg.ID)
+	var i GetIssueMRLinkRow
+	err := row.Scan(
+		&i.ID,
+		&i.IntegrationID,
+		&i.Provider,
+		&i.RepoKey,
+		&i.RepoPath,
+		&i.Number,
+		&i.Url,
+		&i.HeadSha,
+	)
+	return i, err
+}
+
 const insertGitlabWebhookEvent = `-- name: InsertGitlabWebhookEvent :one
 INSERT INTO git_webhook_events (org_id, integration_id, event_uuid, event_type, repo_key, payload)
 VALUES ($1, $2, $3, $4, $5, $6)
@@ -229,28 +292,29 @@ func (q *Queries) InsertGitlabWebhookEvent(ctx context.Context, arg InsertGitlab
 
 const insertMRLink = `-- name: InsertMRLink :one
 INSERT INTO mr_links (org_id, issue_id, integration_id, repo_key, number, url, title, state, source_branch,
-                      draft, head_sha, review, author, repo_path, provider_updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                      draft, head_sha, review, author, repo_path, provider_updated_at, requested_reviewers)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 ON CONFLICT (issue_id, integration_id, repo_key, number) DO NOTHING
 RETURNING id
 `
 
 type InsertMRLinkParams struct {
-	OrgID             uuid.UUID
-	IssueID           uuid.UUID
-	IntegrationID     uuid.UUID
-	RepoKey           string
-	Number            int64
-	Url               string
-	Title             string
-	State             string
-	SourceBranch      string
-	Draft             bool
-	HeadSha           string
-	Review            string
-	Author            string
-	RepoPath          string
-	ProviderUpdatedAt *time.Time
+	OrgID              uuid.UUID
+	IssueID            uuid.UUID
+	IntegrationID      uuid.UUID
+	RepoKey            string
+	Number             int64
+	Url                string
+	Title              string
+	State              string
+	SourceBranch       string
+	Draft              bool
+	HeadSha            string
+	Review             string
+	Author             string
+	RepoPath           string
+	ProviderUpdatedAt  *time.Time
+	RequestedReviewers []string
 }
 
 // mr_links rows are scoped by integration (migration 0004): two GitLab
@@ -274,6 +338,7 @@ func (q *Queries) InsertMRLink(ctx context.Context, arg InsertMRLinkParams) (uui
 		arg.Author,
 		arg.RepoPath,
 		arg.ProviderUpdatedAt,
+		arg.RequestedReviewers,
 	)
 	var id uuid.UUID
 	err := row.Scan(&id)
@@ -311,6 +376,47 @@ func (q *Queries) ListGitlabSecretHashes(ctx context.Context, orgID uuid.UUID) (
 	for rows.Next() {
 		var i ListGitlabSecretHashesRow
 		if err := rows.Scan(&i.ID, &i.WebhookSecretHash, &i.WebhookSecretNextHash); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listIssueAliasRefs = `-- name: ListIssueAliasRefs :many
+SELECT a.issue_id, t.key AS team_key, a.number
+FROM issue_aliases a
+JOIN teams t ON t.org_id = a.org_id AND t.id = a.team_id
+WHERE a.org_id = $1 AND a.issue_id = ANY($2::uuid[])
+`
+
+type ListIssueAliasRefsParams struct {
+	OrgID    uuid.UUID
+	IssueIds []uuid.UUID
+}
+
+type ListIssueAliasRefsRow struct {
+	IssueID uuid.UUID
+	TeamKey string
+	Number  int32
+}
+
+// The old identifiers of issues that moved to another team (LAUN-256,
+// decisions-T93 #25): a close names an issue by one of them.
+// scope: system
+func (q *Queries) ListIssueAliasRefs(ctx context.Context, arg ListIssueAliasRefsParams) ([]ListIssueAliasRefsRow, error) {
+	rows, err := q.db.Query(ctx, listIssueAliasRefs, arg.OrgID, arg.IssueIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListIssueAliasRefsRow{}
+	for rows.Next() {
+		var i ListIssueAliasRefsRow
+		if err := rows.Scan(&i.IssueID, &i.TeamKey, &i.Number); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -494,7 +600,8 @@ func (q *Queries) ListMRLinkTeamsByHeadSHA(ctx context.Context, arg ListMRLinkTe
 }
 
 const lockMRLink = `-- name: LockMRLink :one
-SELECT id, state, url, title, source_branch, draft, head_sha, review, checks, author, repo_path, provider_updated_at
+SELECT id, state, url, title, source_branch, draft, head_sha, review, checks, author, repo_path, provider_updated_at,
+       requested_reviewers
 FROM mr_links
 WHERE org_id = $1 AND issue_id = $2 AND integration_id = $3 AND repo_key = $4 AND number = $5
 FOR UPDATE
@@ -509,18 +616,19 @@ type LockMRLinkParams struct {
 }
 
 type LockMRLinkRow struct {
-	ID                uuid.UUID
-	State             string
-	Url               string
-	Title             string
-	SourceBranch      string
-	Draft             bool
-	HeadSha           string
-	Review            string
-	Checks            string
-	Author            string
-	RepoPath          string
-	ProviderUpdatedAt *time.Time
+	ID                 uuid.UUID
+	State              string
+	Url                string
+	Title              string
+	SourceBranch       string
+	Draft              bool
+	HeadSha            string
+	Review             string
+	Checks             string
+	Author             string
+	RepoPath           string
+	ProviderUpdatedAt  *time.Time
+	RequestedReviewers []string
 }
 
 // The link row of one issue and one MR, locked. The webhook decides what an
@@ -550,6 +658,7 @@ func (q *Queries) LockMRLink(ctx context.Context, arg LockMRLinkParams) (LockMRL
 		&i.Author,
 		&i.RepoPath,
 		&i.ProviderUpdatedAt,
+		&i.RequestedReviewers,
 	)
 	return i, err
 }
@@ -737,7 +846,7 @@ func (q *Queries) LockMRLinksByHeadSHA(ctx context.Context, arg LockMRLinksByHea
 
 const lockMRLinksByMR = `-- name: LockMRLinksByMR :many
 SELECT l.id, l.issue_id, l.state, l.url, l.title, l.source_branch, l.draft, l.head_sha, l.review, l.checks,
-       l.author, l.repo_path, l.provider_updated_at,
+       l.author, l.repo_path, l.provider_updated_at, l.requested_reviewers,
        i.number AS issue_number, i.team_id, i.assignee_id, t.key AS team_key
 FROM mr_links l
 JOIN issues i ON i.org_id = l.org_id AND i.id = l.issue_id
@@ -757,23 +866,24 @@ type LockMRLinksByMRParams struct {
 }
 
 type LockMRLinksByMRRow struct {
-	ID                uuid.UUID
-	IssueID           uuid.UUID
-	State             string
-	Url               string
-	Title             string
-	SourceBranch      string
-	Draft             bool
-	HeadSha           string
-	Review            string
-	Checks            string
-	Author            string
-	RepoPath          string
-	ProviderUpdatedAt *time.Time
-	IssueNumber       int32
-	TeamID            uuid.UUID
-	AssigneeID        *uuid.UUID
-	TeamKey           string
+	ID                 uuid.UUID
+	IssueID            uuid.UUID
+	State              string
+	Url                string
+	Title              string
+	SourceBranch       string
+	Draft              bool
+	HeadSha            string
+	Review             string
+	Checks             string
+	Author             string
+	RepoPath           string
+	ProviderUpdatedAt  *time.Time
+	RequestedReviewers []string
+	IssueNumber        int32
+	TeamID             uuid.UUID
+	AssigneeID         *uuid.UUID
+	TeamKey            string
 }
 
 // Every link of one MR, locked, with the issue it belongs to. Close, refresh
@@ -808,6 +918,7 @@ func (q *Queries) LockMRLinksByMR(ctx context.Context, arg LockMRLinksByMRParams
 			&i.Author,
 			&i.RepoPath,
 			&i.ProviderUpdatedAt,
+			&i.RequestedReviewers,
 			&i.IssueNumber,
 			&i.TeamID,
 			&i.AssigneeID,

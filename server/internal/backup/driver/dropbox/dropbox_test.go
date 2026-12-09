@@ -1135,10 +1135,13 @@ func TestStall(t *testing.T) {
 	f := newFake()
 	e := setup(t, f)
 	r := e.open(t, nil)
+	// The token fetch must never stall on a loaded machine: give it a generous watch, and
+	// lower the watch only for the upload that has to stall (LAUN-340).
+	stallAfter = 5 * time.Minute
 	if _, err := r.List(context.Background(), "launchpad-"); err != nil { // token first
 		t.Fatal(err)
 	}
-	stallAfter = 150 * time.Millisecond
+	stallAfter = 500 * time.Millisecond
 	f.fault = func(ep string, _ int, w http.ResponseWriter, req *http.Request) bool {
 		if ep == "/2/files/upload" {
 			_, _ = io.Copy(io.Discard, req.Body)
@@ -1151,10 +1154,16 @@ func TestStall(t *testing.T) {
 	if code(err) != driver.Stalled {
 		t.Fatalf("stalled upload: %v", err)
 	}
-	if f.count("/2/files/upload") != transientTries {
-		t.Errorf("a stall is transient: %d tries", f.count("/2/files/upload"))
+	// Count the tries on the client side: every resend of a transient failure waits once (the
+	// fake sleep records it). The server count can be lower on a loaded machine, because a
+	// try can stall before its request reaches the handler (LAUN-340). The List above sent
+	// no wait.
+	if tries := len(e.waits) + 1; tries != transientTries {
+		t.Errorf("a stall is transient: %d tries (waits %v)", tries, e.waits)
 	}
-	_ = e
+	if n := f.count("/2/files/upload"); n < 1 || n > transientTries {
+		t.Errorf("upload requests that reached the server: %d", n)
+	}
 }
 
 func TestConnectionResetAndContext(t *testing.T) {

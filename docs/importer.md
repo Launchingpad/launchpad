@@ -5,6 +5,7 @@ judgment call: `docs/internal/decisions-T4.md` and `docs/internal/decisions-T4b.
 files and the Linear team / cycle ids. **The web app is the main way now**
 (Settings, Import from Linear; runbook `docs/deploy.md`, "Web Linear import"). The command line below stays for an offline export and as a
 fallback; both run the same `internal/importer`.
+To import a CSV or Jira export file instead, see [`import-file.md`](import-file.md).
 
 - **The Linear key is `LINEAR_API_KEY` in the environment, nothing else** (for
   this command line; the web path takes the key once in the body of the export

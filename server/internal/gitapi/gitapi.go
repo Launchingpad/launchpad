@@ -54,6 +54,9 @@ type Error struct {
 	Code   Code
 	Status int // 0 when there was no response
 	cause  error
+	// redirect is the Location of a 3xx, kept only when the call asked to
+	// follow same-origin redirects (CallOptions); never printed.
+	redirect string
 }
 
 func (e *Error) Error() string {
@@ -115,4 +118,12 @@ func APIRoot(provider, baseURL string) (string, error) {
 		return base + "/rest/api/1.0", nil
 	}
 	return "", fmt.Errorf("gitapi: unknown provider %q", provider)
+}
+
+// IsTooBig reports an answer that went over the call's MaxBody: provider_error
+// with a 2xx status (the host answered; we refused to read it all). A diff read
+// turns it into a truncated result instead of a failure.
+func IsTooBig(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == CodeError && e.Status >= 200 && e.Status < 300
 }

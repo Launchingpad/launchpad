@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,9 +29,20 @@ type Service struct {
 	pool *pgxpool.Pool
 	q    *dbq.Queries
 	now  func() time.Time
+	// graphRefreshed holds, per project id, when a read last refreshed its graph rows (LAUN-306).
+	graphRefreshed sync.Map
 	// maxCycles is the cycle job's catch-up cap per team and run (0: the
 	// default).
 	maxCycles int
+	// maxAutomation is the team automation's cap per team, kind and run (0:
+	// the default; LAUN-257).
+	maxAutomation int
+	// maxRecurring is the recurring-issue job cap per run (0: the default; LAUN-263).
+	maxRecurring int
+
+	// afterBulkInsert is a test hook: it runs inside the bulk-create transaction before item i (i > 0) is
+	// inserted; an error from it fails that item (decisions-T72 #3).
+	afterBulkInsert func(i int) error
 
 	// Attachments: the object store (nil: file routes are off)
 	// and the API origin download URLs are built on. Set before serving.
@@ -48,6 +60,9 @@ type Service struct {
 	gitDeliveryThrottle gitDeliveryThrottleState
 	// backfillTimeout bounds one backfill (0: gitapi.RouteTimeout); tests shorten it.
 	backfillTimeout time.Duration
+	// The short in-memory cache of change request diffs (LAUN-333). Source
+	// text: held in memory only, never stored.
+	diffs diffCache
 }
 
 // New returns a Service on pool.
@@ -87,6 +102,11 @@ func resolveIssueID(ctx context.Context, q *dbq.Queries, org *auth.Org, ref stri
 	all, ids := org.Access.Args()
 	if key, n, ok := ParseIdentifier(ref); ok {
 		id, err := q.ResolveIssueByNumber(ctx, dbq.ResolveIssueByNumberParams{OrgID: org.ID, Key: key, Number: n, AllTeams: all, TeamIds: ids})
+		if errors.Is(err, pgx.ErrNoRows) {
+			// LAUN-256 (decisions-T93 #13): the identifier the issue had before
+			// it moved to another team.
+			id, err = q.ResolveIssueAlias(ctx, dbq.ResolveIssueAliasParams{OrgID: org.ID, Key: key, Number: n, AllTeams: all, TeamIds: ids})
+		}
 		return id, notFound(err, "issue")
 	}
 	if id, err := uuid.Parse(ref); err == nil {
@@ -158,6 +178,26 @@ func resolveAssignee(ctx context.Context, q *dbq.Queries, orgID uuid.UUID, p *au
 	m, err := q.GetOrgMemberByUsername(ctx, dbq.GetOrgMemberByUsernameParams{OrgID: orgID, Username: strings.ToLower(ref)})
 	if err != nil {
 		return uuid.Nil, invalidRef(err, "assignee %q is not a member of this org", ref)
+	}
+	return m.ID, nil
+}
+
+// resolveDelegate: "me" is the caller; otherwise a username. The user must be
+// an active agent of this org that sees the issue's team (T20, T104 #2). Every
+// failure is the same 400 text, so a caller cannot tell a person, an unknown
+// name, another org's agent or an agent without the team from each other.
+func resolveDelegate(ctx context.Context, q *dbq.Queries, orgID, teamID uuid.UUID, p *auth.Principal, ref string) (uuid.UUID, error) {
+	name := strings.ToLower(strings.TrimSpace(ref))
+	if name == "me" {
+		name = strings.ToLower(p.Username)
+	}
+	const text = "delegate %q must be an agent of this org with access to the issue's team"
+	m, err := q.GetDelegateCandidate(ctx, dbq.GetDelegateCandidateParams{OrgID: orgID, TeamID: teamID, Username: name})
+	if err != nil {
+		return uuid.Nil, invalidRef(err, text, ref)
+	}
+	if !m.IsAgent || !m.SeesTeam {
+		return uuid.Nil, httpx.Invalid(text, ref)
 	}
 	return m.ID, nil
 }

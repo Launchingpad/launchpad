@@ -66,6 +66,7 @@ type PushResult struct {
 	Skipped   int
 	Retried   int
 	Dead      int
+	Held      int // pushes deferred to the end of the person's quiet hours (LAUN-295)
 	Invalid   int // devices deleted because the relay said the token is invalid
 	Pruned    int
 	PrunedDev int // devices deleted by the 90-day retention
@@ -87,12 +88,12 @@ func (s *PushSender) Run(ctx context.Context, interval time.Duration) {
 		if err != nil {
 			s.log.ErrorContext(ctx, "push sender failed; retrying on the next tick", "err", err)
 		}
-		attrs := []any{"sent", res.Sent, "skipped", res.Skipped, "retry", res.Retried, "dead", res.Dead,
+		attrs := []any{"sent", res.Sent, "skipped", res.Skipped, "held", res.Held, "retry", res.Retried, "dead", res.Dead,
 			"invalid", res.Invalid, "expired", res.Expired, "recovered", res.Recovered}
 		switch {
 		case res.Retried+res.Dead > 0:
 			s.log.WarnContext(ctx, "push sender: some pushes failed", attrs...)
-		case res.Sent+res.Skipped+res.Expired+res.Recovered+res.Invalid > 0:
+		case res.Sent+res.Skipped+res.Expired+res.Recovered+res.Invalid+res.Held > 0:
 			s.log.InfoContext(ctx, "push sender", attrs...)
 		}
 	}
@@ -231,6 +232,16 @@ func (s *PushSender) sendRow(ctx context.Context, r dbq.ListDuePushOutboxRow, re
 	}
 	if info.Inbox && (info.ReadAt != nil || info.ArchivedAt != nil) {
 		return skip("read") // the person already saw it
+	}
+	// Quiet hours (T97 #21): hold the wake until the window ends. No attempt counts.
+	sched, err := loadSchedule(ctx, s.q, r.OrgID, info.UserID)
+	if err != nil {
+		return err
+	}
+	if end, quiet := sched.InQuiet(now); quiet {
+		n, err := s.q.DeferPushOutbox(rctx, dbq.DeferPushOutboxParams{OrgID: r.OrgID, ID: r.ID, Until: end})
+		res.Held += int(n)
+		return err
 	}
 	var relayURL, secret, token string
 	if s.keys != nil {

@@ -1,14 +1,26 @@
+import { parseFilterJson, ruleCount, encodedLength, MAX_URL_BYTES, type FilterNode } from './advancedFilter';
+
 export type SortKey = 'updated' | 'created' | 'priority' | 'manual';
 export type ViewKey = 'list' | 'board';
 /** LAUN-171: what the board's columns are made of. Not a filter: it is part of the view, like the sort. */
-export type GroupKey = 'state' | 'assignee' | 'priority' | 'label' | 'project';
-export const GROUP_KEYS: readonly GroupKey[] = ['state', 'assignee', 'priority', 'label', 'project'];
+export type GroupKey = 'state' | 'assignee' | 'delegate' | 'priority' | 'label' | 'project' | 'milestone';
+export const GROUP_KEYS: readonly GroupKey[] = [
+  'state',
+  'assignee',
+  'delegate',
+  'priority',
+  'label',
+  'project',
+  'milestone',
+];
 export const GROUP_NAMES: Record<GroupKey, string> = {
   state: 'Status',
   assignee: 'Assignee',
+  delegate: 'Delegate',
   priority: 'Priority',
   label: 'Label',
   project: 'Project',
+  milestone: 'Milestone',
 };
 
 export interface IssueFilters {
@@ -17,11 +29,17 @@ export interface IssueFilters {
   product?: string;
   state: string[];
   assignee?: string;
+  /** LAUN-265: an agent username, `me` or `none`: the issues delegated to it. */
+  delegate?: string;
   /** A project id, or `none` for the issues in no project (LAUN-179). One value, like assignee. */
   project?: string;
+  /** LAUN-279: a milestone id, or `none` for the issues in no milestone. Offered on the project page only. */
+  milestone?: string;
   label: string[];
   priority?: number;
   q: string;
+  /** LAUN-288: the advanced filter (groups, is not, either of, dates, relations). In the URL as `f` (JSON). */
+  adv?: FilterNode;
   sort: SortKey;
   view: ViewKey;
   /** LAUN-171: the board's column source. Default `state`. */
@@ -58,10 +76,13 @@ export function parseFilters(sp: URLSearchParams): IssueFilters {
     product: sp.get('product') || undefined,
     state: list(sp.get('state')),
     assignee: sp.get('assignee') || undefined,
+    delegate: sp.get('delegate') || undefined,
     project: sp.get('project') || undefined,
+    milestone: sp.get('milestone') || undefined,
     label: list(sp.get('label')),
     priority: pr !== undefined && Number.isInteger(pr) && pr >= 0 && pr <= 4 ? pr : undefined,
     q: sp.get('q') ?? '',
+    adv: parseFilterJson(sp.get('f')),
     sort:
       sort === 'created' || sort === 'priority' || sort === 'manual' || sort === 'updated'
         ? sort
@@ -77,10 +98,14 @@ export function writeFilters(f: IssueFilters): URLSearchParams {
   if (f.product) sp.set('product', f.product);
   if (f.state.length) sp.set('state', f.state.join(','));
   if (f.assignee) sp.set('assignee', f.assignee);
+  if (f.delegate) sp.set('delegate', f.delegate);
   if (f.project) sp.set('project', f.project);
+  if (f.milestone) sp.set('milestone', f.milestone);
   if (f.label.length) sp.set('label', f.label.join(','));
   if (f.priority !== undefined) sp.set('priority', String(f.priority));
   if (f.q) sp.set('q', f.q);
+  // A longer filter stays out of the link (nginx refuses a long request line); the builder does not offer one.
+  if (f.adv && encodedLength(f.adv) <= MAX_URL_BYTES) sp.set('f', JSON.stringify(f.adv));
   if (f.sort !== defaultSort(f.view)) sp.set('sort', f.sort);
   if (f.view !== 'list') sp.set('view', f.view);
   if (f.group !== 'state') sp.set('group', f.group);
@@ -94,6 +119,7 @@ export interface IssueApiQuery {
   product?: string;
   state?: string;
   assignee?: string;
+  delegate?: string;
   label?: string;
   priority?: number;
   query?: string;
@@ -104,6 +130,18 @@ export interface IssueApiQuery {
   cycle?: string;
   /** A project id (LAUN-119): the project page's issues. */
   project?: string;
+  /** A milestone id or `none` (LAUN-279). */
+  milestone?: string;
+  /** LAUN-292: `me` (or a username). */
+  createdBy?: string;
+  /** LAUN-292: `me`. */
+  subscriber?: 'me';
+  /** LAUN-292: `me`. */
+  involved?: 'me';
+  /** LAUN-292: true: an open blocker; false: none. */
+  blocked?: boolean;
+  /** LAUN-288: the advanced filter as JSON text; it narrows the other parameters (AND). */
+  filter?: string;
 }
 
 export function toApiQuery(f: IssueFilters, extra: Partial<IssueApiQuery> = {}): IssueApiQuery {
@@ -112,10 +150,13 @@ export function toApiQuery(f: IssueFilters, extra: Partial<IssueApiQuery> = {}):
   if (f.product) q.product = f.product;
   if (f.state.length) q.state = f.state.join(',');
   if (f.assignee) q.assignee = f.assignee;
+  if (f.delegate) q.delegate = f.delegate;
   if (f.project) q.project = f.project;
+  if (f.milestone) q.milestone = f.milestone;
   if (f.label.length) q.label = f.label.join(',');
   if (f.priority !== undefined) q.priority = f.priority;
   if (f.q.trim()) q.query = f.q.trim();
+  if (f.adv) q.filter = JSON.stringify(f.adv);
   // LAUN-110: the board follows the sort like the list does. Only "manual" lets a card be dragged.
   // (`priority` is sorted in the page, the server has no such order: it sends the newest first.)
   q.orderBy = f.sort === 'manual' ? 'manual' : f.sort === 'created' ? 'createdAt' : 'updatedAt';
@@ -127,10 +168,13 @@ export function activeFilterCount(f: IssueFilters): number {
     (f.product ? 1 : 0) +
     (f.state.length ? 1 : 0) +
     (f.assignee ? 1 : 0) +
+    (f.delegate ? 1 : 0) +
     (f.project ? 1 : 0) +
+    (f.milestone ? 1 : 0) +
     (f.label.length ? 1 : 0) +
     (f.priority !== undefined ? 1 : 0) +
-    (f.q ? 1 : 0)
+    (f.q ? 1 : 0) +
+    (f.adv ? 1 : 0)
   );
 }
 
@@ -140,3 +184,6 @@ export const presets: { id: string; label: string; search: string }[] = [
   { id: 'backlog', label: 'Backlog', search: 'state=Backlog,Todo' },
   { id: 'urgent', label: 'Urgent', search: 'priority=1' },
 ];
+
+/** How many rules the advanced filter holds (the button's count). */
+export const advancedRuleCount = (f: IssueFilters): number => ruleCount(f.adv);

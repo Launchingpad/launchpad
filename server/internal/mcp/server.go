@@ -380,6 +380,11 @@ func (s *Server) instructions() string {
 	if s.tools.profile == ProfileReviewer {
 		return "Launchpad, the issue tracker, read-only reviewer profile: get_issue, list_comments and get_document only."
 	}
+	if s.tools.profile == ProfileReadOnly {
+		return "Launchpad, the issue tracker, read-only profile: the read tools only. Nothing can be created or changed. " +
+			"List tools return {items, nextCursor}; pass nextCursor back as cursor. " +
+			"The org's admins may have written working guidance for agents: call get_guidance at the start of work."
+	}
 	return "Launchpad, the issue tracker. Tool names and arguments follow Linear's MCP server. " +
 		"List tools return {items, nextCursor}; pass nextCursor back as cursor. " +
 		"File attachments: prepare_attachment_upload, PUT the file yourself, then create_attachment_from_upload. " +

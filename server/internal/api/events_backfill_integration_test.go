@@ -78,6 +78,13 @@ func TestEventsBackfill_RoundTrip(t *testing.T) {
 		events.RelationCreated:      "the edge to the deleted issue 'hidden two' went with it; one side's team is unknown",
 		events.ProductUpdated:       "product three was deleted after its archive: its teams now are unknown",
 		events.AgentGuidanceUpdated: "a team guidance event names a team key, not an id",
+		// LAUN-271: initiatives are newer than the scope column, so no legacy initiative row exists and the job has
+		// no rule for them (decisions-T99 #15). A row the fixture made keeps the scope Emit gave it; a row the
+		// job meets would stay legacy, which is the safe side (org admins and all-teams members only).
+		events.InitiativeCreated: "no backfill rule: initiative events never existed before scoping",
+		events.InitiativeUpdated: "no backfill rule: initiative events never existed before scoping",
+		// LAUN-272: as the initiative events above.
+		events.InitiativeUpdateCreated: "no backfill rule: initiative update events never existed before scoping",
 	}
 	var gotKinds []string
 	for k := range legacyKinds {

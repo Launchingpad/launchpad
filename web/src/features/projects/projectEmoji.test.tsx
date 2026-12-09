@@ -36,6 +36,7 @@ const proj = (over: Partial<Project> = {}): Project =>
     avatarUrl: null,
     emoji: null,
     issueCounts: { total: 0, scope: 0, done: 0, started: 0, canceled: 0 },
+    dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
     ...over,
   });
 
@@ -47,6 +48,7 @@ function server(start: Project, extra: Record<string, Handler> = {}) {
       'GET /api/v1/orgs/:org/projects/:project': () => ({ json: cur.v }),
       'GET /api/v1/orgs/:org/milestones': () => ({ json: page([]) }),
       'GET /api/v1/orgs/:org/projects/:project/updates': () => ({ json: page([]) }),
+      'GET /api/v1/orgs/:org/projects/:project/resources': () => ({ json: page([]) }),
       'GET /api/v1/orgs/:org/issues': () => ({ json: page([]) }),
       'PATCH /api/v1/orgs/:org/projects/:project': (r) => {
         const body = r.body as { emoji?: string | null };

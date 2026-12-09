@@ -360,3 +360,108 @@ func TestViews_GroupBy(t *testing.T) {
 		t.Fatal("the database accepted group_by = cycle")
 	}
 }
+
+// LAUN-365: the display options ride with the remembered place (decisions-T130).
+func TestViews_Display(t *testing.T) {
+	e := newEnv(t)
+	base := time.Now().UnixMilli() - 100000
+	put := func(at int64, display any) (notify.ViewPreference, int) {
+		e.t.Helper()
+		body := map[string]any{"view": "list", "sort": "updated", "at": at}
+		if display != nil {
+			body["display"] = display
+		}
+		r := e.do("PUT", vwPath+"/team:orb", e.chen, body)
+		var v notify.ViewPreference
+		if r.status == 200 {
+			r.json(e.t, &v)
+		}
+		return v, r.status
+	}
+	// Absent on a new place: never synced (null), not the defaults.
+	if v, st := put(base, nil); st != 200 || v.Display != nil {
+		t.Fatalf("absent: %d %+v", st, v.Display)
+	}
+	// An explicit {} is a real write of the defaults.
+	if v, st := put(base+1, map[string]any{}); st != 200 || v.Display == nil || !v.Display.IsDefault() {
+		t.Fatalf("empty object: %d %+v", st, v.Display)
+	}
+	base++
+	// Every value stores and reads back; an empty property list is a choice, null is the default.
+	v, st := put(base+1, map[string]any{
+		"order": "dueDate", "reverse": true, "group": "cycle", "hideSubIssues": true, "completedDays": 30,
+		"rowProps": []string{"id", "milestone"}[:1], "cardProps": []string{},
+	})
+	if st != 200 || v.Display.Order != "dueDate" || !v.Display.Reverse || v.Display.Group != "cycle" || v.Display.CompletedDays != 30 ||
+		len(v.Display.RowProps) != 1 || v.Display.CardProps == nil || len(v.Display.CardProps) != 0 {
+		t.Fatalf("stored: %d %+v", st, v.Display)
+	}
+	got := e.views(e.chen)
+	if len(got) != 1 || got[0].Display == nil || got[0].Display.Group != "cycle" || got[0].Display.CardProps == nil {
+		t.Fatalf("list: %+v", got)
+	}
+	// An older write loses and keeps the stored display.
+	if v, _ := put(base, map[string]any{"group": "team"}); v.Display.Group != "cycle" {
+		t.Fatalf("older write changed display: %+v", v.Display)
+	}
+	// A newer write without display (an older client) keeps the stored display; {} resets it.
+	if v, _ := put(base+2, nil); v.Display == nil || v.Display.Group != "cycle" {
+		t.Fatalf("absent display changed the stored one: %+v", v.Display)
+	}
+	if v, _ := put(base+3, map[string]any{}); v.Display == nil || !v.Display.IsDefault() {
+		t.Fatalf("empty object did not reset: %+v", v.Display)
+	}
+	base++
+	// The server checks every key and value; nothing is stored on a refusal.
+	before := e.views(e.chen)[0].At
+	for name, d := range map[string]any{
+		"order":     map[string]any{"order": "priority"},
+		"group":     map[string]any{"group": "label"},
+		"days":      map[string]any{"completedDays": 5},
+		"prop":      map[string]any{"rowProps": []string{"nope"}},
+		"unknown":   map[string]any{"colour": "red"},
+		"not-obj":   []string{"a"},
+		"huge-prop": map[string]any{"rowProps": make([]string, 5000)},
+	} {
+		if _, st := put(base+50, d); st != 400 {
+			t.Fatalf("%s: status %d", name, st)
+		}
+	}
+	if got := e.views(e.chen); got[0].At != before {
+		t.Fatalf("a refused write changed the row: %+v", got[0])
+	}
+	// The column CHECK is the backstop.
+	if _, err := e.pool.Exec(context.Background(), `UPDATE user_view_preferences SET display = '[]'`); err == nil {
+		t.Fatal("the database accepted a display array")
+	}
+	// A row from before the migration reads as never synced (null), not as the defaults.
+	e.exec(`INSERT INTO user_view_preferences (org_id, user_id, place, view, sort, changed_at)
+	        SELECT org_id, user_id, 'old', 'list', 'updated', 5 FROM org_members LIMIT 1`)
+	for _, v := range e.views(e.chen) {
+		if v.Place == "old" && v.Display != nil {
+			t.Fatalf("old row display = %+v", v.Display)
+		}
+	}
+	// Own rows only: another person and another org see no display of chen.
+	if _, st := put(base+60, map[string]any{"group": "team"}); st != 200 {
+		t.Fatalf("put: %d", st)
+	}
+	pat := e.newHuman("pat", "pat@example.com", "member")
+	patTok, _ := e.newToken(pat.ID, tokenOpts{pin: &e.orgID})
+	if l := e.views(patTok); len(l) != 0 {
+		t.Fatalf("another person reads %+v", l)
+	}
+	chen := e.user("chen")
+	acmeID := e.newOrg("acme", "ACM")
+	e.addMember(acmeID, chen.ID, "member")
+	tok, _ := e.newToken(chen.ID, tokenOpts{})
+	var other notify.ViewPreferenceList
+	e.must(200, e.do("GET", "/api/v1/orgs/acme/me/views", tok, nil)).json(t, &other)
+	if len(other.Items) != 0 {
+		t.Fatalf("another org reads %+v", other.Items)
+	}
+	// No event.
+	if n := e.countRows(`SELECT count(*) FROM events WHERE type LIKE '%view%'`); n != 0 {
+		t.Fatalf("events %d", n)
+	}
+}

@@ -1,6 +1,6 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../api/types';
 import { callsTo, joinServer, page } from '../../test/join';
 import { projectOf, type MockRequest } from '../../test/mockApi';
@@ -32,6 +32,7 @@ const project = (over: Partial<Project> = {}): Project =>
     avatarUrl: null,
     emoji: null,
     issueCounts: { total: 0, scope: 0, done: 0, started: 0, canceled: 0 },
+    dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
     ...over,
   });
 
@@ -42,6 +43,9 @@ const upd = (id: string, health: string, body: string) => ({
   health,
   body,
   createdAt: '2026-10-30T10:00:00Z',
+  editedAt: null as string | null,
+  editedHealthChanged: false,
+  reactions: [],
 });
 
 function server(routes = {}, p: Project = project()) {
@@ -123,6 +127,165 @@ describe('Project updates', () => {
     renderApp(`/orbit/projects/${ID}`);
     await screen.findByText('No updates yet.');
     expect(screen.queryByRole('form', { name: 'Post an update' })).toBeNull();
+  });
+});
+
+// LAUN-280: edit, delete, copy.
+describe('Project update edit, delete and copy', () => {
+  it('lets the author edit, sending only what changed, and shows the edited mark', async () => {
+    let u = upd('a', 'on_track', 'old words');
+    const api = server({
+      'GET /api/v1/orgs/:org/projects/:project/updates': () => ({ json: page([u]) }),
+      'PATCH /api/v1/orgs/:org/projects/:project/updates/:update': (r: MockRequest) => {
+        u = { ...u, ...(r.body as object), editedAt: '2026-10-31T10:00:00Z' };
+        return { json: u };
+      },
+    });
+    renderApp(`/orbit/projects/${ID}`);
+    await userEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    const form = screen.getByRole('form', { name: 'Edit update' });
+    const box = within(form).getByLabelText('Update text');
+    await userEvent.clear(box);
+    await userEvent.type(box, 'new words');
+    await userEvent.click(within(form).getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText('new words')).toBeInTheDocument();
+    expect(await screen.findByText(/edited/, { selector: 'time' })).toBeInTheDocument();
+    const patches = callsTo(api, 'PATCH', '/updates/a');
+    expect(patches).toHaveLength(1);
+    expect(patches[0]!.body).toEqual({ body: 'new words' });
+  });
+
+  it('asks before deleting and then deletes', async () => {
+    let list = [upd('a', 'on_track', 'bye')];
+    const api = server({
+      'GET /api/v1/orgs/:org/projects/:project/updates': () => ({ json: page(list) }),
+      'DELETE /api/v1/orgs/:org/projects/:project/updates/:update': () => {
+        list = [];
+        return { status: 204 };
+      },
+    });
+    renderApp(`/orbit/projects/${ID}`);
+    await userEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    const dlg = screen.getByRole('alertdialog', { name: 'Confirm delete' });
+    expect(callsTo(api, 'DELETE', '/updates/a')).toHaveLength(0);
+    await userEvent.click(within(dlg).getByRole('button', { name: 'Delete' }));
+    expect(await screen.findByText('No updates yet.')).toBeInTheDocument();
+    expect(callsTo(api, 'DELETE', '/updates/a')).toHaveLength(1);
+  });
+
+  it('shows no Edit button for another author', async () => {
+    const other = { ...upd('a', 'on_track', 'theirs'), author: { id: 'u2', username: 'ann', name: 'Ann' } };
+    server({ 'GET /api/v1/orgs/:org/projects/:project/updates': () => ({ json: page([other]) }) });
+    renderApp(`/orbit/projects/${ID}`);
+    await screen.findByText('theirs');
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+    // the admin of the org may delete it
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+  });
+
+  it('copies the update as Markdown and the link', async () => {
+    const write = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: write }, configurable: true });
+    server({
+      'GET /api/v1/orgs/:org/projects/:project/updates': () => ({
+        json: page([upd('a', 'at_risk', 'Slipping')]),
+      }),
+    });
+    renderApp(`/orbit/projects/${ID}`);
+    await userEvent.click(await screen.findByRole('button', { name: 'Copy as Markdown' }));
+    const d = new Date('2026-10-30T10:00:00Z');
+    const local = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    expect(write).toHaveBeenLastCalledWith(`### Alpha launch: At risk\n\n_Chen, ${local}_\n\nSlipping\n`);
+    await userEvent.click(screen.getByRole('button', { name: 'Copy link' }));
+    expect(write.mock.lastCall?.[0]).toMatch(/\/orbit\/projects\/.+#update-a$/);
+  });
+});
+
+describe('Project update links, marks and focus (LAUN-280)', () => {
+  const one = (over = {}) => ({
+    'GET /api/v1/orgs/:org/projects/:project/updates': () => ({
+      json: page([upd('b', 'on_track', 'other'), { ...upd('a', 'on_track', 'target words'), ...over }]),
+    }),
+  });
+
+  it('scrolls to, focuses and marks the update named by the address hash once the list has loaded', async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    server(one());
+    renderApp(`/orbit/projects/${ID}#update-a`);
+    const li = await waitFor(() => {
+      const el = document.getElementById('update-a');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    await waitFor(() => expect(scroll).toHaveBeenCalledTimes(1));
+    expect(li).toHaveFocus();
+    expect(li.className).toMatch(/updateTarget/);
+  });
+
+  it('ignores a hash that names no loaded update', async () => {
+    const scroll = vi.fn();
+    Element.prototype.scrollIntoView = scroll;
+    server(one());
+    renderApp(`/orbit/projects/${ID}#update-zzz`);
+    await screen.findByText('target words');
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
+  it('shows when it was edited and that the health changed', async () => {
+    server(one({ editedAt: '2026-10-31T10:00:00Z', editedHealthChanged: true }));
+    renderApp(`/orbit/projects/${ID}`);
+    const mark = await screen.findByText(/edited/, { selector: 'time' });
+    expect(mark).toHaveAttribute('title');
+    expect(mark.parentElement).toHaveTextContent(/health changed/);
+  });
+
+  it('puts the focus on Keep when the confirm opens, closes it with Escape, and returns to Delete', async () => {
+    server(one());
+    renderApp(`/orbit/projects/${ID}`);
+    const dels = await screen.findAllByRole('button', { name: 'Delete' });
+    await userEvent.click(dels[1]!);
+    const dlg = screen.getByRole('alertdialog', { name: 'Confirm delete' });
+    expect(within(dlg).getByText(/This cannot be undone/)).toBeInTheDocument();
+    expect(within(dlg).getByRole('button', { name: 'Keep' })).toHaveFocus();
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Delete' })[1]).toHaveFocus();
+  });
+
+  it('labels the edit form and returns the focus to Edit after Cancel', async () => {
+    server(one());
+    renderApp(`/orbit/projects/${ID}`);
+    const edits = await screen.findAllByRole('button', { name: 'Edit' });
+    await userEvent.click(edits[0]!);
+    const form = screen.getByRole('form', { name: 'Edit update' });
+    expect(within(form).getByText('Editing this update')).toBeInTheDocument();
+    await userEvent.click(within(form).getByRole('button', { name: 'Cancel' }));
+    expect(screen.getAllByRole('button', { name: 'Edit' })[0]).toHaveFocus();
+  });
+
+  it('moves the focus to the next update after a delete', async () => {
+    let list = [upd('b', 'on_track', 'first'), upd('a', 'on_track', 'second')];
+    server({
+      'GET /api/v1/orgs/:org/projects/:project/updates': () => ({ json: page(list) }),
+      'DELETE /api/v1/orgs/:org/projects/:project/updates/:update': () => {
+        list = list.slice(1);
+        return { status: 204 };
+      },
+    });
+    renderApp(`/orbit/projects/${ID}`);
+    const dels = await screen.findAllByRole('button', { name: 'Delete' });
+    await userEvent.click(dels[0]!);
+    await userEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(document.getElementById('update-a')).toHaveFocus());
+  });
+
+  it('on an archived project hides Edit but lets an admin delete', async () => {
+    server(one(), project({ archivedAt: '2026-10-02T00:00:00Z' }));
+    renderApp(`/orbit/projects/${ID}`);
+    await screen.findByText('target words');
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+    expect(screen.getAllByRole('button', { name: 'Delete' }).length).toBeGreaterThan(0);
   });
 });
 

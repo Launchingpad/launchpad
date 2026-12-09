@@ -1,4 +1,13 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { createPortal } from 'react-dom';
 import styles from '../styles/ui.module.css';
 
@@ -17,10 +26,24 @@ export const useToast = () => useContext(Ctx);
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
   const next = useRef(1);
+  // LAUN-427: keep the removal timers so an unmount clears them (a timer that outlives the test environment
+  // threw "window is not defined" after teardown).
+  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
+  useEffect(() => {
+    const pending = timers.current;
+    return () => {
+      for (const t of pending) clearTimeout(t);
+      pending.clear();
+    };
+  }, []);
   const show = useCallback<ToastApi['show']>((text, opts = {}) => {
     const id = next.current++;
     setItems((x) => [...x.slice(-3), { id, text, kind: opts.kind ?? 'info', action: opts.action }]);
-    setTimeout(() => setItems((x) => x.filter((i) => i.id !== id)), opts.ms ?? 5000);
+    const t = setTimeout(() => {
+      timers.current.delete(t);
+      setItems((x) => x.filter((i) => i.id !== id));
+    }, opts.ms ?? 5000);
+    timers.current.add(t);
   }, []);
   const api = useMemo(() => ({ show }), [show]);
   return (

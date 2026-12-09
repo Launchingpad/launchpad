@@ -66,6 +66,9 @@ func moveKeys(cfg config.Config) (move.Keys, error) {
 		if k.Slack, err = platform.NewSlackKeyring(cfg.SettingsKey); err != nil {
 			return k, err
 		}
+		if k.Webhook, err = platform.NewWebhookKeyring(cfg.SettingsKey); err != nil {
+			return k, err
+		}
 	}
 	if len(cfg.BackupKey) > 0 {
 		if k.Backup, err = platform.NewBackupKeyring(cfg.BackupKey); err != nil {

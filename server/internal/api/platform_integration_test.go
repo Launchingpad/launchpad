@@ -804,3 +804,20 @@ func TestPlatformSettings_CommitOrderWins(t *testing.T) {
 		t.Fatalf("this server does not match the stored row (provider %s): ready %v", final.MailProvider, pe.sw.Ready())
 	}
 }
+
+// LAUN-373: platform_settings.updated is written in the save's transaction;
+// a table that refuses rows stops the save.
+func TestPlatformSettings_AuditRowFailureRollsBack(t *testing.T) {
+	pe := newPlatEnv(t, platOpts{})
+	pe.must(200, pe.put(pe.admin, platBody("signupMode", "approval")))
+	if n := pe.countRows(`SELECT count(*) FROM audit_log WHERE action = 'platform_settings.updated'`); n != 1 {
+		t.Fatalf("rows %d, want 1", n)
+	}
+	if _, err := pe.pool.Exec(context.Background(), `ALTER TABLE audit_log ADD CONSTRAINT audit_refuse CHECK (action = 'x.y') NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	pe.must(500, pe.put(pe.admin, platBody("signupMode", "closed")))
+	if got := pe.settings(pe.admin).SignupMode; got != "approval" {
+		t.Errorf("the save went through without its audit row: %q", got)
+	}
+}

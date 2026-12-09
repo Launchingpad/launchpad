@@ -53,8 +53,12 @@ type Principal struct {
 	IsPlatformAdmin bool
 	TokenID         uuid.UUID
 	TokenKind       string
-	Scopes          []Scope
-	PinnedOrgID     *uuid.UUID
+	// TeamLimited: the token lists teams (token_teams, LAUN-300, T67). It
+	// can only narrow: the org middleware intersects the list with the
+	// owner's access. Never set for a session or native token.
+	TeamLimited bool
+	Scopes      []Scope
+	PinnedOrgID *uuid.UUID
 	// ExpiresAt is the token's own expiry (nil: none). A token minted by
 	// this caller may not outlive it.
 	ExpiresAt *time.Time
@@ -110,6 +114,26 @@ func NewTeamAccess(role, flag string, ids []uuid.UUID) TeamAccess {
 	slices.SortFunc(out, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
 	return TeamAccess{IDs: out}
 }
+
+// Narrow intersects the access with the teams of a team-limited token
+// (LAUN-300, T67). The result is never wider than a: an All access becomes
+// the token's list, a list keeps only the ids in both. ids need not be
+// sorted. An empty result is a caller who sees no team.
+func (a TeamAccess) Narrow(ids []uuid.UUID) TeamAccess {
+	out := make([]uuid.UUID, 0, len(ids))
+	for _, id := range ids {
+		if a.Can(id) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	slices.SortFunc(out, func(x, y uuid.UUID) int { return bytes.Compare(x[:], y[:]) })
+	return TeamAccess{IDs: out}
+}
+
+// LimitedRole is the org role a team-limited token acts with: always
+// "member". The token cannot hold the admin scope, and admin-only reads
+// (the admin events, member emails and team access) are left out of its view.
+const LimitedRole = "member"
 
 // Can reports whether the team is visible.
 func (a TeamAccess) Can(teamID uuid.UUID) bool {

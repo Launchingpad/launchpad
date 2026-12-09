@@ -224,3 +224,59 @@ judgment calls say so. Change any of them with a new record.
     OpenAPI file, `[data-preview='linear']` and the code. It still sets no
     `data-look`. No migration. In this record and in the code comments,
     "Linear" means that theme.
+
+## Follow-ups (LAUN-242)
+
+- **Sign-out and writes in flight.** `resetThemeWrites()` no longer zeroes the write counter: `seq` keeps rising and
+  a `floor` marks the last reset. The answer to a write at or below the floor is ignored, so a PUT that lands after
+  sign-out cannot set `confirmed` to the previous person's theme.
+- **Second tab.** A `storage` event for the look also updates the `myPreferences` cache and `confirmed`
+  (`adoptOtherTabTheme`, called from `ThemeSync` through `onOtherTabLook`), so a failed save in this tab goes back
+  to what the other tab chose.
+- **Control border on every fill.** WCAG 1.4.11 asks 3:1 for the border that marks an input, and an input can sit on
+  any fill (the issue detail card, a hovered or selected row). The test now checks `--border-strong` against every
+  background token, and three values changed: Paper light `#8c8170` to `#847969`, Paper dark `#7d7262` to
+  `#897f70`, Terminal dark `#4f7a5a` to `#547e5f` (worst case now 3.10, 3.11 and 3.06). Linear is unchanged.
+- **The focus border moves with it.** Paper's `--field-focus-border` held the old `--border-strong` values; it now
+  holds the new ones and the same test checks it on every background. Terminal's already passed. Only a change of
+  the look key in another tab is adopted (a removed key is Linear, as `applyLook` removes it for Linear); a cleared
+  storage (key `null`) changes nothing in the cache.
+
+## More flourishes (LAUN-238)
+
+The project owner chose the recommended defaults (2026-11-19). The numbered list of the ticket did not map to the
+choice one to one, so the ticket's own wording was used. All choices below are the builder's.
+
+25. **Built.** Paper: outlined label pills (strong control border) and outlined avatars (ring, initials in the text
+    colour, same 22px box), and a `LAUNCHPAD` eyebrow over the title of the ISSUE LIST page only (class `listTitle`;
+    the product page, which shares `.h1`, has none). The eyebrow adds about 14px to the page head in Paper
+    (accepted). Terminal: `#label` plain text instead of pills (the pill element stays; border and padding go, a `#`
+    mark comes). **The label colour dot is hidden in Terminal: information is lost (the colour); a design choice
+    of the Terminal sheet (text only), the name and the `#` stay.** A `v` select arrow drawn with two gradients in
+    the text colour (the `to bottom left` layer, "\", sits left of the `to bottom right` layer, "/"); under
+    `forced-colors: active` the native arrow comes back. The `$ ` prompt before the issue list title (PARTLY: no
+    `~/acme/launchpad/issues` path, which needs the org and page name in the text). The sidebar head
+    `acme@launchpad:~` (org switcher only, class `orgName`: the org name lower-cased plus an `@launchpad:~` mark; the
+    user menu in the footer is untouched). The active list or board view button in inverse video (the rule out-weighs
+    the generic Terminal button background, also on hover; a test compares them). Lower-case UI words are OPT-IN
+    (class `lower` on buttons with fixed words, e.g. "Reset view"; field labels and the issue page section titles):
+    a button or menu trigger can hold user content (`Lead: Alice Smith`), so there is no rule on `.btn` itself
+    (a test refuses one). User content (names, titles, labels) is never lower-cased.
+    Every mark is generated content with empty alternative text. The rules sit between `LAUN-238 start` and `end`
+    markers in five CSS modules. `styles/themeFlourish.test.ts` checks that every selector there is gated on
+    `:root[data-look]`, that every mark has an alt-text twin, and, over each WHOLE file, that every selector that
+    names `data-look` starts with the gate. No colour token changed.
+26. **Deferred (follow-up ticket LAUN-356; the `@handle` part is built, see `decisions-T116-terminal-handles.md`).** The list column header row (PRI ID STATE ... needs a grid shared by
+    the rows, the optional drag handle and the custom columns of LAUN-233); `@handle` instead of avatars (the DOM
+    has the initials only, and the handle must reach the accessible name unchanged); `[online]` in the footer (no
+    status source in the web app); `> ` inside text fields (a field cannot hold generated content; needs a
+    wrapper per input, and a caret and autofill test); the `~/acme/launchpad/issues` path of the prompt title;
+    the `-- in progress (3) ----` group heads of the ticket list are ALREADY done in #11 (the ticket text listed
+    them again; nothing to do); the inverse tab beyond the view toggle (settings and detail have no tab strip);
+    lower case for headings and sidebar links (they hold user content).
+27. **Browsers.** `content: 'x' / ''` (alternative text) needs Chrome 77, Safari 17.4 or Firefox 128. An older
+    browser drops the second declaration and keeps the first, so it READS the mark aloud ("number sign", "dollar").
+    Real browser pass (fix round): Brave headless at 1280 px, Terminal and Paper, list, board and issue page, a
+    local stack. Seen: the `v` arrow points down; the active view button is inverted with its icon; the footer
+    user name is untouched; `reset view` is lower case; the view toggle fits the first toolbar row of the list
+    (the search box is 70px in Terminal for it); the board toolbar wraps in both themes (more controls, as before). Not tested: Safari, Firefox, a real screen reader, forced-colors mode.

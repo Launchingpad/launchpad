@@ -54,11 +54,19 @@ export function TeamAccessField({
   value,
   onChange,
   error,
+  legend = 'Team access',
+  hints = {
+    all: 'Sees every team, also teams made later.',
+    selected: 'Guest: sees only the teams ticked here. Its tokens see the same.',
+  },
 }: {
   idPrefix: string;
   value: TeamAccessValue;
   onChange: (v: TeamAccessValue) => void;
   error?: string;
+  /** The legend and the hint of each choice. The default words are for a member or an agent (T20). */
+  legend?: string;
+  hints?: { all: string; selected: string };
 }) {
   const teams = useTeams();
   const id = (s: string) => `${idPrefix}-${s}`;
@@ -68,7 +76,7 @@ export function TeamAccessField({
       id={id('teams')}
       aria-describedby={error ? id('teams-error') : id('teams-hint')}
     >
-      <legend>Team access</legend>
+      <legend>{legend}</legend>
       <label>
         <input
           type="radio"
@@ -120,9 +128,7 @@ export function TeamAccessField({
         </span>
       ) : (
         <span id={id('teams-hint')} className={styles.hint}>
-          {value.teamAccess === 'all'
-            ? 'Sees every team, also teams made later.'
-            : 'Sees only the teams ticked here. Its tokens see the same.'}
+          {value.teamAccess === 'all' ? hints.all : hints.selected}
         </span>
       )}
     </fieldset>

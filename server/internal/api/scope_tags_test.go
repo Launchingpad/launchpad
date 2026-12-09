@@ -75,7 +75,7 @@ var (
 	}
 	scopeTags = map[string]bool{"team": true, "project": true, "feed": true, "resolved": true, "own": true, "org": true,
 		"admin": true, "system": true, "pending": true, "none": true}
-	scopeHelpers = map[string]bool{"teamScope": true, "projectScope": true, "documentScope": true}
+	scopeHelpers = map[string]bool{"teamScope": true, "projectScope": true, "documentScope": true, "initiativeScope": true}
 )
 
 // sqlUnit is one sqlc query or one Go string literal.

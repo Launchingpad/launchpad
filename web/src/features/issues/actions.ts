@@ -9,6 +9,7 @@ import {
   patchIssueInCaches,
   touchIssueInCaches,
   useAllStates,
+  useMyPrefs,
   useUpdateIssue,
   type UpdateVars,
 } from '../../api/queries';
@@ -16,6 +17,7 @@ import { ApiError, errorMessage, isConflict, isStalePlacement } from '../../api/
 import type { Issue, Label, Member } from '../../api/types';
 import { priorityLabel } from '../../lib/priority';
 import { useToast } from '../../ui/Toast';
+import { useSession } from '../auth/session';
 
 type Placement = { placeAfter?: string; placeBefore?: string };
 
@@ -37,6 +39,17 @@ export function useIssueActions(onConflict?: (issue: Issue) => void, recorder?: 
   const toast = useToast();
   const org = useOrgSlug(); // actions only make sense inside an org route
   const qc = useQueryClient();
+  // LAUN-297 (decisions-T65 #7): "assign me when I start an unassigned issue". Applied here, in the web app, only
+  // for a move to a state of type `started`; the API and the MCP tools never do it.
+  const autoStart = useMyPrefs().autoAssignStart;
+  const me = useSession().data?.user;
+  const startAssign = (issue: Issue, st: { type: string } | undefined) =>
+    autoStart && me && !issue.assignee && st?.type === 'started'
+      ? {
+          patch: { assignee: me.username },
+          optimistic: { assignee: { id: me.id, username: me.username, name: me.name } },
+        }
+      : null;
 
   const run = useCallback(
     async (
@@ -79,13 +92,17 @@ export function useIssueActions(onConflict?: (issue: Issue) => void, recorder?: 
 
   return {
     run,
-    setState: (issue: Issue, stateName: string) => {
+    setState: (issue: Issue, stateName: string, opts?: { several?: boolean }) => {
       if (issue.state.name === stateName) return Promise.resolve(true);
       const st = states.find((s) => s.teamId === issue.team.id && s.name === stateName);
+      // A change of several selected issues never auto-assigns (like a group drop): the person did not pick one.
+      const auto = opts?.several ? null : startAssign(issue, st);
       return run(
         issue,
-        { state: stateName },
-        st ? { state: { id: st.id, name: st.name, type: st.type, color: st.color } } : undefined,
+        { state: stateName, ...auto?.patch },
+        st
+          ? { state: { id: st.id, name: st.name, type: st.type, color: st.color }, ...auto?.optimistic }
+          : undefined,
       );
     },
     /**
@@ -113,8 +130,10 @@ export function useIssueActions(onConflict?: (issue: Issue) => void, recorder?: 
       }
       if (!moves && !placement.placeAfter && !placement.placeBefore && prio === undefined)
         return Promise.resolve(true);
+      const auto = startAssign(issue, st);
       const optimistic: Partial<Issue> = {
         ...(st ? { state: { id: st.id, name: st.name, type: st.type, color: st.color } } : {}),
+        ...auto?.optimistic,
         ...(prio !== undefined
           ? { priority: prio, priorityLabel: priorityLabel(prio) as Issue['priorityLabel'] }
           : {}),
@@ -124,6 +143,7 @@ export function useIssueActions(onConflict?: (issue: Issue) => void, recorder?: 
         {
           ...(moves ? { state: stateName } : {}),
           ...(prio !== undefined ? { priority: prio } : {}),
+          ...auto?.patch,
           ...placement,
         },
         Object.keys(optimistic).length ? optimistic : undefined,
@@ -271,6 +291,13 @@ export function useIssueActions(onConflict?: (issue: Issue) => void, recorder?: 
         issue,
         { assignee: m ? m.username : null },
         { assignee: m ? { id: m.id, username: m.username, name: m.name } : null },
+      ),
+    /** LAUN-265: an agent that works on the issue while the assignee stays a person; null clears. */
+    setDelegate: (issue: Issue, m: Member | null) =>
+      run(
+        issue,
+        { delegate: m ? m.username : null },
+        { delegate: m ? { id: m.id, username: m.username, name: m.name } : null },
       ),
     addLabel: (issue: Issue, l: Label) =>
       issue.labels.some((x) => x.id === l.id)

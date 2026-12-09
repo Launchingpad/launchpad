@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,6 +29,31 @@ const ChatMaxServices = 10
 
 // ChatMaxName is the longest service name, in characters.
 const ChatMaxName = 40
+
+// Hourly cap of a chat service (LAUN-210, decisions-T50): the most posts the
+// service sends in a rolling hour. NULL is no cap.
+const (
+	// ChatDefaultHourlyCap is the cap of a new service (and of every service that
+	// existed when the cap became a setting).
+	ChatDefaultHourlyCap = 60
+	// ChatMinHourlyCap and ChatMaxHourlyCap bound a cap an admin sets.
+	ChatMinHourlyCap = 1
+	ChatMaxHourlyCap = 10000
+)
+
+// parseChatCap checks an hourly cap from a body: Set false is "absent". It
+// returns the value to store (nil is no cap). A wrong type is 400 bad_request
+// from the decoder; a number out of range is 400 validation_failed.
+func parseChatCap(o httpx.Opt[int64]) (*int32, error) {
+	if !o.Set || o.Null {
+		return nil, nil
+	}
+	if o.V < ChatMinHourlyCap || o.V > ChatMaxHourlyCap {
+		return nil, httpx.Invalid("hourlyCap must be from %d to %d, or null for no cap", ChatMinHourlyCap, ChatMaxHourlyCap)
+	}
+	v := int32(o.V)
+	return &v, nil
+}
 
 // ChatAdmin is the admin API of the org's chat services (LAUN-204,
 // decisions-T36; the Slack channel it replaces is LAUN-198, decisions-T33):
@@ -78,6 +104,9 @@ type ChatView struct {
 	// hours, and LastRateCappedAt the latest of them. A count and a time only.
 	RateCappedCount  int64      `json:"rateCappedCount"`
 	LastRateCappedAt *time.Time `json:"lastRateCappedAt"`
+	// HourlyCap is the most posts the service sends in a rolling hour; null is
+	// no cap (LAUN-210).
+	HourlyCap *int32 `json:"hourlyCap"`
 }
 
 // ChatList is the GET list body.
@@ -100,6 +129,8 @@ type ChatCreateInput struct {
 	WebhookURL string    `json:"webhookUrl"`
 	Events     []string  `json:"events"`
 	Enabled    *bool     `json:"enabled"`
+	// HourlyCap: absent is the default (60), null is no cap, a number 1 to 10000.
+	HourlyCap httpx.Opt[int64] `json:"hourlyCap"`
 }
 
 // ChatPatchInput is the PATCH body. An absent field keeps its value; Events is
@@ -110,6 +141,8 @@ type ChatPatchInput struct {
 	WebhookURL *string    `json:"webhookUrl"`
 	Events     []string   `json:"events"`
 	Enabled    *bool      `json:"enabled"`
+	// HourlyCap: absent keeps it, null clears it (no cap), a number sets it.
+	HourlyCap httpx.Opt[int64] `json:"hourlyCap"`
 }
 
 // ChatTestResult is the 200 body of the test message.
@@ -137,7 +170,7 @@ func openChatSecret(keys *platform.SlackKeyring, row dbq.ChatService) ([]byte, e
 
 func (s *ChatAdmin) view(row dbq.ChatService) ChatView {
 	v := ChatView{ID: row.ID, Name: row.Name, Kind: row.Kind, Host: row.Host, TeamID: row.TeamID, Events: append([]string{}, row.Events...),
-		Enabled: row.Enabled, LastOkAt: row.LastOkAt, LastError: row.LastError, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt}
+		Enabled: row.Enabled, LastOkAt: row.LastOkAt, LastError: row.LastError, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, HourlyCap: row.HourlyCap}
 	if _, err := openChatSecret(s.keys, row); err != nil {
 		v.SecretUnreadable = true
 	}
@@ -194,17 +227,17 @@ func (s *ChatAdmin) Get(ctx context.Context, org, id uuid.UUID) (ChatView, error
 }
 
 // parseChatEvents checks the list: known kinds, no duplicates, stored in the
-// canonical order of Events.
+// canonical order of ChatEvents.
 func parseChatEvents(in []string) ([]string, error) {
 	seen := map[string]bool{}
 	for _, e := range in {
-		if _, ok := ParseEvent(e); !ok {
+		if ev, ok := ParseEvent(e); !ok || !slices.Contains(ChatEvents, ev) {
 			return nil, httpx.Invalid("events: unknown event kind")
 		}
 		seen[e] = true
 	}
 	out := []string{}
-	for _, e := range Events {
+	for _, e := range ChatEvents {
 		if seen[string(e)] {
 			out = append(out, string(e))
 		}
@@ -262,9 +295,9 @@ func (s *ChatAdmin) Create(ctx context.Context, org uuid.UUID, p *auth.Principal
 		return ChatView{}, err
 	}
 	switch in.Kind {
-	case ChatSlack, ChatDiscord, ChatFluxer, ChatCustom:
+	case ChatSlack, ChatDiscord, ChatFluxer, ChatTeams, ChatCustom:
 	default:
-		return ChatView{}, httpx.Invalid("kind must be slack, discord, fluxer or custom")
+		return ChatView{}, httpx.Invalid("kind must be slack, discord, fluxer, teams or custom")
 	}
 	evs, err := parseChatEvents(in.Events)
 	if err != nil {
@@ -284,6 +317,14 @@ func (s *ChatAdmin) Create(ctx context.Context, org uuid.UUID, p *auth.Principal
 	scope := sealScope(org, id)
 	sealed := s.keys.SealFor(platform.SlackColWebhook, scope, []byte(in.WebhookURL))
 	enabled := in.Enabled == nil || *in.Enabled
+	hourlyCap, err := parseChatCap(in.HourlyCap)
+	if err != nil {
+		return ChatView{}, err
+	}
+	if !in.HourlyCap.Set {
+		d := int32(ChatDefaultHourlyCap)
+		hourlyCap = &d
+	}
 	var row dbq.ChatService
 	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
@@ -302,7 +343,7 @@ func (s *ChatAdmin) Create(ctx context.Context, org uuid.UUID, p *auth.Principal
 				"an org may have at most %d chat services", ChatMaxServices)
 		}
 		row, err = q.InsertChatService(ctx, dbq.InsertChatServiceParams{ID: id, OrgID: org, Name: name, Kind: in.Kind,
-			Host: ChatHost(u), WebhookEnc: sealed, SealScope: scope, Events: evs, Enabled: enabled, UpdatedBy: &p.UserID, TeamID: in.TeamID})
+			Host: ChatHost(u), WebhookEnc: sealed, SealScope: scope, Events: evs, Enabled: enabled, UpdatedBy: &p.UserID, TeamID: in.TeamID, HourlyCap: hourlyCap})
 		if database.IsPgCode(err, database.CodeUniqueViolation) {
 			return nameTaken()
 		}
@@ -322,7 +363,13 @@ func (s *ChatAdmin) Create(ctx context.Context, org uuid.UUID, p *auth.Principal
 
 // Patch is PATCH /chat-services/{id}.
 func (s *ChatAdmin) Patch(ctx context.Context, org, id uuid.UUID, p *auth.Principal, in ChatPatchInput) (ChatView, error) {
-	arg := dbq.UpdateChatServiceParams{OrgID: org, ID: id, Enabled: in.Enabled, UpdatedBy: &p.UserID}
+	arg := dbq.UpdateChatServiceParams{OrgID: org, ID: id, Enabled: in.Enabled, UpdatedBy: &p.UserID,
+		SetHourlyCap: in.HourlyCap.Set}
+	capv, err := parseChatCap(in.HourlyCap)
+	if err != nil {
+		return ChatView{}, err
+	}
+	arg.HourlyCap = capv
 	if in.Name != nil {
 		n, err := parseChatName(*in.Name)
 		if err != nil {
@@ -341,7 +388,7 @@ func (s *ChatAdmin) Patch(ctx context.Context, org, id uuid.UUID, p *auth.Princi
 		return ChatView{}, s.noKey()
 	}
 	var row dbq.ChatService
-	err := database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
 		cur, err := q.GetChatServiceForUpdate(ctx, dbq.GetChatServiceForUpdateParams{OrgID: org, ID: id})
 		if errors.Is(err, pgx.ErrNoRows) {

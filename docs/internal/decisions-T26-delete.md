@@ -16,6 +16,13 @@ ticket adds the same for projects and teams and keeps the product rule.
    `SET NULL`; `milestones` and `project_teams` are `ON DELETE CASCADE`.
    A project need not be archived first (unlike a product): nothing of value
    is lost but the project row and its milestones, and the dialog says so.
+   LAUN-414: `DetachProjectIssues` runs first, in the same transaction, and clears
+   `project_id` and `milestone_id` with `version + 1` and a new `updated_at` on every
+   issue of the project (archived and hidden-team ones too, whoever the viewer is);
+   the foreign keys are only a backstop.
+   LAUN-419: `DetachProjectDocuments` does the same for the project's documents
+   (`project_id` null, `version + 1`, new `updated_at`); a document has one parent
+   at most (T100), so `documents_one_parent` still holds. No migration.
 4. **Product delete is unchanged.** It needs an archived product and removes
    only its `product_teams` rows, so the teams stay with no product.
 5. **Team delete is refused with `409 team_in_use`** (new code in
@@ -43,6 +50,26 @@ ticket adds the same for projects and teams and keeps the product rule.
    (`PATCH /orgs` locks the org row `FOR UPDATE`; that is older and is not
    changed here.) The team row `FOR UPDATE` conflicts with the KEY SHARE every
    insert of a team reference takes.
+   LAUN-418: the schedules of the team (`recurring_issues`, `FOR UPDATE`) are
+   locked right after the cycle lock and BEFORE the rank lock, the order the
+   recurring job uses (schedule row, then rank lock). The full order is:
+   cycle lock, schedule rows, rank lock, org row (NO KEY UPDATE), team row
+   (FOR UPDATE). The paths that meet it: the recurring job (schedule row, rank
+   lock, team KEY SHARE through the issue insert); a schedule PATCH
+   (`UpdateRecurringIssue`: schedule row `FOR UPDATE`, THEN the team row NO KEY
+   UPDATE; never the team row first, or it deadlocks with the delete, which
+   holds schedule rows and wants the team row); a schedule delete (schedule row,
+   then the event); a schedule create (org lock, team NO KEY UPDATE, a new row,
+   no existing schedule row); an ISSUE delete (LAUN-420: `recurring_issues.last_issue_id`
+   is `ON DELETE SET NULL`, so `DeleteIssue` locks the schedules that point at the
+   issue with `LockRecurringIssuesByLastIssue` after the parent lock and BEFORE the
+   rank lock, the job's order; a cascade that met the schedule row after the rank
+   lock would invert the job's order; the test
+   `TestRecurringIssues_IssueDeleteTakesScheduleBeforeRankLock` checks the lock order). Do NOT take the team row before the rank lock in
+   `DeleteTeam`: workflow states and releases hold the rank lock and then take the
+   team row NO KEY UPDATE, so that order would deadlock with them.
+   Tests: `TestDeleteTeam_NoDeadlockWithRecurringJob` (the job's order) and
+   `TestDeleteTeam_NoDeadlockWithSchedulePatch` (the PATCH's order).
    Tests: `TestDeleteTeam_ConcurrentCreate` (fails without the rank lock) and
    `TestDeleteTeam_RacesWithOtherWriters` (fails with `FOR UPDATE` on the org).
 6a. **A write that loses to a delete is not a 500 (teams AND projects).** A
@@ -90,8 +117,17 @@ ticket adds the same for projects and teams and keeps the product rule.
    when refused. Project page: a Delete project button (org admins), a
    confirm dialog saying issues and documents stay, then a return to the
    list. Cancel has focus; Escape closes with no request.
-9. **MCP.** No tool is added. The agent surface stays read/write; deleting
-   a project or a team is an admin action for a person in the web app or REST.
+9. **MCP.** LAUN-348 changed this for projects only. `delete_project` (`project`:
+   id or exact name) calls `DELETE .../projects/{project}` and returns
+   `{deleted, id}`. It needs an admin-scope token (a human admin's PAT; agent tokens never hold admin
+   scope, T10): any other token gets the REST
+   `403` as a tool error, an unknown project `404`. The description says a delete
+   detaches issues and documents, removes milestones, project updates and their
+   reactions (they cascade) and cannot be undone. The
+   reviewer profile does not get it. Why a project differs from an issue
+   (T32 #11 keeps `delete_issue` out): a project delete loses no issue, document
+   or comment, only the grouping and its milestones, and an admin token is
+   needed anyway. Team delete still has no tool.
 10. **Known gap.** The Linear importer does not take the team's rank lock. A
     team deleted in the middle of an import makes that import fail with an
     unclean error. It loses no data and is left as is.

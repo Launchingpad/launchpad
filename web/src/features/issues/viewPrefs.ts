@@ -6,6 +6,18 @@ import { useAllStates } from '../../api/queries';
 import { keys } from '../../api/keys';
 import type { Session } from '../../api/types';
 import {
+  DISPLAY_EVENT,
+  defaultDisplay,
+  displayKey,
+  isDefaultDisplay,
+  readDisplay,
+  readDisplayAt,
+  reconcileDisplay,
+  toServerDisplay,
+  useDisplayOptions,
+  type DisplayOptions,
+} from './displayOptions';
+import {
   defaultSort,
   GROUP_KEYS,
   type GroupKey,
@@ -258,6 +270,8 @@ export interface ServerView {
   hiddenColumns?: string[];
   /** LAUN-171: absent from an older server, then `state`. */
   groupBy?: GroupKey;
+  /** LAUN-365: the display options (decisions-T130). Absent from an older server, then the defaults. */
+  display?: ReturnType<typeof toServerDisplay> | null;
   at: number;
 }
 
@@ -344,7 +358,9 @@ async function sendView(org: string, v: ServerView): Promise<void> {
           sort: v.sort,
           hideEmpty: v.hideEmpty ?? false,
           hiddenColumns: v.hiddenColumns ?? [],
-          groupBy: v.groupBy ?? 'state',
+          // The server's list has no milestone (decisions-T66 #11): that group stays on this device.
+          groupBy: v.groupBy === 'milestone' || v.groupBy === 'delegate' ? 'state' : (v.groupBy ?? 'state'),
+          display: v.display ?? {},
           at: v.at,
         },
       }),
@@ -390,6 +406,15 @@ export function useRememberedView(
   const qc = useQueryClient();
   const user = qc.getQueryData<Session | null>(keys.session)?.user.id ?? 'anon';
   const key = storageKey(org, user);
+  // LAUN-289: the display options of the place (a browser blob, decisions-T85).
+  const { display, setDisplay: setDisplayLocal, resetDisplay } = useDisplayOptions(place);
+  const dKey = displayKey(org, user);
+  /** Every PUT carries the display options this device holds for the place (decisions-T130 #3). */
+  const send = useCallback(
+    (v: ServerView, d?: DisplayOptions) =>
+      sendView(org, { ...v, display: toServerDisplay(d ?? readDisplay(dKey, v.place)) }),
+    [org, dKey],
+  );
   const [tick, setTick] = useState(0);
   // A change in another tab shows here too.
   useEffect(() => {
@@ -412,10 +437,41 @@ export function useRememberedView(
   const remoteItems = remote.data?.items;
   useEffect(() => {
     if (!remoteItems) return;
+    // LAUN-365: the display options first, so the pushes below carry the merged values.
+    const d = reconcileDisplay(
+      dKey,
+      (remoteItems as ServerView[]).map((r) => ({ place: r.place, display: r.display, at: r.at })),
+    );
     const { changed, push } = reconcile(key, remoteItems as ServerView[]);
-    void sendViews(org, push);
+    const pushed = new Set(push.map((p) => p.place));
+    const extra: ServerView[] = d.push
+      .filter((p) => !pushed.has(p))
+      .map((p) => {
+        const cur = readStored(key, p);
+        return {
+          place: p,
+          view: cur?.view ?? 'list',
+          sort: cur?.sort ?? defaultSort('list'),
+          hideEmpty: cur?.hideEmpty ?? false,
+          hiddenColumns: cur?.hidden ?? [],
+          groupBy: cur?.groupBy ?? 'state',
+          at: readDisplayAt(dKey, p),
+        };
+      });
+    // A display push is a new write: it needs a time newer than the row's, or the server keeps its older value
+    // (a never-synced row can have a newer `at` from a view change). The other fields are the merged ones.
+    const withDisplay = new Set(d.push);
+    void sendViews(
+      org,
+      [...push, ...extra].map((v) => ({
+        ...v,
+        at: withDisplay.has(v.place) ? Math.max(v.at, Date.now()) : v.at,
+        display: toServerDisplay(readDisplay(dKey, v.place)),
+      })),
+    );
+    if (d.changed) window.dispatchEvent(new Event(DISPLAY_EVENT));
     if (changed) setTick((t) => t + 1);
-  }, [remoteItems, key, org]);
+  }, [remoteItems, key, dKey, org]);
   const spKey = sp.toString();
   const stored = useMemo(
     () => readStored(key, place),
@@ -444,7 +500,7 @@ export function useRememberedView(
           groupBy: next.group,
         });
         if (signedIn) {
-          void sendView(org, {
+          void send({
             place,
             view: next.view,
             sort: next.sort,
@@ -458,7 +514,7 @@ export function useRememberedView(
       }
       write(next);
     },
-    [key, place, org, signedIn, filters.view, filters.sort, filters.group, write],
+    [key, place, send, signedIn, filters.view, filters.sort, filters.group, write],
   );
   /** LAUN-163: the board's column choices of this place. */
   const columns: ColumnPrefs = useMemo(
@@ -487,7 +543,7 @@ export function useRememberedView(
       const sort = cur?.sort ?? defaultSort('list');
       saveStored(key, place, view, sort, at, c);
       if (signedIn)
-        void sendView(org, {
+        void send({
           place,
           view,
           sort,
@@ -498,25 +554,50 @@ export function useRememberedView(
         });
       setTick((t) => t + 1);
     },
-    [key, place, org, signedIn],
+    [key, place, send, signedIn],
+  );
+  /** LAUN-365: remember new display options, here and on the server (the place's other fields go along). */
+  const setDisplay = useCallback(
+    (next: DisplayOptions) => {
+      setDisplayLocal(next);
+      if (!signedIn) return;
+      const cur = readStored(key, place);
+      void send(
+        {
+          place,
+          view: cur?.view ?? 'list',
+          sort: cur?.sort ?? defaultSort('list'),
+          hideEmpty: cur?.hideEmpty ?? false,
+          hiddenColumns: cur?.hidden ?? [],
+          groupBy: cur?.groupBy ?? 'state',
+          at: Date.now(),
+        },
+        next,
+      );
+    },
+    [key, place, send, signedIn, setDisplayLocal],
   );
   /** "Reset view": forget this place, and show the defaults (the filters stay). */
   const resetView = useCallback(() => {
     const at = Date.now();
     clearStored(key, place, at);
     if (signedIn)
-      void sendView(org, {
-        place,
-        view: 'list',
-        sort: defaultSort('list'),
-        hideEmpty: false,
-        hiddenColumns: [],
-        groupBy: 'state',
-        at,
-      });
+      void send(
+        {
+          place,
+          view: 'list',
+          sort: defaultSort('list'),
+          hideEmpty: false,
+          hiddenColumns: [],
+          groupBy: 'state',
+          at,
+        },
+        defaultDisplay,
+      );
     setTick((t) => t + 1);
+    resetDisplay();
     write({ ...filters, view: 'list', sort: defaultSort('list'), group: 'state' });
-  }, [key, place, org, signedIn, filters, write]);
+  }, [key, place, send, signedIn, filters, write, resetDisplay]);
   // A hidden name that is no state any more changes nothing on the board; the Columns button ignores it, so
   // "Reset view" must too. Until the states have loaded nothing is filtered.
   const { states } = useAllStates();
@@ -532,6 +613,7 @@ export function useRememberedView(
     (stored !== undefined && !isDefaultView(stored.view, stored.sort, liveColumns)) ||
     filters.view !== 'list' ||
     filters.sort !== defaultSort(filters.view) ||
-    filters.group !== 'state';
-  return { filters, setFilters, resetView, customised, columns, setColumns };
+    filters.group !== 'state' ||
+    !isDefaultDisplay(display);
+  return { filters, setFilters, resetView, customised, columns, setColumns, display, setDisplay };
 }

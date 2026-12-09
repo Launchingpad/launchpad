@@ -31,6 +31,7 @@ const (
 	discordHook = "https://discord.com/api/webhooks/123456789012345678/" + secretToken
 	customHook  = "https://chat.example.com/hooks/" + secretToken
 	fluxerHook  = "https://chat.example.com/api/webhooks/123456789/" + secretToken
+	teamsHook   = "https://prod-12.westus.logic.azure.com:443/workflows/0123abcd/triggers/manual/paths/invoke?api-version=2016-06-01&sig=" + secretToken
 )
 
 // Each kind posts its own body shape with the same fixed sentence, identifier
@@ -416,6 +417,8 @@ func TestChat_MigratedSlackChannelStillUnsealsAndSends(t *testing.T) {
 		t.Fatalf("migrated service team = %s, want %s", got, team)
 	}
 
+	// 0047 (LAUN-210) adds the hourly cap; the code reads it.
+	mig(47)
 	// The service opens, and the test message and the waiting post reach the webhook.
 	f := newFakeChat(t)
 	var logs lockedBuf
@@ -481,6 +484,45 @@ func TestChat_FluxerPostsDiscordBodyAndIsGuarded(t *testing.T) {
 	n := len(f.got())
 	for _, u := range []string{"https://fluxer.lan/api/webhooks/1/a", "https://10.1.1.1/api/webhooks/1/a", "http://chat.example.com/api/webhooks/1/a"} {
 		err := poster.Post(context.Background(), notify.ChatFluxer, u, notify.ChatMessage{Event: notify.EventTest})
+		var ce *notify.ChatError
+		if !asChatErr(err, &ce) || ce.Word != notify.ChatBlocked {
+			t.Errorf("%q: %v", u, err)
+		}
+	}
+	if len(f.got()) != n {
+		t.Error("the fake was called for a refused URL")
+	}
+}
+
+// A Teams service posts the Adaptive Card body to the path and query of its
+// URL (a 202 is success), and a name that resolves to a private address, or a
+// URL of another host written to the database by another way, is blocked
+// (LAUN-317).
+func TestChat_TeamsPostsCardAndIsGuarded(t *testing.T) {
+	f := newFakeChat(t)
+	f.set(202, "")
+	poster := notify.NewChatPoster(f.client(t))
+	m := notify.ChatMessage{Event: notify.EventNewIssue, Identifier: "ORB-1", Link: "https://x.example/o/issue/ORB-1"}
+	if err := poster.Post(context.Background(), notify.ChatTeams, teamsHook, m); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	got := f.got()
+	if len(got) != 1 || got[0].Path != "/workflows/0123abcd/triggers/manual/paths/invoke" ||
+		!strings.Contains(got[0].Body, `"contentType":"application/vnd.microsoft.card.adaptive"`) ||
+		!strings.Contains(got[0].Body, `"type":"TextBlock"`) || strings.Contains(got[0].Body, secretToken) {
+		t.Fatalf("hits %+v", got)
+	}
+	for _, addr := range []string{"127.0.0.1", "10.0.0.5", "192.168.0.9", "::1"} {
+		res := &netguardMap{Hosts: map[string][]string{"prod-12.westus.logic.azure.com": {addr}}}
+		err := notify.NewChatPoster(res.client()).Post(context.Background(), notify.ChatTeams, teamsHook, notify.ChatMessage{Event: notify.EventTest})
+		var ce *notify.ChatError
+		if !asChatErr(err, &ce) || ce.Word != notify.ChatBlocked {
+			t.Errorf("%s: Post = %v, want chat_blocked", addr, err)
+		}
+	}
+	n := len(f.got())
+	for _, u := range []string{"https://chat.example.com/workflows/a/b", "https://10.1.1.1/workflows/a/b", "http://prod-1.westus.logic.azure.com/workflows/a/b"} {
+		err := poster.Post(context.Background(), notify.ChatTeams, u, notify.ChatMessage{Event: notify.EventTest})
 		var ce *notify.ChatError
 		if !asChatErr(err, &ce) || ce.Word != notify.ChatBlocked {
 			t.Errorf("%q: %v", u, err)

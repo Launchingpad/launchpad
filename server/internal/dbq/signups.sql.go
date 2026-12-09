@@ -225,7 +225,7 @@ func (q *Queries) GetInviteAccessByHash(ctx context.Context, tokenHash []byte) (
 }
 
 const getOrgByID = `-- name: GetOrgByID :one
-SELECT id, slug, name, created_at, updated_at, time_zone, default_team_id, avatar_key, avatar_content_type, avatar_version FROM orgs WHERE id = $1
+SELECT id, slug, name, created_at, updated_at, time_zone, default_team_id, avatar_key, avatar_content_type, avatar_version, initiatives_enabled, pulse_default_cadence, pulse_last_due_at, pulse_due_hour FROM orgs WHERE id = $1
 `
 
 // scope: none
@@ -243,6 +243,10 @@ func (q *Queries) GetOrgByID(ctx context.Context, id uuid.UUID) (Org, error) {
 		&i.AvatarKey,
 		&i.AvatarContentType,
 		&i.AvatarVersion,
+		&i.InitiativesEnabled,
+		&i.PulseDefaultCadence,
+		&i.PulseLastDueAt,
+		&i.PulseDueHour,
 	)
 	return i, err
 }

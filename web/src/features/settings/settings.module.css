@@ -204,8 +204,25 @@
 .switchCell {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   color: var(--muted);
+}
+/* LAUN-363: the cycle planning controls under the switch. */
+.planning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.dayPick {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 /* Three short columns: the card's 680px minimum would hide the Cycles switch off screen on a phone. The doubled
    class beats `.card > table` in settingsParts.module.css. */
@@ -232,4 +249,16 @@
   font-size: 13px;
   font-weight: 600;
   margin: 16px 0 8px;
+}
+/* Teams grouped by product (LAUN-327, T18 #7): a header row per group, as in the sidebar. */
+.table th.groupHeader {
+  background: var(--card-surface);
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13px;
+}
+.groupCount {
+  margin-left: 8px;
+  color: var(--muted);
+  font-weight: 400;
 }

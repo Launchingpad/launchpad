@@ -47,6 +47,12 @@ SELECT * FROM labels WHERE org_id = $1;
 -- scope: system
 SELECT id, number FROM issues WHERE org_id = $1 AND team_id = $2;
 
+-- The numbers a team's moved-away issues left behind (decisions-T93 #12, #39,
+-- LAUN-378): the importer skips a row that wants one of them.
+-- name: ImportTeamIssueAliases :many
+-- scope: system
+SELECT issue_id, number FROM issue_aliases WHERE org_id = $1 AND team_id = $2;
+
 -- name: ImportTeamCycleNumbers :many
 -- scope: system
 SELECT id, number FROM cycles WHERE org_id = $1 AND team_id = $2;
@@ -510,3 +516,69 @@ ORDER BY 1, 2;
 -- How many files an earlier import stored for the org (T4b).
 SELECT count(*)::bigint FROM import_mappings
 WHERE org_id = $1 AND source = 'linear' AND entity_type = 'file';
+
+-- ---------------------------------------------------------------------------
+-- File import (LAUN-320, decisions-T102): CSV and Jira export files. The
+-- memory is import_mappings with source = the admin's source name (never
+-- 'linear'), entity_type = 'issue'.
+-- ---------------------------------------------------------------------------
+
+-- name: FileImportListMappings :many
+-- scope: system
+-- The issues earlier runs made for these external ids; exists says the issue
+-- is still there (a deleted one is made again).
+SELECT m.source_id, m.target_id, (i.id IS NOT NULL)::bool AS issue_exists
+FROM import_mappings m
+LEFT JOIN issues i ON i.org_id = m.org_id AND i.id = m.target_id
+WHERE m.org_id = sqlc.arg(org_id) AND m.source = sqlc.arg(source) AND m.entity_type = 'issue'
+  AND m.source_id = ANY(sqlc.arg(source_ids)::text[]);
+
+-- name: FileImportUpsertMapping :exec
+-- scope: system
+INSERT INTO import_mappings (org_id, source, entity_type, source_id, target_id)
+VALUES (sqlc.arg(org_id), sqlc.arg(source), 'issue', sqlc.arg(source_id), sqlc.arg(target_id))
+ON CONFLICT (org_id, source, entity_type, source_id) DO UPDATE SET target_id = EXCLUDED.target_id;
+
+-- name: FileImportListMembers :many
+-- scope: org
+-- The people an assignee cell can match: active members, by email or username.
+-- The addresses stay in memory for the request; nothing is logged.
+SELECT u.id, u.username, u.email
+FROM org_members m
+JOIN users u ON u.id = m.user_id
+WHERE m.org_id = $1 AND u.deactivated_at IS NULL;
+
+-- name: FileImportCountIssues :one
+-- scope: resolved
+-- How many of these issues exist in the org (the verify step).
+SELECT count(*)::int FROM issues WHERE org_id = $1 AND id = ANY(sqlc.arg(ids)::uuid[]);
+
+-- name: FileImportGetIssues :many
+-- scope: resolved
+-- The live, unarchived issues of ONE team that these ids name (update-existing
+-- option, LAUN-384). An id of another team, another org or an archived issue is
+-- simply absent, so the importer never touches it. The rows are locked in id
+-- order, so a concurrent PATCH is not overwritten from this snapshot.
+SELECT * FROM issues
+WHERE org_id = $1 AND team_id = $2 AND archived_at IS NULL AND id = ANY(sqlc.arg(ids)::uuid[])
+ORDER BY id
+FOR UPDATE;
+
+-- name: FileImportUpdateIssue :exec
+-- scope: resolved
+-- The fields a file may change on an issue it made earlier. Never team, number,
+-- parent, project, cycle or creator.
+UPDATE issues SET
+    title = $3, description = $4, state_id = $5, priority = $6, estimate = $7,
+    assignee_id = $8, due_date = $9, started_at = $10, completed_at = $11, canceled_at = $12,
+    sort_order = $13, version = version + 1, updated_at = now()
+WHERE org_id = $1 AND id = $2 AND archived_at IS NULL;
+
+-- name: FileImportSetIssueDates :exec
+-- scope: resolved
+-- LAUN-385: the created and updated times the file gave, on an issue THIS run
+-- just made (the id is from the insert). Runs after the parent pass, so
+-- nothing later bumps updated_at. Never version. LAUN-424: imported_at is the
+-- import time; the T80 automations count it as last activity.
+UPDATE issues SET created_at = $3, updated_at = $4, imported_at = sqlc.arg(imported_at)
+WHERE org_id = $1 AND id = $2;

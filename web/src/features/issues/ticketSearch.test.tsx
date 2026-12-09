@@ -1,7 +1,7 @@
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import { baseRoutes, makeIssue, mockApi } from '../../test/mockApi';
+import { baseRoutes, makeIssue, mockApi, searchHit } from '../../test/mockApi';
 import { renderApp } from '../../test/render';
 
 // LAUN-133: a bare ticket number goes to the server as `query=113`, and the
@@ -15,6 +15,11 @@ function setup() {
       r.url.searchParams.get('query') === '113'
         ? { json: { items: [ticket, titled], nextCursor: null } }
         : { json: { items: [makeIssue(1)], nextCursor: null } },
+    // LAUN-371: the palette uses GET /search.
+    'GET /api/v1/orgs/:org/search': (r) =>
+      r.url.searchParams.get('q') === '113'
+        ? { json: { items: [searchHit(ticket), searchHit(titled)], nextCursor: null } }
+        : { json: { items: [], nextCursor: null } },
     'GET /api/v1/orgs/:org/issues/:issue': (r) => ({
       json: {
         ...makeIssue(1),
@@ -28,7 +33,7 @@ function setup() {
 }
 
 const queries = (calls: { url: URL }[]) =>
-  calls.map((c) => c.url.searchParams.get('query')).filter((q) => q !== null);
+  calls.map((c) => c.url.searchParams.get('query') ?? c.url.searchParams.get('q')).filter((q) => q !== null);
 
 describe('searching by ticket number', () => {
   it('the command palette sends the bare number and lists the ticket first', async () => {

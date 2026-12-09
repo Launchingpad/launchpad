@@ -98,6 +98,7 @@ describe('banners and status', () => {
     const region = screen.getByRole('region', { name: 'Backup warnings' });
     expect(region.querySelectorAll('[data-banner]')).toHaveLength(10);
     expect(region).toHaveTextContent('no BACKUP_ENCRYPTION_KEY');
+    expect(region).toHaveTextContent('docs/caprover.md');
     expect(region).toHaveTextContent('not the key that sealed the stored secrets');
     expect(region).toHaveTextContent('no good backup yet');
     expect(region).toHaveTextContent('no files backup yet');

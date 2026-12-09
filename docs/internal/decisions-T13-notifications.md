@@ -989,3 +989,14 @@ disagree, this list is the shipped behaviour.
   (`docs/deploy.md` "Notifications"); the platform-admin page in #41 is still not
   built. The retry SQL resets `created_at`, because a pending row older than 24
   hours would be expired at once.
+
+## Addendum: digests and quiet hours (LAUN-295)
+
+Row 1 and 2 of #41 ("Digests", "Quiet hours") are built. The calls are in
+`decisions-T97-email-digest-quiet-hours.md`. Where it differs from #2, #7 and
+#41 above: the `notification_user_settings` columns are `digest_hour`,
+`time_zone`, `quiet_start`, `quiet_end` and `quiet_days` (migration 0185);
+`notification_emails.hold_until` is the "not before" mark (the sender decides
+from the clock on every pass, so no consumer change is needed); the skip reason
+`read` is new; and the 24 hour life of a row counts from the later of its
+creation and its hold end (#20).

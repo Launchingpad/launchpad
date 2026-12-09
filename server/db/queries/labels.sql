@@ -66,3 +66,17 @@ ON CONFLICT (issue_id, label_id) DO NOTHING;
 -- name: DeleteIssueLabel :exec
 -- scope: resolved
 DELETE FROM issue_labels WHERE org_id = $1 AND issue_id = $2 AND label_id = $3;
+
+-- name: LockLabel :one
+-- scope: admin (decisions-T134-issue-label-edit #3: admin-scope route, org admins see every team).
+SELECT * FROM labels WHERE org_id = $1 AND id = $2 AND archived_at IS NULL FOR UPDATE;
+
+-- name: UpdateLabel :one
+-- scope: admin
+UPDATE labels SET name = $3, color = $4, description = $5
+WHERE org_id = $1 AND id = $2
+RETURNING *;
+
+-- name: DeleteLabel :exec
+-- scope: admin
+DELETE FROM labels WHERE org_id = $1 AND id = $2;

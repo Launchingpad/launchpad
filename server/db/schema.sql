@@ -18,6 +18,22 @@ SET client_min_messages = warning;
 SET row_security = off;
 
 --
+-- Name: audit_log_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.audit_log_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND (current_setting('launchpad.audit_prune', true) = 'on' OR pg_trigger_depth() > 1) THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'audit_log is append-only' USING ERRCODE = 'insufficient_privilege';
+END;
+$$;
+
+
+--
 -- Name: backup_settings_signing_guard(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -45,6 +61,46 @@ BEGIN
     END IF;
     RAISE EXCEPTION 'the backup signing key is replaced only with a signing_key_replaced change-log row in the same transaction'
         USING ERRCODE = 'check_violation';
+END
+$$;
+
+
+--
+-- Name: issues_check_alias_free(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.issues_check_alias_free() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM issue_aliases a
+                WHERE a.team_id = NEW.team_id AND a.number = NEW.number AND a.issue_id <> NEW.id) THEN
+        RAISE EXCEPTION 'issue number % of this team is held by the old identifier of a moved issue', NEW.number
+            USING ERRCODE = 'unique_violation';
+    END IF;
+    RETURN NEW;
+END $$;
+
+
+--
+-- Name: issues_cycle_added_at(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.issues_cycle_added_at() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.cycle_id IS NULL THEN
+        NEW.cycle_added_at := NULL;
+    ELSIF TG_OP = 'INSERT' THEN
+        -- An explicit value survives (a move import or a restore carries it).
+        NEW.cycle_added_at := COALESCE(NEW.cycle_added_at, now());
+    ELSIF NEW.cycle_id IS DISTINCT FROM OLD.cycle_id THEN
+        NEW.cycle_added_at := now();
+    ELSE
+        NEW.cycle_added_at := OLD.cycle_added_at;
+    END IF;
+    RETURN NEW;
 END
 $$;
 
@@ -151,11 +207,13 @@ CREATE TABLE public.api_tokens (
     expires_at timestamp with time zone,
     last_used_at timestamp with time zone,
     revoked_at timestamp with time zone,
+    team_limited boolean DEFAULT false NOT NULL,
     CONSTRAINT api_tokens_hash_len CHECK ((octet_length(token_hash) = 32)),
     CONSTRAINT api_tokens_kind_check CHECK ((kind = ANY (ARRAY['pat'::text, 'session'::text, 'native'::text]))),
     CONSTRAINT api_tokens_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 200))),
     CONSTRAINT api_tokens_prefix_len CHECK ((char_length(prefix) = 12)),
-    CONSTRAINT api_tokens_scopes_check CHECK (((cardinality(scopes) >= 1) AND (scopes <@ ARRAY['read'::text, 'write'::text, 'admin'::text])))
+    CONSTRAINT api_tokens_scopes_check CHECK (((cardinality(scopes) >= 1) AND (scopes <@ ARRAY['read'::text, 'write'::text, 'admin'::text]))),
+    CONSTRAINT api_tokens_team_limited_check CHECK (((NOT team_limited) OR ((kind = 'pat'::text) AND (org_id IS NOT NULL))))
 );
 
 
@@ -183,6 +241,43 @@ CREATE TABLE public.attachments (
     CONSTRAINT attachments_kind_check CHECK ((kind = ANY (ARRAY['link'::text, 'file'::text]))),
     CONSTRAINT attachments_link_shape CHECK (((kind <> 'link'::text) OR (url IS NOT NULL))),
     CONSTRAINT attachments_size_check CHECK (((size_bytes IS NULL) OR (size_bytes >= 0)))
+);
+
+
+--
+-- Name: audit_log; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_log (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid,
+    action text NOT NULL,
+    actor_id uuid,
+    via text NOT NULL,
+    subject_type text,
+    subject_id uuid,
+    detail text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT audit_log_action_check CHECK ((action ~ '^[a-z][a-z0-9_.]{0,47}$'::text)),
+    CONSTRAINT audit_log_detail_check CHECK (((detail IS NULL) OR (detail ~ '^[a-z][a-z0-9_.]{0,47}$'::text))),
+    CONSTRAINT audit_log_subject_type_check CHECK (((subject_type IS NULL) OR (subject_type ~ '^[a-z][a-z0-9_.]{0,47}$'::text))),
+    CONSTRAINT audit_log_via_check CHECK ((via ~ '^[a-z][a-z0-9_.]{0,47}$'::text))
+);
+
+
+--
+-- Name: audit_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_settings (
+    org_id uuid NOT NULL,
+    retention_days integer NOT NULL,
+    pending_days integer,
+    pending_effective_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT audit_settings_pending_days_check CHECK (((pending_days >= 30) AND (pending_days <= 3650))),
+    CONSTRAINT audit_settings_pending_pair CHECK (((pending_days IS NULL) = (pending_effective_at IS NULL))),
+    CONSTRAINT audit_settings_retention_days_check CHECK (((retention_days >= 30) AND (retention_days <= 3650)))
 );
 
 
@@ -349,6 +444,20 @@ CREATE TABLE public.backup_settings (
 
 
 --
+-- Name: calendar_feeds; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.calendar_feeds (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    token_hash bytea NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT calendar_feeds_hash_len CHECK ((octet_length(token_hash) = 32))
+);
+
+
+--
 -- Name: chat_mentions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -410,12 +519,30 @@ CREATE TABLE public.chat_services (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     team_id uuid NOT NULL,
+    hourly_cap integer DEFAULT 60,
     CONSTRAINT chat_services_blob_check CHECK (((octet_length(webhook_enc) >= 29) AND (octet_length(webhook_enc) <= 2048))),
     CONSTRAINT chat_services_error_check CHECK (((last_error IS NULL) OR (last_error = ANY (ARRAY['chat_rejected'::text, 'chat_gone'::text, 'chat_rate_limited'::text, 'chat_unavailable'::text, 'chat_unreachable'::text, 'chat_blocked'::text, 'chat_redirect'::text, 'chat_unreadable'::text])))),
     CONSTRAINT chat_services_events_check CHECK ((events <@ ARRAY['assigned'::text, 'mention'::text, 'comment'::text, 'state_change'::text, 'new_issue'::text, 'project_update_due'::text])),
     CONSTRAINT chat_services_host_check CHECK (((char_length(host) >= 1) AND (char_length(host) <= 255))),
-    CONSTRAINT chat_services_kind_check CHECK ((kind = ANY (ARRAY['slack'::text, 'discord'::text, 'fluxer'::text, 'custom'::text]))),
+    CONSTRAINT chat_services_hourly_cap_check CHECK (((hourly_cap IS NULL) OR ((hourly_cap >= 1) AND (hourly_cap <= 10000)))),
+    CONSTRAINT chat_services_kind_check CHECK ((kind = ANY (ARRAY['slack'::text, 'discord'::text, 'fluxer'::text, 'teams'::text, 'custom'::text]))),
     CONSTRAINT chat_services_name_check CHECK (((char_length(name) >= 1) AND (char_length(name) <= 40)))
+);
+
+
+--
+-- Name: comment_drafts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.comment_drafts (
+    id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    issue_id uuid NOT NULL,
+    body text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT comment_drafts_body_check CHECK (((btrim(body) <> ''::text) AND (char_length(body) <= 100000)))
 );
 
 
@@ -436,6 +563,59 @@ CREATE TABLE public.comments (
     edited_at timestamp with time zone,
     CONSTRAINT comments_body_len CHECK (((char_length(body) >= 1) AND (char_length(body) <= 100000))),
     CONSTRAINT comments_one_target CHECK ((num_nonnulls(issue_id, document_id) = 1))
+);
+
+
+--
+-- Name: customer_requests; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.customer_requests (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    customer_id uuid NOT NULL,
+    body text NOT NULL,
+    source_url text,
+    requester_name text DEFAULT ''::text NOT NULL,
+    requester_email text DEFAULT ''::text NOT NULL,
+    important boolean DEFAULT false NOT NULL,
+    requested_at timestamp with time zone DEFAULT now() NOT NULL,
+    issue_id uuid,
+    project_id uuid,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT customer_requests_body_chk CHECK (((char_length(body) >= 1) AND (char_length(body) <= 10000))),
+    CONSTRAINT customer_requests_one_target CHECK ((num_nonnulls(issue_id, project_id) <= 1)),
+    CONSTRAINT customer_requests_requester_chk CHECK (((char_length(requester_name) <= 200) AND (char_length(requester_email) <= 320))),
+    CONSTRAINT customer_requests_source_chk CHECK (((source_url IS NULL) OR ((char_length(source_url) >= 1) AND (char_length(source_url) <= 2048))))
+);
+
+
+--
+-- Name: customers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.customers (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    name text NOT NULL,
+    domains text[] DEFAULT '{}'::text[] NOT NULL,
+    owner_id uuid,
+    status text DEFAULT 'active'::text NOT NULL,
+    tier text DEFAULT ''::text NOT NULL,
+    size integer,
+    revenue bigint,
+    notes text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT customers_domains_chk CHECK ((cardinality(domains) <= 10)),
+    CONSTRAINT customers_name_chk CHECK (((char_length(name) >= 1) AND (char_length(name) <= 120))),
+    CONSTRAINT customers_notes_chk CHECK ((char_length(notes) <= 10000)),
+    CONSTRAINT customers_revenue_chk CHECK (((revenue IS NULL) OR (revenue >= 0))),
+    CONSTRAINT customers_size_chk CHECK (((size IS NULL) OR (size >= 0))),
+    CONSTRAINT customers_status_chk CHECK ((status = ANY (ARRAY['prospect'::text, 'active'::text, 'churned'::text]))),
+    CONSTRAINT customers_tier_chk CHECK ((char_length(tier) <= 40))
 );
 
 
@@ -488,6 +668,110 @@ CREATE TABLE public.cycles (
 
 
 --
+-- Name: dashboard_widgets; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.dashboard_widgets (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    dashboard_id uuid NOT NULL,
+    kind text NOT NULL,
+    title text NOT NULL,
+    query text DEFAULT ''::text NOT NULL,
+    "position" integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT dashboard_widgets_kind_chk CHECK ((kind = ANY (ARRAY['chart'::text, 'metric'::text, 'table'::text]))),
+    CONSTRAINT dashboard_widgets_position_chk CHECK (("position" >= 0)),
+    CONSTRAINT dashboard_widgets_query_chk CHECK ((char_length(query) <= 2000)),
+    CONSTRAINT dashboard_widgets_title_chk CHECK (((char_length(title) >= 1) AND (char_length(title) <= 100)))
+);
+
+
+--
+-- Name: dashboards; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.dashboards (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    owner_id uuid NOT NULL,
+    scope text DEFAULT 'personal'::text NOT NULL,
+    team_id uuid,
+    name text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    filters text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT dashboards_description_chk CHECK ((char_length(description) <= 2000)),
+    CONSTRAINT dashboards_filters_chk CHECK ((char_length(filters) <= 2000)),
+    CONSTRAINT dashboards_name_chk CHECK (((char_length(name) >= 1) AND (char_length(name) <= 100))),
+    CONSTRAINT dashboards_scope_chk CHECK ((scope = ANY (ARRAY['personal'::text, 'org'::text, 'team'::text]))),
+    CONSTRAINT dashboards_team_chk CHECK (((scope = 'team'::text) = (team_id IS NOT NULL)))
+);
+
+
+--
+-- Name: document_comment_threads; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.document_comment_threads (
+    org_id uuid NOT NULL,
+    comment_id uuid NOT NULL,
+    quote text,
+    resolved_at timestamp with time zone,
+    resolved_by uuid,
+    CONSTRAINT document_comment_threads_quote_len CHECK (((quote IS NULL) OR ((char_length(quote) >= 1) AND (char_length(quote) <= 2000))))
+);
+
+
+--
+-- Name: document_subscriptions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.document_subscriptions (
+    org_id uuid NOT NULL,
+    document_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: document_templates; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.document_templates (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid,
+    name text NOT NULL,
+    title text DEFAULT ''::text NOT NULL,
+    content text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT document_templates_content_chk CHECK ((char_length(content) <= 20000)),
+    CONSTRAINT document_templates_name_chk CHECK (((char_length(name) >= 1) AND (char_length(name) <= 100))),
+    CONSTRAINT document_templates_title_chk CHECK ((char_length(title) <= 255))
+);
+
+
+--
+-- Name: document_versions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.document_versions (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    document_id uuid NOT NULL,
+    author_id uuid,
+    title text NOT NULL,
+    content text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: documents; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -503,8 +787,43 @@ CREATE TABLE public.documents (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     archived_at timestamp with time zone,
+    team_id uuid,
+    issue_id uuid,
+    cycle_id uuid,
+    initiative_id uuid,
+    CONSTRAINT documents_one_parent CHECK ((num_nonnulls(project_id, team_id, issue_id, cycle_id, initiative_id) <= 1)),
     CONSTRAINT documents_title_len CHECK (((char_length(title) >= 1) AND (char_length(title) <= 255))),
     CONSTRAINT documents_version_check CHECK ((version >= 1))
+);
+
+
+--
+-- Name: email_changes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.email_changes (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    user_id uuid NOT NULL,
+    new_email text,
+    code_salt bytea NOT NULL,
+    code_hash bytea NOT NULL,
+    old_token_hash bytea NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    new_confirmed_at timestamp with time zone,
+    confirmed_session_id uuid,
+    old_approved_at timestamp with time zone,
+    closed_at timestamp with time zone,
+    outcome text,
+    CONSTRAINT email_changes_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT email_changes_email_form CHECK (((new_email IS NULL) OR ((new_email = lower(new_email)) AND ((octet_length(new_email) >= 3) AND (octet_length(new_email) <= 254))))),
+    CONSTRAINT email_changes_expiry_check CHECK ((expires_at > created_at)),
+    CONSTRAINT email_changes_hash_len CHECK ((octet_length(code_hash) = 32)),
+    CONSTRAINT email_changes_open_has_email CHECK (((closed_at IS NOT NULL) OR (new_email IS NOT NULL))),
+    CONSTRAINT email_changes_outcome_check CHECK ((((closed_at IS NULL) AND (outcome IS NULL)) OR ((closed_at IS NOT NULL) AND (outcome = ANY (ARRAY['applied'::text, 'cancelled'::text, 'replaced'::text, 'conflict'::text]))))),
+    CONSTRAINT email_changes_salt_len CHECK ((octet_length(code_salt) = 16)),
+    CONSTRAINT email_changes_token_len CHECK ((octet_length(old_token_hash) = 32))
 );
 
 
@@ -525,6 +844,23 @@ CREATE TABLE public.events (
     team_ids uuid[] DEFAULT '{}'::uuid[] NOT NULL,
     CONSTRAINT events_scope_check CHECK ((scope = ANY (ARRAY['legacy'::text, 'any'::text, 'all'::text, 'org'::text, 'admin'::text]))),
     CONSTRAINT events_scope_teams_check CHECK (((scope <> ALL (ARRAY['any'::text, 'all'::text])) OR (cardinality(team_ids) > 0)))
+);
+
+
+--
+-- Name: favorites; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.favorites (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    kind text NOT NULL,
+    project_id uuid,
+    team_id uuid,
+    "position" integer DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT favorites_kind CHECK ((((kind = 'project'::text) AND (project_id IS NOT NULL) AND (team_id IS NULL)) OR ((kind = 'team'::text) AND (team_id IS NOT NULL) AND (project_id IS NULL))))
 );
 
 
@@ -737,6 +1073,120 @@ CREATE TABLE public.import_sessions (
 
 
 --
+-- Name: inbound_hooks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.inbound_hooks (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    name text NOT NULL,
+    kind text DEFAULT 'generic'::text NOT NULL,
+    secret_hash bytea NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT inbound_hooks_kind_check CHECK ((kind = ANY (ARRAY['generic'::text, 'sentry'::text]))),
+    CONSTRAINT inbound_hooks_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 100))),
+    CONSTRAINT inbound_hooks_secret_hash_len CHECK ((octet_length(secret_hash) = 32))
+);
+
+
+--
+-- Name: initiative_label_assignments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.initiative_label_assignments (
+    org_id uuid NOT NULL,
+    initiative_id uuid NOT NULL,
+    label_id uuid NOT NULL
+);
+
+
+--
+-- Name: initiative_projects; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.initiative_projects (
+    org_id uuid NOT NULL,
+    initiative_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: initiative_resources; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.initiative_resources (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    initiative_id uuid NOT NULL,
+    label text NOT NULL,
+    url text,
+    document_id uuid,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT initiative_resources_label_len CHECK (((char_length(label) >= 1) AND (char_length(label) <= 100))),
+    CONSTRAINT initiative_resources_one_target CHECK ((num_nonnulls(url, document_id) = 1)),
+    CONSTRAINT initiative_resources_url_check CHECK (((url IS NULL) OR (((octet_length(url) >= 1) AND (octet_length(url) <= 2048)) AND (url ~* '^https?://'::text))))
+);
+
+
+--
+-- Name: initiative_updates; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.initiative_updates (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    initiative_id uuid NOT NULL,
+    author_id uuid,
+    health text NOT NULL,
+    body text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    edited_at timestamp with time zone,
+    edited_health_changed boolean DEFAULT false NOT NULL,
+    CONSTRAINT initiative_updates_body_len CHECK ((char_length(body) <= 50000)),
+    CONSTRAINT initiative_updates_health_check CHECK ((health = ANY (ARRAY['on_track'::text, 'at_risk'::text, 'off_track'::text])))
+);
+
+
+--
+-- Name: initiatives; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.initiatives (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    name text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    content text DEFAULT ''::text NOT NULL,
+    status text DEFAULT 'planned'::text NOT NULL,
+    priority smallint,
+    owner_id uuid,
+    team_id uuid,
+    target_date date,
+    emoji text,
+    parent_id uuid,
+    version integer DEFAULT 1 NOT NULL,
+    archived_at timestamp with time zone,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT initiatives_emoji_check CHECK (((emoji IS NULL) OR ((emoji <> ''::text) AND (octet_length(emoji) <= 32)))),
+    CONSTRAINT initiatives_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 255))),
+    CONSTRAINT initiatives_not_own_parent CHECK ((parent_id IS DISTINCT FROM id)),
+    CONSTRAINT initiatives_priority_check CHECK (((priority IS NULL) OR ((priority >= 1) AND (priority <= 4)))),
+    CONSTRAINT initiatives_status_check CHECK ((status = ANY (ARRAY['proposed'::text, 'planned'::text, 'active'::text, 'completed'::text, 'canceled'::text]))),
+    CONSTRAINT initiatives_version_check CHECK ((version >= 1))
+);
+
+
+--
 -- Name: issue_activity; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -750,8 +1200,24 @@ CREATE TABLE public.issue_activity (
     "from" jsonb,
     "to" jsonb,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT issue_activity_kind_check CHECK ((kind = ANY (ARRAY['title'::text, 'description'::text, 'assignee'::text, 'priority'::text, 'estimate'::text, 'dueDate'::text, 'parent'::text, 'project'::text, 'milestone'::text, 'cycle'::text, 'labelAdded'::text, 'labelRemoved'::text, 'relationRemoved'::text, 'mrLinked'::text, 'mrMerged'::text, 'mrClosed'::text]))),
-    CONSTRAINT issue_activity_source_check CHECK ((source = ANY (ARRAY['api'::text, 'gitlab'::text, 'github'::text, 'bitbucket'::text, 'import'::text, 'system'::text])))
+    rule_name text,
+    CONSTRAINT issue_activity_kind_check CHECK ((kind = ANY (ARRAY['title'::text, 'description'::text, 'assignee'::text, 'priority'::text, 'estimate'::text, 'dueDate'::text, 'parent'::text, 'project'::text, 'milestone'::text, 'cycle'::text, 'labelAdded'::text, 'labelRemoved'::text, 'relationRemoved'::text, 'mrLinked'::text, 'mrMerged'::text, 'mrClosed'::text, 'archived'::text, 'unarchived'::text, 'triage'::text, 'team'::text, 'delegate'::text]))),
+    CONSTRAINT issue_activity_rule_name_len CHECK (((rule_name IS NULL) OR (char_length(rule_name) <= 80))),
+    CONSTRAINT issue_activity_source_check CHECK ((source = ANY (ARRAY['api'::text, 'gitlab'::text, 'github'::text, 'bitbucket'::text, 'import'::text, 'system'::text, 'triage_rule'::text])))
+);
+
+
+--
+-- Name: issue_aliases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.issue_aliases (
+    org_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    number integer NOT NULL,
+    issue_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT issue_aliases_number_check CHECK ((number >= 1))
 );
 
 
@@ -764,6 +1230,50 @@ CREATE TABLE public.issue_counters (
     org_id uuid NOT NULL,
     next_number integer DEFAULT 1 NOT NULL,
     CONSTRAINT issue_counters_next_number_check CHECK ((next_number >= 1))
+);
+
+
+--
+-- Name: issue_description_versions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.issue_description_versions (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    issue_id uuid NOT NULL,
+    author_id uuid,
+    description text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: issue_drafts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.issue_drafts (
+    id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    team_id uuid,
+    title text DEFAULT ''::text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    state text,
+    priority integer DEFAULT 0 NOT NULL,
+    assignee text,
+    labels text[] DEFAULT '{}'::text[] NOT NULL,
+    due_date date,
+    estimate integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT issue_drafts_assignee_check CHECK (((assignee IS NULL) OR ((char_length(assignee) >= 1) AND (char_length(assignee) <= 100)))),
+    CONSTRAINT issue_drafts_description_check CHECK ((octet_length(description) <= 65536)),
+    CONSTRAINT issue_drafts_estimate_check CHECK (((estimate IS NULL) OR ((estimate >= 0) AND (estimate <= 1000)))),
+    CONSTRAINT issue_drafts_labels_check CHECK ((cardinality(labels) <= 20)),
+    CONSTRAINT issue_drafts_priority_check CHECK (((priority >= 0) AND (priority <= 4))),
+    CONSTRAINT issue_drafts_state_check CHECK (((state IS NULL) OR ((char_length(state) >= 1) AND (char_length(state) <= 100)))),
+    CONSTRAINT issue_drafts_text_check CHECK (((title <> ''::text) OR (description <> ''::text))),
+    CONSTRAINT issue_drafts_title_check CHECK ((char_length(title) <= 500))
 );
 
 
@@ -831,6 +1341,58 @@ CREATE TABLE public.issue_subscriptions (
 
 
 --
+-- Name: issue_template_labels; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.issue_template_labels (
+    org_id uuid NOT NULL,
+    template_id uuid NOT NULL,
+    label_id uuid NOT NULL
+);
+
+
+--
+-- Name: issue_template_subs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.issue_template_subs (
+    org_id uuid NOT NULL,
+    template_id uuid NOT NULL,
+    sub_template_id uuid NOT NULL,
+    "position" smallint NOT NULL,
+    CONSTRAINT issue_template_subs_not_self_chk CHECK ((template_id <> sub_template_id))
+);
+
+
+--
+-- Name: issue_templates; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.issue_templates (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid,
+    name text NOT NULL,
+    title text DEFAULT ''::text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    priority smallint,
+    estimate integer,
+    assignee_id uuid,
+    project_id uuid,
+    state_id uuid,
+    is_default boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT issue_templates_description_chk CHECK ((char_length(description) <= 20000)),
+    CONSTRAINT issue_templates_estimate_chk CHECK (((estimate IS NULL) OR ((estimate >= 0) AND (estimate <= 1000)))),
+    CONSTRAINT issue_templates_name_chk CHECK (((char_length(name) >= 1) AND (char_length(name) <= 100))),
+    CONSTRAINT issue_templates_priority_chk CHECK (((priority IS NULL) OR ((priority >= 0) AND (priority <= 4)))),
+    CONSTRAINT issue_templates_team_only_chk CHECK (((team_id IS NOT NULL) OR ((state_id IS NULL) AND (NOT is_default)))),
+    CONSTRAINT issue_templates_title_chk CHECK ((char_length(title) <= 500))
+);
+
+
+--
 -- Name: issues; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -859,6 +1421,10 @@ CREATE TABLE public.issues (
     completed_at timestamp with time zone,
     canceled_at timestamp with time zone,
     archived_at timestamp with time zone,
+    delegate_id uuid,
+    source_comment_id uuid,
+    cycle_added_at timestamp with time zone,
+    imported_at timestamp with time zone,
     CONSTRAINT issues_estimate_check CHECK (((estimate IS NULL) OR (estimate >= 0))),
     CONSTRAINT issues_not_own_parent CHECK (((parent_id IS NULL) OR (parent_id <> id))),
     CONSTRAINT issues_number_check CHECK ((number >= 1)),
@@ -951,11 +1517,13 @@ CREATE TABLE public.mr_links (
     repo_path text DEFAULT ''::text NOT NULL,
     checks_updated_at timestamp with time zone,
     checks_detail jsonb DEFAULT '{}'::jsonb NOT NULL,
+    requested_reviewers text[] DEFAULT '{}'::text[] NOT NULL,
     CONSTRAINT mr_links_author_check CHECK ((length(author) <= 100)),
     CONSTRAINT mr_links_checks_check CHECK ((checks = ANY (ARRAY['none'::text, 'pending'::text, 'success'::text, 'failure'::text]))),
     CONSTRAINT mr_links_checks_detail_check CHECK ((jsonb_typeof(checks_detail) = 'object'::text)),
     CONSTRAINT mr_links_head_sha_check CHECK ((length(head_sha) <= 64)),
     CONSTRAINT mr_links_repo_path_check CHECK ((length(repo_path) <= 300)),
+    CONSTRAINT mr_links_requested_reviewers_check CHECK ((cardinality(requested_reviewers) <= 50)),
     CONSTRAINT mr_links_review_check CHECK ((review = ANY (ARRAY['none'::text, 'approved'::text, 'changes_requested'::text]))),
     CONSTRAINT mr_links_state_check CHECK ((state = ANY (ARRAY['opened'::text, 'merged'::text, 'closed'::text])))
 );
@@ -991,9 +1559,9 @@ CREATE TABLE public.notification_emails (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     sent_at timestamp with time zone,
     project_id uuid,
-    CONSTRAINT notification_emails_one_target CHECK ((num_nonnulls(issue_id, project_id) = 1)),
+    hold_until timestamp with time zone,
     CONSTRAINT notification_emails_sent_check CHECK (((state <> 'sent'::text) OR ((sent_at IS NOT NULL) AND (batch_id IS NOT NULL)))),
-    CONSTRAINT notification_emails_skip_reason_check CHECK ((skip_reason = ANY (ARRAY['no_mail'::text, 'no_address'::text, 'unproven'::text, 'no_base_url'::text, 'rate_cap'::text, 'expired'::text, 'disabled'::text, 'access_removed'::text]))),
+    CONSTRAINT notification_emails_skip_reason_check CHECK ((skip_reason = ANY (ARRAY['no_mail'::text, 'no_address'::text, 'unproven'::text, 'no_base_url'::text, 'rate_cap'::text, 'expired'::text, 'disabled'::text, 'access_removed'::text, 'read'::text, 'snoozed'::text]))),
     CONSTRAINT notification_emails_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'sending'::text, 'sent'::text, 'skipped'::text, 'dead'::text])))
 );
 
@@ -1030,7 +1598,7 @@ CREATE TABLE public.notification_settings (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     push text,
     CONSTRAINT notification_settings_email_check CHECK ((email = ANY (ARRAY['on'::text, 'off'::text]))),
-    CONSTRAINT notification_settings_event_check CHECK ((event = ANY (ARRAY['assigned'::text, 'state_change'::text, 'comment'::text, 'mention'::text, 'new_issue'::text, 'project_update_due'::text]))),
+    CONSTRAINT notification_settings_event_check CHECK ((event = ANY (ARRAY['assigned'::text, 'state_change'::text, 'comment'::text, 'mention'::text, 'new_issue'::text, 'project_update_due'::text, 'change_request'::text, 'project_follow'::text, 'pulse_summary'::text]))),
     CONSTRAINT notification_settings_inbox_check CHECK ((inbox = ANY (ARRAY['on'::text, 'off'::text]))),
     CONSTRAINT notification_settings_push_check CHECK ((push = ANY (ARRAY['on'::text, 'off'::text])))
 );
@@ -1048,7 +1616,23 @@ CREATE TABLE public.notification_user_settings (
     delivery text DEFAULT 'immediate'::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT notification_user_settings_delivery_check CHECK ((delivery = 'immediate'::text))
+    digest_hour smallint,
+    time_zone text,
+    quiet_start smallint,
+    quiet_end smallint,
+    quiet_days smallint DEFAULT 127 NOT NULL,
+    quiet2_start smallint,
+    quiet2_end smallint,
+    quiet2_days smallint DEFAULT 127 NOT NULL,
+    CONSTRAINT notification_user_settings_daily_hour_check CHECK (((delivery <> 'daily'::text) OR (digest_hour IS NOT NULL))),
+    CONSTRAINT notification_user_settings_delivery_check CHECK ((delivery = ANY (ARRAY['immediate'::text, 'hourly'::text, 'daily'::text]))),
+    CONSTRAINT notification_user_settings_digest_hour_check CHECK (((digest_hour IS NULL) OR ((digest_hour >= 0) AND (digest_hour <= 23)))),
+    CONSTRAINT notification_user_settings_quiet2_check CHECK ((((quiet2_start IS NULL) AND (quiet2_end IS NULL)) OR (((quiet2_start >= 0) AND (quiet2_start <= 1439)) AND ((quiet2_end >= 0) AND (quiet2_end <= 1439)) AND (quiet2_start <> quiet2_end)))),
+    CONSTRAINT notification_user_settings_quiet2_days_check CHECK (((quiet2_days >= 1) AND (quiet2_days <= 127))),
+    CONSTRAINT notification_user_settings_quiet2_needs_first_check CHECK (((quiet2_start IS NULL) OR (quiet_start IS NOT NULL))),
+    CONSTRAINT notification_user_settings_quiet_check CHECK ((((quiet_start IS NULL) AND (quiet_end IS NULL)) OR (((quiet_start >= 0) AND (quiet_start <= 1439)) AND ((quiet_end >= 0) AND (quiet_end <= 1439)) AND (quiet_start <> quiet_end)))),
+    CONSTRAINT notification_user_settings_quiet_days_check CHECK (((quiet_days >= 1) AND (quiet_days <= 127))),
+    CONSTRAINT notification_user_settings_time_zone_check CHECK (((time_zone IS NULL) OR ((length(time_zone) >= 1) AND (length(time_zone) <= 64))))
 );
 
 
@@ -1072,9 +1656,11 @@ CREATE TABLE public.notifications (
     archived_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     project_id uuid,
-    CONSTRAINT notifications_kind_check CHECK ((kind = ANY (ARRAY['assigned'::text, 'state_change'::text, 'comment'::text, 'mention'::text, 'new_issue'::text, 'project_update_due'::text]))),
-    CONSTRAINT notifications_kind_target CHECK (((kind = 'project_update_due'::text) = (project_id IS NOT NULL))),
-    CONSTRAINT notifications_one_target CHECK ((num_nonnulls(issue_id, project_id) = 1))
+    snoozed_until timestamp with time zone,
+    document_id uuid,
+    CONSTRAINT notifications_kind_check CHECK ((kind = ANY (ARRAY['assigned'::text, 'state_change'::text, 'comment'::text, 'mention'::text, 'new_issue'::text, 'project_update_due'::text, 'change_request'::text, 'project_follow'::text, 'reminder'::text, 'pulse_summary'::text, 'document_update'::text]))),
+    CONSTRAINT notifications_kind_target CHECK (((kind = 'reminder'::text) OR ((kind = ANY (ARRAY['project_update_due'::text, 'project_follow'::text])) = (project_id IS NOT NULL)))),
+    CONSTRAINT notifications_one_target CHECK ((((kind = 'document_update'::text) AND (document_id IS NOT NULL) AND (issue_id IS NULL) AND (project_id IS NULL)) OR (((kind = 'reminder'::text) AND (num_nonnulls(issue_id, project_id, document_id) = 1)) OR ((kind = 'pulse_summary'::text) AND (issue_id IS NULL) AND (project_id IS NULL) AND (document_id IS NULL)) OR ((kind <> ALL (ARRAY['reminder'::text, 'pulse_summary'::text, 'document_update'::text])) AND (document_id IS NULL) AND ((num_nonnulls(issue_id, project_id) = 1) OR ((kind = 'project_follow'::text) AND (issue_id IS NOT NULL) AND (project_id IS NOT NULL)))))))
 );
 
 
@@ -1188,10 +1774,82 @@ CREATE TABLE public.orgs (
     avatar_key text,
     avatar_content_type text,
     avatar_version integer DEFAULT 0 NOT NULL,
+    initiatives_enabled boolean DEFAULT false NOT NULL,
+    pulse_default_cadence text DEFAULT 'never'::text NOT NULL,
+    pulse_last_due_at timestamp with time zone,
+    pulse_due_hour smallint DEFAULT 8 NOT NULL,
     CONSTRAINT orgs_avatar_shape CHECK ((((avatar_key IS NULL) = (avatar_content_type IS NULL)) AND (avatar_version >= 0) AND ((avatar_content_type IS NULL) OR (avatar_content_type = ANY (ARRAY['image/png'::text, 'image/jpeg'::text, 'image/gif'::text, 'image/webp'::text]))))),
     CONSTRAINT orgs_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 200))),
+    CONSTRAINT orgs_pulse_default_cadence_check CHECK ((pulse_default_cadence = ANY (ARRAY['never'::text, 'weekdays'::text, 'mondays'::text]))),
+    CONSTRAINT orgs_pulse_due_hour_check CHECK (((pulse_due_hour >= 0) AND (pulse_due_hour <= 23))),
     CONSTRAINT orgs_slug_format CHECK ((slug ~ '^[a-z0-9][a-z0-9-]{0,38}[a-z0-9]$'::text)),
     CONSTRAINT orgs_time_zone_check CHECK (((char_length(time_zone) >= 1) AND (char_length(time_zone) <= 64)))
+);
+
+
+--
+-- Name: outbound_webhook_deliveries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.outbound_webhook_deliveries (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    webhook_id uuid NOT NULL,
+    event_seq bigint NOT NULL,
+    event_type text NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    skip_reason text,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_status integer,
+    last_error text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    sent_at timestamp with time zone,
+    redelivered_at timestamp with time zone,
+    CONSTRAINT outbound_webhook_deliveries_error_check CHECK (((last_error IS NULL) OR (last_error = ANY (ARRAY['chat_rejected'::text, 'chat_gone'::text, 'chat_rate_limited'::text, 'chat_unavailable'::text, 'chat_unreachable'::text, 'chat_blocked'::text, 'chat_redirect'::text, 'chat_unreadable'::text])))),
+    CONSTRAINT outbound_webhook_deliveries_sent_check CHECK (((state <> 'sent'::text) OR (sent_at IS NOT NULL))),
+    CONSTRAINT outbound_webhook_deliveries_skip_check CHECK (((skip_reason IS NULL) OR (skip_reason = ANY (ARRAY['disabled'::text, 'not_selected'::text, 'unreadable'::text, 'rate_cap'::text, 'expired'::text, 'gone'::text])))),
+    CONSTRAINT outbound_webhook_deliveries_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'sending'::text, 'sent'::text, 'skipped'::text, 'dead'::text]))),
+    CONSTRAINT outbound_webhook_deliveries_type_check CHECK (((char_length(event_type) >= 1) AND (char_length(event_type) <= 64)))
+);
+
+
+--
+-- Name: outbound_webhooks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.outbound_webhooks (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    name text NOT NULL,
+    host text NOT NULL,
+    url_enc bytea NOT NULL,
+    secret_enc bytea NOT NULL,
+    secret_prev_enc bytea,
+    secret_prev_until timestamp with time zone,
+    seal_scope text NOT NULL,
+    resources text[] DEFAULT ARRAY['issue'::text, 'comment'::text, 'relation'::text, 'attachment'::text, 'reaction'::text, 'project'::text, 'project_update'::text, 'milestone'::text, 'document'::text, 'cycle'::text] NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    last_ok_at timestamp with time zone,
+    last_status integer,
+    last_error text,
+    updated_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    event_types text[] DEFAULT '{}'::text[] NOT NULL,
+    consecutive_dead integer DEFAULT 0 NOT NULL,
+    auto_disabled_at timestamp with time zone,
+    CONSTRAINT outbound_webhooks_dead_check CHECK ((consecutive_dead >= 0)),
+    CONSTRAINT outbound_webhooks_error_check CHECK (((last_error IS NULL) OR (last_error = ANY (ARRAY['chat_rejected'::text, 'chat_gone'::text, 'chat_rate_limited'::text, 'chat_unavailable'::text, 'chat_unreachable'::text, 'chat_blocked'::text, 'chat_redirect'::text, 'chat_unreadable'::text])))),
+    CONSTRAINT outbound_webhooks_event_types_check CHECK ((cardinality(event_types) <= 64)),
+    CONSTRAINT outbound_webhooks_host_check CHECK (((char_length(host) >= 1) AND (char_length(host) <= 255))),
+    CONSTRAINT outbound_webhooks_name_check CHECK (((char_length(name) >= 1) AND (char_length(name) <= 40))),
+    CONSTRAINT outbound_webhooks_prev_blob_check CHECK (((secret_prev_enc IS NULL) OR ((octet_length(secret_prev_enc) >= 29) AND (octet_length(secret_prev_enc) <= 512)))),
+    CONSTRAINT outbound_webhooks_prev_check CHECK (((secret_prev_enc IS NULL) = (secret_prev_until IS NULL))),
+    CONSTRAINT outbound_webhooks_resources_check CHECK ((resources <@ ARRAY['issue'::text, 'comment'::text, 'relation'::text, 'attachment'::text, 'reaction'::text, 'project'::text, 'project_update'::text, 'milestone'::text, 'document'::text, 'cycle'::text])),
+    CONSTRAINT outbound_webhooks_secret_blob_check CHECK (((octet_length(secret_enc) >= 29) AND (octet_length(secret_enc) <= 512))),
+    CONSTRAINT outbound_webhooks_url_blob_check CHECK (((octet_length(url_enc) >= 29) AND (octet_length(url_enc) <= 2048)))
 );
 
 
@@ -1245,7 +1903,7 @@ CREATE TABLE public.personal_webhooks (
     CONSTRAINT personal_webhooks_error_check CHECK (((last_error IS NULL) OR (last_error = ANY (ARRAY['chat_rejected'::text, 'chat_gone'::text, 'chat_rate_limited'::text, 'chat_unavailable'::text, 'chat_unreachable'::text, 'chat_blocked'::text, 'chat_redirect'::text, 'chat_unreadable'::text])))),
     CONSTRAINT personal_webhooks_events_check CHECK ((events <@ ARRAY['assigned'::text, 'my_issues'::text])),
     CONSTRAINT personal_webhooks_host_check CHECK (((char_length(host) >= 1) AND (char_length(host) <= 255))),
-    CONSTRAINT personal_webhooks_kind_check CHECK ((kind = ANY (ARRAY['slack'::text, 'discord'::text, 'fluxer'::text, 'custom'::text]))),
+    CONSTRAINT personal_webhooks_kind_check CHECK ((kind = ANY (ARRAY['slack'::text, 'discord'::text, 'fluxer'::text, 'teams'::text, 'custom'::text]))),
     CONSTRAINT personal_webhooks_name_check CHECK (((char_length(name) >= 1) AND (char_length(name) <= 40)))
 );
 
@@ -1321,6 +1979,39 @@ CREATE TABLE public.products (
 
 
 --
+-- Name: project_dependencies; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_dependencies (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    blocker_id uuid NOT NULL,
+    blocked_id uuid NOT NULL,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT project_dependencies_not_self CHECK ((blocker_id <> blocked_id))
+);
+
+
+--
+-- Name: project_follows; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_follows (
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    new_issues boolean DEFAULT true NOT NULL,
+    closed_issues boolean DEFAULT true NOT NULL,
+    description_changes boolean DEFAULT false NOT NULL,
+    updates boolean DEFAULT true NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    from_membership boolean DEFAULT false NOT NULL
+);
+
+
+--
 -- Name: project_label_assignments; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1345,6 +2036,61 @@ CREATE TABLE public.project_labels (
     CONSTRAINT project_labels_color_fmt CHECK ((color ~ '^#[0-9a-fA-F]{6}$'::text)),
     CONSTRAINT project_labels_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 100))),
     CONSTRAINT project_labels_not_own_parent CHECK ((parent_id IS DISTINCT FROM id))
+);
+
+
+--
+-- Name: project_members; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_members (
+    org_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: project_resources; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_resources (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    label text NOT NULL,
+    url text NOT NULL,
+    sort_order integer NOT NULL,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT project_resources_label_len CHECK (((char_length(label) >= 1) AND (char_length(label) <= 100))),
+    CONSTRAINT project_resources_url_len CHECK (((octet_length(url) >= 1) AND (octet_length(url) <= 2048))),
+    CONSTRAINT project_resources_url_scheme CHECK ((url ~* '^https?://'::text))
+);
+
+
+--
+-- Name: project_snapshots; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_snapshots (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    project_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    snapshot_date date NOT NULL,
+    scope_count integer DEFAULT 0 NOT NULL,
+    started_count integer DEFAULT 0 NOT NULL,
+    completed_count integer DEFAULT 0 NOT NULL,
+    canceled_count integer DEFAULT 0 NOT NULL,
+    scope_points bigint DEFAULT 0 NOT NULL,
+    started_points bigint DEFAULT 0 NOT NULL,
+    completed_points bigint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT project_snapshots_counts_check CHECK (((scope_count >= 0) AND (started_count >= 0) AND (completed_count >= 0) AND (canceled_count >= 0) AND (scope_points >= 0) AND (started_points >= 0) AND (completed_points >= 0)))
 );
 
 
@@ -1379,6 +2125,113 @@ CREATE TABLE public.project_teams (
 
 
 --
+-- Name: project_template_issue_labels; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_template_issue_labels (
+    org_id uuid NOT NULL,
+    issue_id uuid NOT NULL,
+    label_id uuid NOT NULL
+);
+
+
+--
+-- Name: project_template_issues; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_template_issues (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    template_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    parent_id uuid,
+    milestone_id uuid,
+    "position" integer NOT NULL,
+    title text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    priority smallint,
+    estimate integer,
+    state_id uuid,
+    assignee_id uuid,
+    due_offset_days integer,
+    CONSTRAINT project_template_issues_description_chk CHECK ((char_length(description) <= 20000)),
+    CONSTRAINT project_template_issues_due_chk CHECK (((due_offset_days IS NULL) OR ((due_offset_days >= 0) AND (due_offset_days <= 3650)))),
+    CONSTRAINT project_template_issues_estimate_chk CHECK (((estimate IS NULL) OR ((estimate >= 0) AND (estimate <= 1000)))),
+    CONSTRAINT project_template_issues_not_own_parent CHECK ((parent_id IS DISTINCT FROM id)),
+    CONSTRAINT project_template_issues_priority_chk CHECK (((priority IS NULL) OR ((priority >= 0) AND (priority <= 4)))),
+    CONSTRAINT project_template_issues_title_chk CHECK (((char_length(title) >= 1) AND (char_length(title) <= 500)))
+);
+
+
+--
+-- Name: project_template_labels; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_template_labels (
+    org_id uuid NOT NULL,
+    template_id uuid NOT NULL,
+    label_id uuid NOT NULL
+);
+
+
+--
+-- Name: project_template_milestones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_template_milestones (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    template_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    name text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    target_offset_days integer,
+    CONSTRAINT project_template_milestones_description_chk CHECK ((char_length(description) <= 20000)),
+    CONSTRAINT project_template_milestones_name_chk CHECK (((char_length(name) >= 1) AND (char_length(name) <= 255))),
+    CONSTRAINT project_template_milestones_target_chk CHECK (((target_offset_days IS NULL) OR ((target_offset_days >= 0) AND (target_offset_days <= 3650))))
+);
+
+
+--
+-- Name: project_template_teams; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_template_teams (
+    org_id uuid NOT NULL,
+    template_id uuid NOT NULL,
+    team_id uuid NOT NULL
+);
+
+
+--
+-- Name: project_templates; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.project_templates (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid,
+    name text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    content text DEFAULT ''::text NOT NULL,
+    emoji text,
+    status_id uuid,
+    lead_id uuid,
+    start_offset_days integer,
+    target_offset_days integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT project_templates_content_chk CHECK ((char_length(content) <= 100000)),
+    CONSTRAINT project_templates_description_chk CHECK ((char_length(description) <= 20000)),
+    CONSTRAINT project_templates_emoji_chk CHECK (((emoji IS NULL) OR ((emoji <> ''::text) AND (octet_length(emoji) <= 32)))),
+    CONSTRAINT project_templates_name_chk CHECK (((char_length(name) >= 1) AND (char_length(name) <= 100))),
+    CONSTRAINT project_templates_order_chk CHECK (((start_offset_days IS NULL) OR (target_offset_days IS NULL) OR (target_offset_days >= start_offset_days))),
+    CONSTRAINT project_templates_start_chk CHECK (((start_offset_days IS NULL) OR ((start_offset_days >= 0) AND (start_offset_days <= 3650)))),
+    CONSTRAINT project_templates_target_chk CHECK (((target_offset_days IS NULL) OR ((target_offset_days >= 0) AND (target_offset_days <= 3650))))
+);
+
+
+--
 -- Name: project_updates; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1390,6 +2243,8 @@ CREATE TABLE public.project_updates (
     health text NOT NULL,
     body text DEFAULT ''::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    edited_at timestamp with time zone,
+    edited_health_changed boolean DEFAULT false NOT NULL,
     CONSTRAINT project_updates_body_len CHECK ((char_length(body) <= 50000)),
     CONSTRAINT project_updates_health_check CHECK ((health = ANY (ARRAY['on_track'::text, 'at_risk'::text, 'off_track'::text])))
 );
@@ -1425,14 +2280,32 @@ CREATE TABLE public.projects (
     update_hour smallint DEFAULT 9 NOT NULL,
     update_last_due_at timestamp with time zone,
     emoji text,
+    priority smallint,
     CONSTRAINT projects_avatar_shape CHECK ((((avatar_key IS NULL) = (avatar_content_type IS NULL)) AND (avatar_version >= 0) AND ((avatar_content_type IS NULL) OR (avatar_content_type = ANY (ARRAY['image/png'::text, 'image/jpeg'::text, 'image/gif'::text, 'image/webp'::text]))))),
     CONSTRAINT projects_emoji_check CHECK (((emoji IS NULL) OR ((emoji <> ''::text) AND (octet_length(emoji) <= 32)))),
     CONSTRAINT projects_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 255))),
+    CONSTRAINT projects_priority_check CHECK (((priority IS NULL) OR ((priority >= 1) AND (priority <= 4)))),
     CONSTRAINT projects_state_check CHECK ((state = ANY (ARRAY['backlog'::text, 'planned'::text, 'started'::text, 'paused'::text, 'completed'::text, 'canceled'::text]))),
     CONSTRAINT projects_update_frequency_check CHECK ((update_frequency = ANY (ARRAY['none'::text, 'weekly'::text, 'biweekly'::text, 'monthly'::text]))),
     CONSTRAINT projects_update_hour_check CHECK (((update_hour >= 0) AND (update_hour <= 23))),
     CONSTRAINT projects_update_weekday_check CHECK (((update_weekday >= 0) AND (update_weekday <= 6))),
     CONSTRAINT projects_version_check CHECK ((version >= 1))
+);
+
+
+--
+-- Name: pulse_preferences; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.pulse_preferences (
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    cadence text,
+    sidebar text DEFAULT 'always'::text NOT NULL,
+    seen_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT pulse_preferences_cadence_check CHECK (((cadence IS NULL) OR (cadence = ANY (ARRAY['never'::text, 'weekdays'::text, 'mondays'::text])))),
+    CONSTRAINT pulse_preferences_sidebar_check CHECK ((sidebar = ANY (ARRAY['always'::text, 'badge'::text, 'never'::text])))
 );
 
 
@@ -1500,6 +2373,187 @@ CREATE TABLE public.push_relays (
     CONSTRAINT push_relays_host_check CHECK (((char_length(host) >= 1) AND (char_length(host) <= 253))),
     CONSTRAINT push_relays_secret_blob_check CHECK (((octet_length(secret_enc) >= 29) AND (octet_length(secret_enc) <= 2048))),
     CONSTRAINT push_relays_url_blob_check CHECK (((octet_length(url_enc) >= 29) AND (octet_length(url_enc) <= 2048)))
+);
+
+
+--
+-- Name: reactions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.reactions (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    emoji text NOT NULL,
+    issue_id uuid,
+    comment_id uuid,
+    project_update_id uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT reactions_emoji_len CHECK (((octet_length(emoji) >= 1) AND (octet_length(emoji) <= 32))),
+    CONSTRAINT reactions_one_target CHECK ((num_nonnulls(issue_id, comment_id, project_update_id) = 1))
+);
+
+
+--
+-- Name: recurring_issue_labels; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.recurring_issue_labels (
+    org_id uuid NOT NULL,
+    recurring_id uuid NOT NULL,
+    label_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: recurring_issues; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.recurring_issues (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    creator_id uuid,
+    title text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    priority smallint DEFAULT 0 NOT NULL,
+    estimate integer,
+    assignee_id uuid,
+    due_in_days integer,
+    frequency text NOT NULL,
+    interval_count integer DEFAULT 1 NOT NULL,
+    start_date date NOT NULL,
+    paused boolean DEFAULT false NOT NULL,
+    paused_reason text,
+    fail_count smallint DEFAULT 0 NOT NULL,
+    last_error text,
+    next_run_at timestamp with time zone NOT NULL,
+    last_run_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    run_minute smallint DEFAULT 1 NOT NULL,
+    weekdays smallint DEFAULT 0 NOT NULL,
+    wait_for_done boolean DEFAULT false NOT NULL,
+    last_issue_id uuid,
+    CONSTRAINT recurring_issues_due_in_days_check CHECK (((due_in_days IS NULL) OR ((due_in_days >= 0) AND (due_in_days <= 365)))),
+    CONSTRAINT recurring_issues_estimate_check CHECK (((estimate IS NULL) OR (estimate >= 0))),
+    CONSTRAINT recurring_issues_fail_count_check CHECK ((fail_count >= 0)),
+    CONSTRAINT recurring_issues_frequency_check CHECK ((frequency = ANY (ARRAY['daily'::text, 'weekly'::text, 'monthly'::text]))),
+    CONSTRAINT recurring_issues_interval_check CHECK (((interval_count >= 1) AND (interval_count <= 365))),
+    CONSTRAINT recurring_issues_last_error_check CHECK ((last_error = 'failed'::text)),
+    CONSTRAINT recurring_issues_paused_consistent CHECK ((paused = (paused_reason IS NOT NULL))),
+    CONSTRAINT recurring_issues_paused_reason_check CHECK ((paused_reason = ANY (ARRAY['manual'::text, 'creator'::text, 'access'::text, 'errors'::text]))),
+    CONSTRAINT recurring_issues_priority_check CHECK (((priority >= 0) AND (priority <= 4))),
+    CONSTRAINT recurring_issues_run_minute_check CHECK (((run_minute >= 0) AND (run_minute <= 1439))),
+    CONSTRAINT recurring_issues_title_len CHECK (((char_length(title) >= 1) AND (char_length(title) <= 500))),
+    CONSTRAINT recurring_issues_weekdays_check CHECK (((weekdays >= 0) AND (weekdays <= 127)))
+);
+
+
+--
+-- Name: release_issues; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.release_issues (
+    org_id uuid NOT NULL,
+    release_id uuid NOT NULL,
+    issue_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: release_stages; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.release_stages (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    name text NOT NULL,
+    "position" integer NOT NULL,
+    target_state_id uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT release_stages_name_check CHECK (((char_length(name) >= 1) AND (char_length(name) <= 60))),
+    CONSTRAINT release_stages_position_check CHECK (("position" >= 0))
+);
+
+
+--
+-- Name: releases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.releases (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    stage_id uuid NOT NULL,
+    name text NOT NULL,
+    version text NOT NULL,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT releases_name_check CHECK (((char_length(name) >= 1) AND (char_length(name) <= 100))),
+    CONSTRAINT releases_version_check CHECK (((char_length(version) >= 1) AND (char_length(version) <= 64)))
+);
+
+
+--
+-- Name: reminders; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.reminders (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    issue_id uuid,
+    project_id uuid,
+    document_id uuid,
+    remind_at timestamp with time zone NOT NULL,
+    attempts smallint DEFAULT 0 NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT reminders_one_target CHECK ((num_nonnulls(issue_id, project_id, document_id) = 1))
+);
+
+
+--
+-- Name: saved_views; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.saved_views (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    owner_id uuid NOT NULL,
+    scope text DEFAULT 'personal'::text NOT NULL,
+    name text NOT NULL,
+    description text DEFAULT ''::text NOT NULL,
+    version integer DEFAULT 1 NOT NULL,
+    config jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT saved_views_config_chk CHECK (((jsonb_typeof(config) = 'object'::text) AND (octet_length((config)::text) <= 32768))),
+    CONSTRAINT saved_views_description_chk CHECK ((char_length(description) <= 2000)),
+    CONSTRAINT saved_views_name_chk CHECK (((char_length(name) >= 1) AND (char_length(name) <= 100))),
+    CONSTRAINT saved_views_scope_chk CHECK ((scope = ANY (ARRAY['personal'::text, 'workspace'::text])))
+);
+
+
+--
+-- Name: search_recents; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.search_recents (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    kind text NOT NULL,
+    query text,
+    issue_id uuid,
+    used_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT search_recents_shape_check CHECK ((((kind = 'query'::text) AND (query IS NOT NULL) AND (issue_id IS NULL) AND ((char_length(query) >= 1) AND (char_length(query) <= 200)) AND (btrim(query) <> ''::text)) OR ((kind = 'issue'::text) AND (issue_id IS NOT NULL) AND (query IS NULL))))
 );
 
 
@@ -1614,6 +2668,20 @@ CREATE TABLE public.team_members (
 
 
 --
+-- Name: team_triage_duty; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.team_triage_duty (
+    org_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT team_triage_duty_position_check CHECK (("position" >= 0))
+);
+
+
+--
 -- Name: teams; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1635,10 +2703,119 @@ CREATE TABLE public.teams (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     archived_at timestamp with time zone,
+    auto_close_days integer,
+    auto_archive_months integer,
+    cycle_cooldown_days integer DEFAULT 0 NOT NULL,
+    cycle_upcoming_count integer DEFAULT 1 NOT NULL,
+    cycle_auto_add boolean DEFAULT false NOT NULL,
+    auto_close_parent boolean DEFAULT false NOT NULL,
+    auto_close_children boolean DEFAULT false NOT NULL,
+    cycle_measure text DEFAULT 'issues'::text NOT NULL,
+    default_estimate integer,
+    cycle_late_hours integer DEFAULT 0 NOT NULL,
+    cycle_weekend_days smallint[] DEFAULT '{0,6}'::smallint[] NOT NULL,
+    triage_enabled boolean DEFAULT true NOT NULL,
+    triage_require_priority boolean DEFAULT false NOT NULL,
+    triage_mode text DEFAULT 'none'::text NOT NULL,
+    triage_rotation text DEFAULT 'none'::text NOT NULL,
+    triage_rules_mode text DEFAULT 'first'::text NOT NULL,
+    CONSTRAINT teams_auto_archive_months_check CHECK (((auto_archive_months IS NULL) OR ((auto_archive_months >= 1) AND (auto_archive_months <= 120)))),
+    CONSTRAINT teams_auto_close_days_check CHECK (((auto_close_days IS NULL) OR ((auto_close_days >= 1) AND (auto_close_days <= 3650)))),
+    CONSTRAINT teams_cycle_cooldown_check CHECK (((cycle_cooldown_days >= 0) AND (cycle_cooldown_days <= 28))),
+    CONSTRAINT teams_cycle_late_hours_check CHECK (((cycle_late_hours >= 0) AND (cycle_late_hours <= 168))),
     CONSTRAINT teams_cycle_length_check CHECK (((cycle_length_days >= 1) AND (cycle_length_days <= 56))),
+    CONSTRAINT teams_cycle_measure_check CHECK ((cycle_measure = ANY (ARRAY['issues'::text, 'points'::text]))),
+    CONSTRAINT teams_cycle_upcoming_check CHECK (((cycle_upcoming_count >= 1) AND (cycle_upcoming_count <= 6))),
     CONSTRAINT teams_cycle_weekday_check CHECK (((cycle_start_weekday >= 0) AND (cycle_start_weekday <= 6))),
+    CONSTRAINT teams_cycle_weekend_days_check CHECK (((cycle_weekend_days <@ ARRAY[(0)::smallint, (1)::smallint, (2)::smallint, (3)::smallint, (4)::smallint, (5)::smallint, (6)::smallint]) AND (cardinality(cycle_weekend_days) <= 6))),
+    CONSTRAINT teams_default_estimate_check CHECK (((default_estimate IS NULL) OR ((default_estimate >= 1) AND (default_estimate <= 1000)))),
     CONSTRAINT teams_key_format CHECK ((key ~ '^[A-Z][A-Z0-9]{0,9}$'::text)),
-    CONSTRAINT teams_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 200)))
+    CONSTRAINT teams_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 200))),
+    CONSTRAINT teams_triage_mode_check CHECK ((triage_mode = ANY (ARRAY['none'::text, 'notify'::text, 'assign'::text]))),
+    CONSTRAINT teams_triage_rotation_check CHECK ((triage_rotation = ANY (ARRAY['none'::text, 'day'::text, 'week'::text]))),
+    CONSTRAINT teams_triage_rules_mode_check CHECK ((triage_rules_mode = ANY (ARRAY['first'::text, 'all'::text])))
+);
+
+
+--
+-- Name: token_teams; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.token_teams (
+    org_id uuid NOT NULL,
+    token_id uuid NOT NULL,
+    team_id uuid NOT NULL
+);
+
+
+--
+-- Name: triage_rule_labels; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.triage_rule_labels (
+    org_id uuid NOT NULL,
+    rule_id uuid NOT NULL,
+    label_id uuid NOT NULL,
+    kind text NOT NULL,
+    CONSTRAINT triage_rule_labels_kind_check CHECK ((kind = ANY (ARRAY['match'::text, 'add'::text])))
+);
+
+
+--
+-- Name: triage_rules; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.triage_rules (
+    id uuid DEFAULT public.uuidv7() NOT NULL,
+    org_id uuid NOT NULL,
+    team_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    name text NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    match_priorities smallint[] DEFAULT '{}'::smallint[] NOT NULL,
+    match_unassigned boolean DEFAULT false NOT NULL,
+    match_project_id uuid,
+    set_assignee_id uuid,
+    set_project_id uuid,
+    set_priority smallint,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT triage_rules_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 80))),
+    CONSTRAINT triage_rules_position_check CHECK (("position" >= 0)),
+    CONSTRAINT triage_rules_priorities_check CHECK ((match_priorities <@ ARRAY[(0)::smallint, (1)::smallint, (2)::smallint, (3)::smallint, (4)::smallint])),
+    CONSTRAINT triage_rules_set_priority_check CHECK (((set_priority IS NULL) OR ((set_priority >= 0) AND (set_priority <= 4))))
+);
+
+
+--
+-- Name: triage_snoozes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.triage_snoozes (
+    org_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    issue_id uuid NOT NULL,
+    snoozed_at timestamp with time zone DEFAULT now() NOT NULL,
+    until timestamp with time zone,
+    until_activity boolean DEFAULT false NOT NULL,
+    CONSTRAINT triage_snoozes_has_end CHECK (((until IS NOT NULL) OR until_activity))
+);
+
+
+--
+-- Name: triage_suggestion_decisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.triage_suggestion_decisions (
+    org_id uuid NOT NULL,
+    issue_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    kind text NOT NULL,
+    value_id uuid NOT NULL,
+    decision text NOT NULL,
+    decided_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT triage_suggestion_decisions_decision_check CHECK ((decision = ANY (ARRAY['accepted'::text, 'dismissed'::text]))),
+    CONSTRAINT triage_suggestion_decisions_kind_check CHECK ((kind = ANY (ARRAY['duplicate'::text, 'label'::text, 'assignee'::text])))
 );
 
 
@@ -1650,7 +2827,34 @@ CREATE TABLE public.user_preferences (
     user_id uuid NOT NULL,
     theme text DEFAULT 'linear'::text NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT user_preferences_theme_check CHECK ((theme = ANY (ARRAY['linear'::text, 'paper'::text, 'terminal'::text])))
+    whats_new_seen text,
+    home_view text DEFAULT 'issues'::text NOT NULL,
+    first_day_of_week smallint DEFAULT 0 NOT NULL,
+    name_display text DEFAULT 'full'::text NOT NULL,
+    submit_key text DEFAULT 'mod-enter'::text NOT NULL,
+    auto_assign_new boolean DEFAULT false NOT NULL,
+    auto_assign_start boolean DEFAULT false NOT NULL,
+    font_size text DEFAULT 'default'::text NOT NULL,
+    underline_links boolean DEFAULT false NOT NULL,
+    pointer_cursor boolean DEFAULT false NOT NULL,
+    date_format text DEFAULT 'iso'::text NOT NULL,
+    convert_emoticons boolean DEFAULT false NOT NULL,
+    density text DEFAULT 'default'::text NOT NULL,
+    time_format text DEFAULT 'auto'::text NOT NULL,
+    time_zone text DEFAULT 'auto'::text NOT NULL,
+    inbox_prefs jsonb,
+    CONSTRAINT user_preferences_date_format_check CHECK ((date_format = ANY (ARRAY['iso'::text, 'dmy'::text, 'mdy'::text]))),
+    CONSTRAINT user_preferences_density_check CHECK ((density = ANY (ARRAY['default'::text, 'compact'::text]))),
+    CONSTRAINT user_preferences_first_day_check CHECK ((first_day_of_week = ANY (ARRAY[0, 1, 6]))),
+    CONSTRAINT user_preferences_font_size_check CHECK ((font_size = ANY (ARRAY['small'::text, 'default'::text, 'large'::text]))),
+    CONSTRAINT user_preferences_home_view_check CHECK (((home_view = ANY (ARRAY['issues'::text, 'my-issues'::text, 'inbox'::text, 'projects'::text])) OR (home_view ~ '^team:[A-Z][A-Z0-9]{0,9}$'::text))),
+    CONSTRAINT user_preferences_inbox_prefs_check CHECK (((inbox_prefs IS NULL) OR ((jsonb_typeof(inbox_prefs) = 'object'::text) AND (pg_column_size(inbox_prefs) <= 1024)))),
+    CONSTRAINT user_preferences_name_display_check CHECK ((name_display = ANY (ARRAY['full'::text, 'username'::text]))),
+    CONSTRAINT user_preferences_submit_key_check CHECK ((submit_key = ANY (ARRAY['enter'::text, 'mod-enter'::text]))),
+    CONSTRAINT user_preferences_theme_check CHECK ((theme = ANY (ARRAY['linear'::text, 'paper'::text, 'terminal'::text]))),
+    CONSTRAINT user_preferences_time_format_check CHECK ((time_format = ANY (ARRAY['auto'::text, '12h'::text, '24h'::text]))),
+    CONSTRAINT user_preferences_time_zone_check CHECK (((time_zone = 'auto'::text) OR (time_zone ~ '^[A-Za-z][A-Za-z0-9_+/-]{0,63}$'::text))),
+    CONSTRAINT user_preferences_whats_new_seen_check CHECK (((whats_new_seen IS NULL) OR (whats_new_seen ~ '^[a-z0-9][a-z0-9._-]{0,63}$'::text)))
 );
 
 
@@ -1668,7 +2872,9 @@ CREATE TABLE public.user_view_preferences (
     hide_empty boolean DEFAULT false NOT NULL,
     hidden_columns text[] DEFAULT '{}'::text[] NOT NULL,
     group_by text DEFAULT 'state'::text NOT NULL,
+    display jsonb,
     CONSTRAINT user_view_preferences_changed_check CHECK ((changed_at >= 0)),
+    CONSTRAINT user_view_preferences_display_check CHECK (((display IS NULL) OR ((jsonb_typeof(display) = 'object'::text) AND (octet_length((display)::text) <= 8192)))),
     CONSTRAINT user_view_preferences_group_by_check CHECK ((group_by = ANY (ARRAY['state'::text, 'assignee'::text, 'priority'::text, 'label'::text, 'project'::text]))),
     CONSTRAINT user_view_preferences_hidden_check CHECK (((cardinality(hidden_columns) <= 30) AND (octet_length(array_to_string(hidden_columns, ','::text)) <= 12100))),
     CONSTRAINT user_view_preferences_place_check CHECK ((place ~ '^[a-z0-9._:-]{1,200}$'::text)),
@@ -1694,6 +2900,17 @@ CREATE TABLE public.users (
     email_unproven boolean DEFAULT false NOT NULL,
     CONSTRAINT users_name_len CHECK (((char_length(name) >= 1) AND (char_length(name) <= 200))),
     CONSTRAINT users_username_format CHECK ((username ~ '^[a-z][a-z0-9_-]{0,38}$'::text))
+);
+
+
+--
+-- Name: webhook_cursors; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.webhook_cursors (
+    org_id uuid NOT NULL,
+    last_seq bigint NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 
@@ -1734,6 +2951,14 @@ ALTER TABLE ONLY public.agent_guidance
 
 
 --
+-- Name: api_tokens api_tokens_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.api_tokens
+    ADD CONSTRAINT api_tokens_org_id_id_key UNIQUE (org_id, id);
+
+
+--
 -- Name: api_tokens api_tokens_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1763,6 +2988,22 @@ ALTER TABLE ONLY public.attachments
 
 ALTER TABLE ONLY public.attachments
     ADD CONSTRAINT attachments_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: audit_log audit_log_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_log
+    ADD CONSTRAINT audit_log_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: audit_settings audit_settings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_settings
+    ADD CONSTRAINT audit_settings_pkey PRIMARY KEY (org_id);
 
 
 --
@@ -1830,6 +3071,30 @@ ALTER TABLE ONLY public.backup_settings
 
 
 --
+-- Name: calendar_feeds calendar_feeds_hash_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_feeds
+    ADD CONSTRAINT calendar_feeds_hash_key UNIQUE (token_hash);
+
+
+--
+-- Name: calendar_feeds calendar_feeds_member_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_feeds
+    ADD CONSTRAINT calendar_feeds_member_key UNIQUE (org_id, user_id);
+
+
+--
+-- Name: calendar_feeds calendar_feeds_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_feeds
+    ADD CONSTRAINT calendar_feeds_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: chat_mentions chat_mentions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1870,6 +3135,30 @@ ALTER TABLE ONLY public.chat_services
 
 
 --
+-- Name: comment_drafts comment_drafts_one_per_issue; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.comment_drafts
+    ADD CONSTRAINT comment_drafts_one_per_issue UNIQUE (org_id, user_id, issue_id);
+
+
+--
+-- Name: comment_drafts comment_drafts_org_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.comment_drafts
+    ADD CONSTRAINT comment_drafts_org_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: comment_drafts comment_drafts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.comment_drafts
+    ADD CONSTRAINT comment_drafts_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: comments comments_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1883,6 +3172,38 @@ ALTER TABLE ONLY public.comments
 
 ALTER TABLE ONLY public.comments
     ADD CONSTRAINT comments_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: customer_requests customer_requests_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customer_requests
+    ADD CONSTRAINT customer_requests_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: customer_requests customer_requests_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customer_requests
+    ADD CONSTRAINT customer_requests_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: customers customers_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customers
+    ADD CONSTRAINT customers_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: customers customers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customers
+    ADD CONSTRAINT customers_pkey PRIMARY KEY (id);
 
 
 --
@@ -1926,6 +3247,86 @@ ALTER TABLE ONLY public.cycles
 
 
 --
+-- Name: dashboard_widgets dashboard_widgets_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dashboard_widgets
+    ADD CONSTRAINT dashboard_widgets_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: dashboard_widgets dashboard_widgets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dashboard_widgets
+    ADD CONSTRAINT dashboard_widgets_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: dashboards dashboards_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dashboards
+    ADD CONSTRAINT dashboards_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: dashboards dashboards_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dashboards
+    ADD CONSTRAINT dashboards_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: document_comment_threads document_comment_threads_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_comment_threads
+    ADD CONSTRAINT document_comment_threads_pkey PRIMARY KEY (org_id, comment_id);
+
+
+--
+-- Name: document_subscriptions document_subscriptions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_subscriptions
+    ADD CONSTRAINT document_subscriptions_pkey PRIMARY KEY (org_id, document_id, user_id);
+
+
+--
+-- Name: document_templates document_templates_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_templates
+    ADD CONSTRAINT document_templates_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: document_templates document_templates_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_templates
+    ADD CONSTRAINT document_templates_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: document_versions document_versions_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_versions
+    ADD CONSTRAINT document_versions_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: document_versions document_versions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_versions
+    ADD CONSTRAINT document_versions_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: documents documents_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1950,11 +3351,35 @@ ALTER TABLE ONLY public.documents
 
 
 --
+-- Name: email_changes email_changes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.email_changes
+    ADD CONSTRAINT email_changes_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: events events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.events
     ADD CONSTRAINT events_pkey PRIMARY KEY (org_id, seq);
+
+
+--
+-- Name: favorites favorites_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.favorites
+    ADD CONSTRAINT favorites_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: favorites favorites_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.favorites
+    ADD CONSTRAINT favorites_pkey PRIMARY KEY (id);
 
 
 --
@@ -2110,6 +3535,78 @@ ALTER TABLE ONLY public.import_sessions
 
 
 --
+-- Name: inbound_hooks inbound_hooks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inbound_hooks
+    ADD CONSTRAINT inbound_hooks_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: initiative_label_assignments initiative_label_assignments_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_label_assignments
+    ADD CONSTRAINT initiative_label_assignments_pkey PRIMARY KEY (initiative_id, label_id);
+
+
+--
+-- Name: initiative_projects initiative_projects_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_projects
+    ADD CONSTRAINT initiative_projects_pkey PRIMARY KEY (initiative_id, project_id);
+
+
+--
+-- Name: initiative_resources initiative_resources_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_resources
+    ADD CONSTRAINT initiative_resources_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: initiative_resources initiative_resources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_resources
+    ADD CONSTRAINT initiative_resources_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: initiative_updates initiative_updates_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_updates
+    ADD CONSTRAINT initiative_updates_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: initiative_updates initiative_updates_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_updates
+    ADD CONSTRAINT initiative_updates_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: initiatives initiatives_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiatives
+    ADD CONSTRAINT initiatives_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: initiatives initiatives_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiatives
+    ADD CONSTRAINT initiatives_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: issue_activity issue_activity_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2118,11 +3615,51 @@ ALTER TABLE ONLY public.issue_activity
 
 
 --
+-- Name: issue_aliases issue_aliases_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_aliases
+    ADD CONSTRAINT issue_aliases_pkey PRIMARY KEY (team_id, number);
+
+
+--
 -- Name: issue_counters issue_counters_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.issue_counters
     ADD CONSTRAINT issue_counters_pkey PRIMARY KEY (team_id);
+
+
+--
+-- Name: issue_description_versions issue_description_versions_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_description_versions
+    ADD CONSTRAINT issue_description_versions_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: issue_description_versions issue_description_versions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_description_versions
+    ADD CONSTRAINT issue_description_versions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: issue_drafts issue_drafts_org_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_drafts
+    ADD CONSTRAINT issue_drafts_org_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: issue_drafts issue_drafts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_drafts
+    ADD CONSTRAINT issue_drafts_pkey PRIMARY KEY (id);
 
 
 --
@@ -2163,6 +3700,38 @@ ALTER TABLE ONLY public.issue_state_changes
 
 ALTER TABLE ONLY public.issue_subscriptions
     ADD CONSTRAINT issue_subscriptions_pkey PRIMARY KEY (org_id, issue_id, user_id);
+
+
+--
+-- Name: issue_template_labels issue_template_labels_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_template_labels
+    ADD CONSTRAINT issue_template_labels_pkey PRIMARY KEY (template_id, label_id);
+
+
+--
+-- Name: issue_template_subs issue_template_subs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_template_subs
+    ADD CONSTRAINT issue_template_subs_pkey PRIMARY KEY (template_id, sub_template_id);
+
+
+--
+-- Name: issue_templates issue_templates_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_templates
+    ADD CONSTRAINT issue_templates_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: issue_templates issue_templates_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_templates
+    ADD CONSTRAINT issue_templates_pkey PRIMARY KEY (id);
 
 
 --
@@ -2390,6 +3959,38 @@ ALTER TABLE ONLY public.orgs
 
 
 --
+-- Name: outbound_webhook_deliveries outbound_webhook_deliveries_event_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhook_deliveries
+    ADD CONSTRAINT outbound_webhook_deliveries_event_key UNIQUE (webhook_id, event_seq);
+
+
+--
+-- Name: outbound_webhook_deliveries outbound_webhook_deliveries_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhook_deliveries
+    ADD CONSTRAINT outbound_webhook_deliveries_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: outbound_webhooks outbound_webhooks_org_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhooks
+    ADD CONSTRAINT outbound_webhooks_org_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: outbound_webhooks outbound_webhooks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhooks
+    ADD CONSTRAINT outbound_webhooks_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: personal_webhook_outbox personal_webhook_outbox_dedupe_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2462,6 +4063,22 @@ ALTER TABLE ONLY public.products
 
 
 --
+-- Name: project_dependencies project_dependencies_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_dependencies
+    ADD CONSTRAINT project_dependencies_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: project_follows project_follows_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_follows
+    ADD CONSTRAINT project_follows_pkey PRIMARY KEY (org_id, user_id, project_id);
+
+
+--
 -- Name: project_label_assignments project_label_assignments_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2483,6 +4100,46 @@ ALTER TABLE ONLY public.project_labels
 
 ALTER TABLE ONLY public.project_labels
     ADD CONSTRAINT project_labels_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: project_members project_members_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_members
+    ADD CONSTRAINT project_members_pkey PRIMARY KEY (org_id, project_id, user_id);
+
+
+--
+-- Name: project_resources project_resources_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_resources
+    ADD CONSTRAINT project_resources_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: project_resources project_resources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_resources
+    ADD CONSTRAINT project_resources_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: project_snapshots project_snapshots_day_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_snapshots
+    ADD CONSTRAINT project_snapshots_day_key UNIQUE (project_id, team_id, snapshot_date);
+
+
+--
+-- Name: project_snapshots project_snapshots_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_snapshots
+    ADD CONSTRAINT project_snapshots_pkey PRIMARY KEY (id);
 
 
 --
@@ -2518,6 +4175,110 @@ ALTER TABLE ONLY public.project_teams
 
 
 --
+-- Name: project_template_issue_labels project_template_issue_labels_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issue_labels
+    ADD CONSTRAINT project_template_issue_labels_pkey PRIMARY KEY (issue_id, label_id);
+
+
+--
+-- Name: project_template_issues project_template_issues_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: project_template_issues project_template_issues_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: project_template_issues project_template_issues_pos_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_pos_uq UNIQUE (template_id, "position");
+
+
+--
+-- Name: project_template_issues project_template_issues_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_uq UNIQUE (org_id, template_id, id);
+
+
+--
+-- Name: project_template_labels project_template_labels_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_labels
+    ADD CONSTRAINT project_template_labels_pkey PRIMARY KEY (template_id, label_id);
+
+
+--
+-- Name: project_template_milestones project_template_milestones_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_milestones
+    ADD CONSTRAINT project_template_milestones_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: project_template_milestones project_template_milestones_pos_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_milestones
+    ADD CONSTRAINT project_template_milestones_pos_uq UNIQUE (template_id, "position");
+
+
+--
+-- Name: project_template_milestones project_template_milestones_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_milestones
+    ADD CONSTRAINT project_template_milestones_uq UNIQUE (org_id, template_id, id);
+
+
+--
+-- Name: project_template_teams project_template_teams_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_teams
+    ADD CONSTRAINT project_template_teams_pkey PRIMARY KEY (template_id, team_id);
+
+
+--
+-- Name: project_template_teams project_template_teams_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_teams
+    ADD CONSTRAINT project_template_teams_uq UNIQUE (org_id, template_id, team_id);
+
+
+--
+-- Name: project_templates project_templates_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_templates
+    ADD CONSTRAINT project_templates_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: project_templates project_templates_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_templates
+    ADD CONSTRAINT project_templates_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: project_updates project_updates_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2547,6 +4308,14 @@ ALTER TABLE ONLY public.projects
 
 ALTER TABLE ONLY public.projects
     ADD CONSTRAINT projects_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: pulse_preferences pulse_preferences_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.pulse_preferences
+    ADD CONSTRAINT pulse_preferences_pkey PRIMARY KEY (org_id, user_id);
 
 
 --
@@ -2587,6 +4356,134 @@ ALTER TABLE ONLY public.push_outbox
 
 ALTER TABLE ONLY public.push_relays
     ADD CONSTRAINT push_relays_pkey PRIMARY KEY (org_id);
+
+
+--
+-- Name: reactions reactions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reactions
+    ADD CONSTRAINT reactions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: recurring_issue_labels recurring_issue_labels_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issue_labels
+    ADD CONSTRAINT recurring_issue_labels_pkey PRIMARY KEY (recurring_id, label_id);
+
+
+--
+-- Name: recurring_issues recurring_issues_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issues
+    ADD CONSTRAINT recurring_issues_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: recurring_issues recurring_issues_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issues
+    ADD CONSTRAINT recurring_issues_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: release_issues release_issues_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.release_issues
+    ADD CONSTRAINT release_issues_pkey PRIMARY KEY (release_id, issue_id);
+
+
+--
+-- Name: release_stages release_stages_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.release_stages
+    ADD CONSTRAINT release_stages_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: release_stages release_stages_team_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.release_stages
+    ADD CONSTRAINT release_stages_team_id_id_key UNIQUE (team_id, id);
+
+
+--
+-- Name: release_stages release_stages_team_position_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.release_stages
+    ADD CONSTRAINT release_stages_team_position_key UNIQUE (team_id, "position") DEFERRABLE INITIALLY DEFERRED;
+
+
+--
+-- Name: releases releases_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.releases
+    ADD CONSTRAINT releases_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: releases releases_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.releases
+    ADD CONSTRAINT releases_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: releases releases_team_version_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.releases
+    ADD CONSTRAINT releases_team_version_key UNIQUE (team_id, version);
+
+
+--
+-- Name: reminders reminders_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reminders
+    ADD CONSTRAINT reminders_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: reminders reminders_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reminders
+    ADD CONSTRAINT reminders_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: saved_views saved_views_org_id_uq; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.saved_views
+    ADD CONSTRAINT saved_views_org_id_uq UNIQUE (org_id, id);
+
+
+--
+-- Name: saved_views saved_views_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.saved_views
+    ADD CONSTRAINT saved_views_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: search_recents search_recents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.search_recents
+    ADD CONSTRAINT search_recents_pkey PRIMARY KEY (id);
 
 
 --
@@ -2646,6 +4543,14 @@ ALTER TABLE ONLY public.team_members
 
 
 --
+-- Name: team_triage_duty team_triage_duty_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.team_triage_duty
+    ADD CONSTRAINT team_triage_duty_pkey PRIMARY KEY (team_id, user_id);
+
+
+--
 -- Name: teams teams_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2667,6 +4572,62 @@ ALTER TABLE ONLY public.teams
 
 ALTER TABLE ONLY public.teams
     ADD CONSTRAINT teams_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: token_teams token_teams_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.token_teams
+    ADD CONSTRAINT token_teams_pkey PRIMARY KEY (org_id, token_id, team_id);
+
+
+--
+-- Name: triage_rule_labels triage_rule_labels_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rule_labels
+    ADD CONSTRAINT triage_rule_labels_pkey PRIMARY KEY (rule_id, label_id, kind);
+
+
+--
+-- Name: triage_rules triage_rules_org_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rules
+    ADD CONSTRAINT triage_rules_org_id_id_key UNIQUE (org_id, id);
+
+
+--
+-- Name: triage_rules triage_rules_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rules
+    ADD CONSTRAINT triage_rules_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: triage_rules triage_rules_position_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rules
+    ADD CONSTRAINT triage_rules_position_key UNIQUE (team_id, "position");
+
+
+--
+-- Name: triage_snoozes triage_snoozes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_snoozes
+    ADD CONSTRAINT triage_snoozes_pkey PRIMARY KEY (org_id, user_id, issue_id);
+
+
+--
+-- Name: triage_suggestion_decisions triage_suggestion_decisions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_suggestion_decisions
+    ADD CONSTRAINT triage_suggestion_decisions_pkey PRIMARY KEY (issue_id, user_id, kind, value_id);
 
 
 --
@@ -2699,6 +4660,14 @@ ALTER TABLE ONLY public.users
 
 ALTER TABLE ONLY public.users
     ADD CONSTRAINT users_username_key UNIQUE (username);
+
+
+--
+-- Name: webhook_cursors webhook_cursors_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.webhook_cursors
+    ADD CONSTRAINT webhook_cursors_pkey PRIMARY KEY (org_id);
 
 
 --
@@ -2780,6 +4749,13 @@ CREATE INDEX attachments_issue_idx ON public.attachments USING btree (org_id, is
 --
 
 CREATE UNIQUE INDEX attachments_object_key_key ON public.attachments USING btree (object_key) WHERE (object_key IS NOT NULL);
+
+
+--
+-- Name: audit_log_org_time_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_log_org_time_idx ON public.audit_log USING btree (org_id, created_at DESC, id DESC);
 
 
 --
@@ -2937,6 +4913,13 @@ CREATE INDEX chat_services_team_idx ON public.chat_services USING btree (org_id,
 
 
 --
+-- Name: comment_drafts_owner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX comment_drafts_owner_idx ON public.comment_drafts USING btree (org_id, user_id, updated_at DESC);
+
+
+--
 -- Name: comments_author_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -2962,6 +4945,55 @@ CREATE INDEX comments_issue_idx ON public.comments USING btree (org_id, issue_id
 --
 
 CREATE INDEX comments_parent_idx ON public.comments USING btree (org_id, parent_id) WHERE (parent_id IS NOT NULL);
+
+
+--
+-- Name: comments_search_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX comments_search_idx ON public.comments USING gin (to_tsvector('english'::regconfig, "left"(body, 200000)));
+
+
+--
+-- Name: customer_requests_creator_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX customer_requests_creator_idx ON public.customer_requests USING btree (org_id, created_by) WHERE (created_by IS NOT NULL);
+
+
+--
+-- Name: customer_requests_customer_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX customer_requests_customer_idx ON public.customer_requests USING btree (org_id, customer_id, requested_at DESC);
+
+
+--
+-- Name: customer_requests_issue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX customer_requests_issue_idx ON public.customer_requests USING btree (org_id, issue_id) WHERE (issue_id IS NOT NULL);
+
+
+--
+-- Name: customer_requests_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX customer_requests_project_idx ON public.customer_requests USING btree (org_id, project_id) WHERE (project_id IS NOT NULL);
+
+
+--
+-- Name: customers_name_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX customers_name_uq ON public.customers USING btree (org_id, lower(name));
+
+
+--
+-- Name: customers_owner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX customers_owner_idx ON public.customers USING btree (org_id, owner_id) WHERE (owner_id IS NOT NULL);
 
 
 --
@@ -2993,10 +5025,87 @@ CREATE INDEX cycles_team_range_idx ON public.cycles USING btree (org_id, team_id
 
 
 --
+-- Name: dashboard_widgets_dashboard_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX dashboard_widgets_dashboard_idx ON public.dashboard_widgets USING btree (org_id, dashboard_id, "position");
+
+
+--
+-- Name: dashboards_owner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX dashboards_owner_idx ON public.dashboards USING btree (org_id, owner_id);
+
+
+--
+-- Name: dashboards_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX dashboards_team_idx ON public.dashboards USING btree (org_id, team_id) WHERE (team_id IS NOT NULL);
+
+
+--
+-- Name: document_subscriptions_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX document_subscriptions_user_idx ON public.document_subscriptions USING btree (org_id, user_id);
+
+
+--
+-- Name: document_templates_org_name_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX document_templates_org_name_uq ON public.document_templates USING btree (org_id, lower(name)) WHERE (team_id IS NULL);
+
+
+--
+-- Name: document_templates_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX document_templates_team_idx ON public.document_templates USING btree (org_id, team_id);
+
+
+--
+-- Name: document_templates_team_name_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX document_templates_team_name_uq ON public.document_templates USING btree (org_id, team_id, lower(name)) WHERE (team_id IS NOT NULL);
+
+
+--
+-- Name: document_versions_document_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX document_versions_document_idx ON public.document_versions USING btree (org_id, document_id, created_at DESC, id DESC);
+
+
+--
 -- Name: documents_creator_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX documents_creator_idx ON public.documents USING btree (creator_id) WHERE (creator_id IS NOT NULL);
+
+
+--
+-- Name: documents_cycle_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX documents_cycle_idx ON public.documents USING btree (org_id, cycle_id) WHERE (cycle_id IS NOT NULL);
+
+
+--
+-- Name: documents_initiative_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX documents_initiative_idx ON public.documents USING btree (org_id, initiative_id) WHERE (initiative_id IS NOT NULL);
+
+
+--
+-- Name: documents_issue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX documents_issue_idx ON public.documents USING btree (org_id, issue_id) WHERE (issue_id IS NOT NULL);
 
 
 --
@@ -3014,6 +5123,41 @@ CREATE INDEX documents_project_idx ON public.documents USING btree (org_id, proj
 
 
 --
+-- Name: documents_search_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX documents_search_idx ON public.documents USING gin (((setweight(to_tsvector('english'::regconfig, "left"(title, 200000)), 'A'::"char") || setweight(to_tsvector('english'::regconfig, "left"(COALESCE(content, ''::text), 200000)), 'B'::"char"))));
+
+
+--
+-- Name: documents_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX documents_team_idx ON public.documents USING btree (org_id, team_id) WHERE (team_id IS NOT NULL);
+
+
+--
+-- Name: email_changes_old_token_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX email_changes_old_token_uq ON public.email_changes USING btree (old_token_hash);
+
+
+--
+-- Name: email_changes_one_open_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX email_changes_one_open_uq ON public.email_changes USING btree (user_id) WHERE (closed_at IS NULL);
+
+
+--
+-- Name: email_changes_user_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX email_changes_user_created_idx ON public.email_changes USING btree (user_id, created_at DESC);
+
+
+--
 -- Name: events_actor_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3021,10 +5165,52 @@ CREATE INDEX events_actor_idx ON public.events USING btree (actor_id) WHERE (act
 
 
 --
+-- Name: events_audit_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX events_audit_idx ON public.events USING btree (org_id, created_at DESC, seq DESC) WHERE (type = ANY (ARRAY['org.updated'::text, 'team.created'::text, 'team.updated'::text, 'team.deleted'::text, 'member.access_changed'::text, 'chat_service.updated'::text, 'push.updated'::text, 'agent_guidance.updated'::text, 'git_identity.removed'::text]));
+
+
+--
 -- Name: events_entity_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX events_entity_idx ON public.events USING btree (org_id, entity_type, entity_id);
+
+
+--
+-- Name: favorites_member_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX favorites_member_idx ON public.favorites USING btree (org_id, user_id, "position", created_at);
+
+
+--
+-- Name: favorites_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX favorites_project_idx ON public.favorites USING btree (org_id, project_id) WHERE (project_id IS NOT NULL);
+
+
+--
+-- Name: favorites_project_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX favorites_project_uq ON public.favorites USING btree (org_id, user_id, project_id) WHERE (project_id IS NOT NULL);
+
+
+--
+-- Name: favorites_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX favorites_team_idx ON public.favorites USING btree (org_id, team_id) WHERE (team_id IS NOT NULL);
+
+
+--
+-- Name: favorites_team_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX favorites_team_uq ON public.favorites USING btree (org_id, user_id, team_id) WHERE (team_id IS NOT NULL);
 
 
 --
@@ -3112,6 +5298,83 @@ CREATE UNIQUE INDEX import_sessions_open_key ON public.import_sessions USING btr
 
 
 --
+-- Name: inbound_hooks_org_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inbound_hooks_org_team_idx ON public.inbound_hooks USING btree (org_id, team_id);
+
+
+--
+-- Name: initiative_label_assignments_label_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiative_label_assignments_label_idx ON public.initiative_label_assignments USING btree (org_id, label_id);
+
+
+--
+-- Name: initiative_projects_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiative_projects_project_idx ON public.initiative_projects USING btree (org_id, project_id);
+
+
+--
+-- Name: initiative_resources_document_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiative_resources_document_idx ON public.initiative_resources USING btree (org_id, document_id) WHERE (document_id IS NOT NULL);
+
+
+--
+-- Name: initiative_resources_initiative_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiative_resources_initiative_idx ON public.initiative_resources USING btree (org_id, initiative_id, created_at, id);
+
+
+--
+-- Name: initiative_updates_author_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiative_updates_author_idx ON public.initiative_updates USING btree (author_id) WHERE (author_id IS NOT NULL);
+
+
+--
+-- Name: initiative_updates_initiative_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiative_updates_initiative_idx ON public.initiative_updates USING btree (org_id, initiative_id, created_at DESC, id DESC);
+
+
+--
+-- Name: initiatives_org_updated_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiatives_org_updated_idx ON public.initiatives USING btree (org_id, updated_at DESC, id DESC);
+
+
+--
+-- Name: initiatives_owner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiatives_owner_idx ON public.initiatives USING btree (org_id, owner_id) WHERE (owner_id IS NOT NULL);
+
+
+--
+-- Name: initiatives_parent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiatives_parent_idx ON public.initiatives USING btree (org_id, parent_id) WHERE (parent_id IS NOT NULL);
+
+
+--
+-- Name: initiatives_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX initiatives_team_idx ON public.initiatives USING btree (org_id, team_id) WHERE (team_id IS NOT NULL);
+
+
+--
 -- Name: issue_activity_actor_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3126,10 +5389,31 @@ CREATE INDEX issue_activity_issue_idx ON public.issue_activity USING btree (org_
 
 
 --
+-- Name: issue_aliases_issue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issue_aliases_issue_idx ON public.issue_aliases USING btree (org_id, issue_id);
+
+
+--
 -- Name: issue_counters_org_team_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX issue_counters_org_team_idx ON public.issue_counters USING btree (org_id, team_id);
+
+
+--
+-- Name: issue_description_versions_issue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issue_description_versions_issue_idx ON public.issue_description_versions USING btree (org_id, issue_id, created_at DESC, id DESC);
+
+
+--
+-- Name: issue_drafts_owner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issue_drafts_owner_idx ON public.issue_drafts USING btree (org_id, user_id, updated_at DESC);
 
 
 --
@@ -3210,6 +5494,55 @@ CREATE INDEX issue_subscriptions_user_idx ON public.issue_subscriptions USING bt
 
 
 --
+-- Name: issue_template_labels_label_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issue_template_labels_label_idx ON public.issue_template_labels USING btree (org_id, label_id);
+
+
+--
+-- Name: issue_template_subs_sub_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issue_template_subs_sub_idx ON public.issue_template_subs USING btree (org_id, sub_template_id);
+
+
+--
+-- Name: issue_templates_default_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX issue_templates_default_uq ON public.issue_templates USING btree (org_id, team_id) WHERE is_default;
+
+
+--
+-- Name: issue_templates_org_name_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX issue_templates_org_name_uq ON public.issue_templates USING btree (org_id, lower(name)) WHERE (team_id IS NULL);
+
+
+--
+-- Name: issue_templates_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issue_templates_team_idx ON public.issue_templates USING btree (org_id, team_id);
+
+
+--
+-- Name: issue_templates_team_name_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX issue_templates_team_name_uq ON public.issue_templates USING btree (org_id, team_id, lower(name)) WHERE (team_id IS NOT NULL);
+
+
+--
+-- Name: issues_archived_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issues_archived_idx ON public.issues USING btree (org_id, team_id, archived_at DESC, id) WHERE (archived_at IS NOT NULL);
+
+
+--
 -- Name: issues_assignee_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3228,6 +5561,13 @@ CREATE INDEX issues_creator_idx ON public.issues USING btree (creator_id) WHERE 
 --
 
 CREATE INDEX issues_cycle_idx ON public.issues USING btree (org_id, cycle_id) WHERE (cycle_id IS NOT NULL);
+
+
+--
+-- Name: issues_delegate_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issues_delegate_idx ON public.issues USING btree (delegate_id) WHERE (delegate_id IS NOT NULL);
 
 
 --
@@ -3273,6 +5613,20 @@ CREATE INDEX issues_project_idx ON public.issues USING btree (org_id, project_id
 
 
 --
+-- Name: issues_search_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issues_search_idx ON public.issues USING gin (((setweight(to_tsvector('english'::regconfig, "left"(title, 200000)), 'A'::"char") || setweight(to_tsvector('english'::regconfig, "left"(COALESCE(description, ''::text), 200000)), 'B'::"char"))));
+
+
+--
+-- Name: issues_source_comment_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issues_source_comment_idx ON public.issues USING btree (org_id, source_comment_id) WHERE (source_comment_id IS NOT NULL);
+
+
+--
 -- Name: issues_state_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3284,6 +5638,13 @@ CREATE INDEX issues_state_idx ON public.issues USING btree (org_id, state_id);
 --
 
 CREATE INDEX issues_team_state_idx ON public.issues USING btree (team_id, state_id);
+
+
+--
+-- Name: issues_title_fts_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX issues_title_fts_idx ON public.issues USING gin (to_tsvector('english'::regconfig, title));
 
 
 --
@@ -3347,6 +5708,13 @@ CREATE INDEX mr_links_mr_idx ON public.mr_links USING btree (org_id, integration
 --
 
 CREATE INDEX mr_links_org_issue_idx ON public.mr_links USING btree (org_id, issue_id);
+
+
+--
+-- Name: mr_links_reviewers_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX mr_links_reviewers_idx ON public.mr_links USING gin (requested_reviewers);
 
 
 --
@@ -3434,6 +5802,13 @@ CREATE INDEX notifications_created_idx ON public.notifications USING btree (crea
 
 
 --
+-- Name: notifications_document_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX notifications_document_idx ON public.notifications USING btree (org_id, document_id) WHERE (document_id IS NOT NULL);
+
+
+--
 -- Name: notifications_issue_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3452,6 +5827,13 @@ CREATE INDEX notifications_list_idx ON public.notifications USING btree (org_id,
 --
 
 CREATE INDEX notifications_project_idx ON public.notifications USING btree (org_id, project_id) WHERE (project_id IS NOT NULL);
+
+
+--
+-- Name: notifications_snoozed_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX notifications_snoozed_idx ON public.notifications USING btree (snoozed_until) WHERE (snoozed_until IS NOT NULL);
 
 
 --
@@ -3518,6 +5900,48 @@ CREATE INDEX org_members_user_id_idx ON public.org_members USING btree (user_id)
 
 
 --
+-- Name: outbound_webhook_deliveries_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX outbound_webhook_deliveries_created_idx ON public.outbound_webhook_deliveries USING btree (created_at);
+
+
+--
+-- Name: outbound_webhook_deliveries_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX outbound_webhook_deliveries_due_idx ON public.outbound_webhook_deliveries USING btree (next_attempt_at) WHERE (state = 'pending'::text);
+
+
+--
+-- Name: outbound_webhook_deliveries_log_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX outbound_webhook_deliveries_log_idx ON public.outbound_webhook_deliveries USING btree (webhook_id, created_at DESC, id DESC);
+
+
+--
+-- Name: outbound_webhook_deliveries_sent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX outbound_webhook_deliveries_sent_idx ON public.outbound_webhook_deliveries USING btree (webhook_id, sent_at) WHERE (state = 'sent'::text);
+
+
+--
+-- Name: outbound_webhooks_name_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX outbound_webhooks_name_idx ON public.outbound_webhooks USING btree (org_id, lower(name));
+
+
+--
+-- Name: outbound_webhooks_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX outbound_webhooks_team_idx ON public.outbound_webhooks USING btree (org_id, team_id);
+
+
+--
 -- Name: personal_webhook_outbox_created_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3560,6 +5984,41 @@ CREATE INDEX product_teams_team_idx ON public.product_teams USING btree (org_id,
 
 
 --
+-- Name: project_dependencies_blocked_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_dependencies_blocked_idx ON public.project_dependencies USING btree (org_id, blocked_id);
+
+
+--
+-- Name: project_dependencies_blocker_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_dependencies_blocker_idx ON public.project_dependencies USING btree (org_id, blocker_id);
+
+
+--
+-- Name: project_dependencies_created_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_dependencies_created_by_idx ON public.project_dependencies USING btree (created_by) WHERE (created_by IS NOT NULL);
+
+
+--
+-- Name: project_dependencies_pair_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX project_dependencies_pair_key ON public.project_dependencies USING btree (LEAST(blocker_id, blocked_id), GREATEST(blocker_id, blocked_id));
+
+
+--
+-- Name: project_follows_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_follows_project_idx ON public.project_follows USING btree (org_id, project_id);
+
+
+--
 -- Name: project_label_assignments_label_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3578,6 +6037,27 @@ CREATE UNIQUE INDEX project_labels_org_name_lower_key ON public.project_labels U
 --
 
 CREATE INDEX project_labels_parent_idx ON public.project_labels USING btree (org_id, parent_id) WHERE (parent_id IS NOT NULL);
+
+
+--
+-- Name: project_members_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_members_user_idx ON public.project_members USING btree (org_id, user_id);
+
+
+--
+-- Name: project_resources_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_resources_project_idx ON public.project_resources USING btree (org_id, project_id, sort_order);
+
+
+--
+-- Name: project_snapshots_org_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_snapshots_org_project_idx ON public.project_snapshots USING btree (org_id, project_id, snapshot_date);
 
 
 --
@@ -3609,6 +6089,55 @@ CREATE INDEX project_teams_team_idx ON public.project_teams USING btree (org_id,
 
 
 --
+-- Name: project_template_issue_labels_label_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_template_issue_labels_label_idx ON public.project_template_issue_labels USING btree (org_id, label_id);
+
+
+--
+-- Name: project_template_issues_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_template_issues_team_idx ON public.project_template_issues USING btree (org_id, team_id);
+
+
+--
+-- Name: project_template_labels_label_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_template_labels_label_idx ON public.project_template_labels USING btree (org_id, label_id);
+
+
+--
+-- Name: project_template_teams_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_template_teams_team_idx ON public.project_template_teams USING btree (org_id, team_id);
+
+
+--
+-- Name: project_templates_org_name_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX project_templates_org_name_uq ON public.project_templates USING btree (org_id, lower(name)) WHERE (team_id IS NULL);
+
+
+--
+-- Name: project_templates_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX project_templates_team_idx ON public.project_templates USING btree (org_id, team_id);
+
+
+--
+-- Name: project_templates_team_name_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX project_templates_team_name_uq ON public.project_templates USING btree (org_id, team_id, lower(name)) WHERE (team_id IS NOT NULL);
+
+
+--
 -- Name: project_updates_author_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3634,6 +6163,13 @@ CREATE INDEX projects_lead_idx ON public.projects USING btree (lead_id) WHERE (l
 --
 
 CREATE INDEX projects_org_updated_idx ON public.projects USING btree (org_id, updated_at, id);
+
+
+--
+-- Name: projects_search_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX projects_search_idx ON public.projects USING gin (((setweight(to_tsvector('english'::regconfig, "left"(name, 200000)), 'A'::"char") || setweight(to_tsvector('english'::regconfig, "left"(((COALESCE(description, ''::text) || ' '::text) || COALESCE(content, ''::text)), 200000)), 'B'::"char"))));
 
 
 --
@@ -3676,6 +6212,167 @@ CREATE INDEX push_outbox_due_idx ON public.push_outbox USING btree (next_attempt
 --
 
 CREATE INDEX push_outbox_sent_idx ON public.push_outbox USING btree (org_id, sent_at) WHERE (state = 'sent'::text);
+
+
+--
+-- Name: reactions_comment_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX reactions_comment_uq ON public.reactions USING btree (comment_id, user_id, emoji) WHERE (comment_id IS NOT NULL);
+
+
+--
+-- Name: reactions_issue_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX reactions_issue_uq ON public.reactions USING btree (issue_id, user_id, emoji) WHERE (issue_id IS NOT NULL);
+
+
+--
+-- Name: reactions_member_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX reactions_member_idx ON public.reactions USING btree (org_id, user_id);
+
+
+--
+-- Name: reactions_project_update_uq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX reactions_project_update_uq ON public.reactions USING btree (project_update_id, user_id, emoji) WHERE (project_update_id IS NOT NULL);
+
+
+--
+-- Name: recurring_issue_labels_label_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX recurring_issue_labels_label_idx ON public.recurring_issue_labels USING btree (org_id, label_id);
+
+
+--
+-- Name: recurring_issues_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX recurring_issues_due_idx ON public.recurring_issues USING btree (next_run_at) WHERE (NOT paused);
+
+
+--
+-- Name: recurring_issues_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX recurring_issues_team_idx ON public.recurring_issues USING btree (org_id, team_id, created_at, id);
+
+
+--
+-- Name: release_issues_issue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX release_issues_issue_idx ON public.release_issues USING btree (org_id, issue_id);
+
+
+--
+-- Name: release_stages_org_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX release_stages_org_team_idx ON public.release_stages USING btree (org_id, team_id);
+
+
+--
+-- Name: releases_org_team_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX releases_org_team_created_idx ON public.releases USING btree (org_id, team_id, created_at DESC, id);
+
+
+--
+-- Name: releases_stage_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX releases_stage_idx ON public.releases USING btree (team_id, stage_id);
+
+
+--
+-- Name: reminders_document_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX reminders_document_idx ON public.reminders USING btree (org_id, document_id) WHERE (document_id IS NOT NULL);
+
+
+--
+-- Name: reminders_document_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX reminders_document_key ON public.reminders USING btree (org_id, user_id, document_id) WHERE (document_id IS NOT NULL);
+
+
+--
+-- Name: reminders_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX reminders_due_idx ON public.reminders USING btree (remind_at);
+
+
+--
+-- Name: reminders_issue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX reminders_issue_idx ON public.reminders USING btree (org_id, issue_id) WHERE (issue_id IS NOT NULL);
+
+
+--
+-- Name: reminders_issue_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX reminders_issue_key ON public.reminders USING btree (org_id, user_id, issue_id) WHERE (issue_id IS NOT NULL);
+
+
+--
+-- Name: reminders_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX reminders_project_idx ON public.reminders USING btree (org_id, project_id) WHERE (project_id IS NOT NULL);
+
+
+--
+-- Name: reminders_project_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX reminders_project_key ON public.reminders USING btree (org_id, user_id, project_id) WHERE (project_id IS NOT NULL);
+
+
+--
+-- Name: saved_views_owner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX saved_views_owner_idx ON public.saved_views USING btree (org_id, owner_id);
+
+
+--
+-- Name: saved_views_workspace_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX saved_views_workspace_idx ON public.saved_views USING btree (org_id) WHERE (scope = 'workspace'::text);
+
+
+--
+-- Name: search_recents_issue_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX search_recents_issue_key ON public.search_recents USING btree (org_id, user_id, issue_id) WHERE (kind = 'issue'::text);
+
+
+--
+-- Name: search_recents_query_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX search_recents_query_key ON public.search_recents USING btree (org_id, user_id, lower(query)) WHERE (kind = 'query'::text);
+
+
+--
+-- Name: search_recents_used_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX search_recents_used_idx ON public.search_recents USING btree (org_id, user_id, kind, used_at DESC);
 
 
 --
@@ -3770,6 +6467,20 @@ CREATE INDEX team_members_team_idx ON public.team_members USING btree (org_id, t
 
 
 --
+-- Name: team_triage_duty_org_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX team_triage_duty_org_team_idx ON public.team_triage_duty USING btree (org_id, team_id, "position");
+
+
+--
+-- Name: teams_automation_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX teams_automation_idx ON public.teams USING btree (org_id, id) WHERE ((auto_close_days IS NOT NULL) OR (auto_archive_months IS NOT NULL));
+
+
+--
 -- Name: teams_default_state_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3791,6 +6502,62 @@ CREATE INDEX teams_testing_state_idx ON public.teams USING btree (testing_state_
 
 
 --
+-- Name: token_teams_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX token_teams_team_idx ON public.token_teams USING btree (org_id, team_id);
+
+
+--
+-- Name: triage_rule_labels_label_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX triage_rule_labels_label_idx ON public.triage_rule_labels USING btree (org_id, label_id);
+
+
+--
+-- Name: triage_rules_match_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX triage_rules_match_project_idx ON public.triage_rules USING btree (org_id, match_project_id) WHERE (match_project_id IS NOT NULL);
+
+
+--
+-- Name: triage_rules_org_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX triage_rules_org_team_idx ON public.triage_rules USING btree (org_id, team_id, "position");
+
+
+--
+-- Name: triage_rules_set_assignee_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX triage_rules_set_assignee_idx ON public.triage_rules USING btree (set_assignee_id) WHERE (set_assignee_id IS NOT NULL);
+
+
+--
+-- Name: triage_rules_set_project_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX triage_rules_set_project_idx ON public.triage_rules USING btree (org_id, set_project_id) WHERE (set_project_id IS NOT NULL);
+
+
+--
+-- Name: triage_snoozes_issue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX triage_snoozes_issue_idx ON public.triage_snoozes USING btree (org_id, issue_id);
+
+
+--
+-- Name: triage_suggestion_decisions_member_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX triage_suggestion_decisions_member_idx ON public.triage_suggestion_decisions USING btree (org_id, user_id);
+
+
+--
 -- Name: users_email_lower_key; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3805,10 +6572,38 @@ CREATE INDEX workflow_states_org_team_idx ON public.workflow_states USING btree 
 
 
 --
+-- Name: audit_log audit_log_no_change; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER audit_log_no_change BEFORE DELETE OR UPDATE ON public.audit_log FOR EACH ROW EXECUTE FUNCTION public.audit_log_guard();
+
+
+--
+-- Name: audit_log audit_log_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON public.audit_log FOR EACH STATEMENT EXECUTE FUNCTION public.audit_log_guard();
+
+
+--
 -- Name: backup_settings backup_settings_signing_guard; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER backup_settings_signing_guard BEFORE UPDATE OF signing_public, signing_private_enc ON public.backup_settings FOR EACH ROW EXECUTE FUNCTION public.backup_settings_signing_guard();
+
+
+--
+-- Name: issues issues_alias_free; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER issues_alias_free BEFORE INSERT OR UPDATE OF team_id, number ON public.issues FOR EACH ROW EXECUTE FUNCTION public.issues_check_alias_free();
+
+
+--
+-- Name: issues issues_cycle_added_at_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER issues_cycle_added_at_trg BEFORE INSERT OR UPDATE ON public.issues FOR EACH ROW EXECUTE FUNCTION public.issues_cycle_added_at();
 
 
 --
@@ -3887,6 +6682,22 @@ ALTER TABLE ONLY public.attachments
 
 ALTER TABLE ONLY public.attachments
     ADD CONSTRAINT attachments_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: audit_log audit_log_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_log
+    ADD CONSTRAINT audit_log_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: audit_settings audit_settings_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_settings
+    ADD CONSTRAINT audit_settings_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
 
 
 --
@@ -3970,6 +6781,22 @@ ALTER TABLE ONLY public.backup_settings
 
 
 --
+-- Name: calendar_feeds calendar_feeds_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_feeds
+    ADD CONSTRAINT calendar_feeds_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: calendar_feeds calendar_feeds_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.calendar_feeds
+    ADD CONSTRAINT calendar_feeds_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
 -- Name: chat_mentions chat_mentions_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4034,6 +6861,22 @@ ALTER TABLE ONLY public.chat_services
 
 
 --
+-- Name: comment_drafts comment_drafts_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.comment_drafts
+    ADD CONSTRAINT comment_drafts_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: comment_drafts comment_drafts_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.comment_drafts
+    ADD CONSTRAINT comment_drafts_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
 -- Name: comments comments_author_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4074,6 +6917,62 @@ ALTER TABLE ONLY public.comments
 
 
 --
+-- Name: customer_requests customer_requests_creator_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customer_requests
+    ADD CONSTRAINT customer_requests_creator_fk FOREIGN KEY (org_id, created_by) REFERENCES public.org_members(org_id, user_id) ON DELETE SET NULL (created_by);
+
+
+--
+-- Name: customer_requests customer_requests_customer_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customer_requests
+    ADD CONSTRAINT customer_requests_customer_fk FOREIGN KEY (org_id, customer_id) REFERENCES public.customers(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: customer_requests customer_requests_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customer_requests
+    ADD CONSTRAINT customer_requests_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: customer_requests customer_requests_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customer_requests
+    ADD CONSTRAINT customer_requests_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: customer_requests customer_requests_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customer_requests
+    ADD CONSTRAINT customer_requests_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: customers customers_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customers
+    ADD CONSTRAINT customers_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: customers customers_owner_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.customers
+    ADD CONSTRAINT customers_owner_fk FOREIGN KEY (org_id, owner_id) REFERENCES public.org_members(org_id, user_id) ON DELETE SET NULL (owner_id);
+
+
+--
 -- Name: cycle_snapshots cycle_snapshots_cycle_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4090,11 +6989,147 @@ ALTER TABLE ONLY public.cycles
 
 
 --
+-- Name: dashboard_widgets dashboard_widgets_dashboard_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dashboard_widgets
+    ADD CONSTRAINT dashboard_widgets_dashboard_fk FOREIGN KEY (org_id, dashboard_id) REFERENCES public.dashboards(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: dashboards dashboards_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dashboards
+    ADD CONSTRAINT dashboards_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: dashboards dashboards_owner_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dashboards
+    ADD CONSTRAINT dashboards_owner_fk FOREIGN KEY (org_id, owner_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: dashboards dashboards_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.dashboards
+    ADD CONSTRAINT dashboards_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: document_comment_threads document_comment_threads_comment_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_comment_threads
+    ADD CONSTRAINT document_comment_threads_comment_fk FOREIGN KEY (org_id, comment_id) REFERENCES public.comments(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: document_comment_threads document_comment_threads_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_comment_threads
+    ADD CONSTRAINT document_comment_threads_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: document_comment_threads document_comment_threads_resolved_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_comment_threads
+    ADD CONSTRAINT document_comment_threads_resolved_by_fkey FOREIGN KEY (resolved_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: document_subscriptions document_subscriptions_document_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_subscriptions
+    ADD CONSTRAINT document_subscriptions_document_fk FOREIGN KEY (org_id, document_id) REFERENCES public.documents(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: document_subscriptions document_subscriptions_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_subscriptions
+    ADD CONSTRAINT document_subscriptions_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: document_templates document_templates_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_templates
+    ADD CONSTRAINT document_templates_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: document_templates document_templates_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_templates
+    ADD CONSTRAINT document_templates_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: document_versions document_versions_author_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_versions
+    ADD CONSTRAINT document_versions_author_id_fkey FOREIGN KEY (author_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: document_versions document_versions_document_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_versions
+    ADD CONSTRAINT document_versions_document_fk FOREIGN KEY (org_id, document_id) REFERENCES public.documents(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: document_versions document_versions_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_versions
+    ADD CONSTRAINT document_versions_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
 -- Name: documents documents_creator_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.documents
     ADD CONSTRAINT documents_creator_id_fkey FOREIGN KEY (creator_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: documents documents_cycle_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.documents
+    ADD CONSTRAINT documents_cycle_fk FOREIGN KEY (org_id, cycle_id) REFERENCES public.cycles(org_id, id);
+
+
+--
+-- Name: documents documents_initiative_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.documents
+    ADD CONSTRAINT documents_initiative_fk FOREIGN KEY (org_id, initiative_id) REFERENCES public.initiatives(org_id, id);
+
+
+--
+-- Name: documents documents_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.documents
+    ADD CONSTRAINT documents_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
 
 
 --
@@ -4114,6 +7149,22 @@ ALTER TABLE ONLY public.documents
 
 
 --
+-- Name: documents documents_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.documents
+    ADD CONSTRAINT documents_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id);
+
+
+--
+-- Name: email_changes email_changes_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.email_changes
+    ADD CONSTRAINT email_changes_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
 -- Name: events events_actor_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4127,6 +7178,38 @@ ALTER TABLE ONLY public.events
 
 ALTER TABLE ONLY public.events
     ADD CONSTRAINT events_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: favorites favorites_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.favorites
+    ADD CONSTRAINT favorites_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: favorites favorites_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.favorites
+    ADD CONSTRAINT favorites_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: favorites favorites_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.favorites
+    ADD CONSTRAINT favorites_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: favorites favorites_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.favorites
+    ADD CONSTRAINT favorites_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
 
 
 --
@@ -4242,6 +7325,150 @@ ALTER TABLE ONLY public.import_sessions
 
 
 --
+-- Name: inbound_hooks inbound_hooks_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inbound_hooks
+    ADD CONSTRAINT inbound_hooks_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: inbound_hooks inbound_hooks_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inbound_hooks
+    ADD CONSTRAINT inbound_hooks_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: inbound_hooks inbound_hooks_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inbound_hooks
+    ADD CONSTRAINT inbound_hooks_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiative_label_assignments initiative_label_assignments_initiative_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_label_assignments
+    ADD CONSTRAINT initiative_label_assignments_initiative_fk FOREIGN KEY (org_id, initiative_id) REFERENCES public.initiatives(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiative_label_assignments initiative_label_assignments_label_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_label_assignments
+    ADD CONSTRAINT initiative_label_assignments_label_fk FOREIGN KEY (org_id, label_id) REFERENCES public.project_labels(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiative_projects initiative_projects_initiative_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_projects
+    ADD CONSTRAINT initiative_projects_initiative_fk FOREIGN KEY (org_id, initiative_id) REFERENCES public.initiatives(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiative_projects initiative_projects_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_projects
+    ADD CONSTRAINT initiative_projects_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiative_resources initiative_resources_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_resources
+    ADD CONSTRAINT initiative_resources_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: initiative_resources initiative_resources_document_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_resources
+    ADD CONSTRAINT initiative_resources_document_fk FOREIGN KEY (org_id, document_id) REFERENCES public.documents(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiative_resources initiative_resources_initiative_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_resources
+    ADD CONSTRAINT initiative_resources_initiative_fk FOREIGN KEY (org_id, initiative_id) REFERENCES public.initiatives(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiative_resources initiative_resources_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_resources
+    ADD CONSTRAINT initiative_resources_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiative_updates initiative_updates_author_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_updates
+    ADD CONSTRAINT initiative_updates_author_id_fkey FOREIGN KEY (author_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: initiative_updates initiative_updates_initiative_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiative_updates
+    ADD CONSTRAINT initiative_updates_initiative_fk FOREIGN KEY (org_id, initiative_id) REFERENCES public.initiatives(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiatives initiatives_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiatives
+    ADD CONSTRAINT initiatives_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: initiatives initiatives_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiatives
+    ADD CONSTRAINT initiatives_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: initiatives initiatives_owner_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiatives
+    ADD CONSTRAINT initiatives_owner_id_fkey FOREIGN KEY (owner_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: initiatives initiatives_parent_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiatives
+    ADD CONSTRAINT initiatives_parent_fk FOREIGN KEY (org_id, parent_id) REFERENCES public.initiatives(org_id, id) ON DELETE SET NULL (parent_id);
+
+
+--
+-- Name: initiatives initiatives_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.initiatives
+    ADD CONSTRAINT initiatives_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id);
+
+
+--
 -- Name: issue_activity issue_activity_actor_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4258,11 +7485,67 @@ ALTER TABLE ONLY public.issue_activity
 
 
 --
+-- Name: issue_aliases issue_aliases_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_aliases
+    ADD CONSTRAINT issue_aliases_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_aliases issue_aliases_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_aliases
+    ADD CONSTRAINT issue_aliases_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
 -- Name: issue_counters issue_counters_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.issue_counters
     ADD CONSTRAINT issue_counters_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_description_versions issue_description_versions_author_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_description_versions
+    ADD CONSTRAINT issue_description_versions_author_id_fkey FOREIGN KEY (author_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: issue_description_versions issue_description_versions_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_description_versions
+    ADD CONSTRAINT issue_description_versions_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_description_versions issue_description_versions_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_description_versions
+    ADD CONSTRAINT issue_description_versions_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_drafts issue_drafts_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_drafts
+    ADD CONSTRAINT issue_drafts_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_drafts issue_drafts_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_drafts
+    ADD CONSTRAINT issue_drafts_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE SET NULL (team_id);
 
 
 --
@@ -4354,6 +7637,78 @@ ALTER TABLE ONLY public.issue_subscriptions
 
 
 --
+-- Name: issue_template_labels issue_template_labels_label_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_template_labels
+    ADD CONSTRAINT issue_template_labels_label_fk FOREIGN KEY (org_id, label_id) REFERENCES public.labels(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_template_labels issue_template_labels_template_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_template_labels
+    ADD CONSTRAINT issue_template_labels_template_fk FOREIGN KEY (org_id, template_id) REFERENCES public.issue_templates(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_template_subs issue_template_subs_sub_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_template_subs
+    ADD CONSTRAINT issue_template_subs_sub_fk FOREIGN KEY (org_id, sub_template_id) REFERENCES public.issue_templates(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_template_subs issue_template_subs_template_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_template_subs
+    ADD CONSTRAINT issue_template_subs_template_fk FOREIGN KEY (org_id, template_id) REFERENCES public.issue_templates(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_templates issue_templates_assignee_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_templates
+    ADD CONSTRAINT issue_templates_assignee_fk FOREIGN KEY (org_id, assignee_id) REFERENCES public.org_members(org_id, user_id) ON DELETE SET NULL (assignee_id);
+
+
+--
+-- Name: issue_templates issue_templates_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_templates
+    ADD CONSTRAINT issue_templates_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: issue_templates issue_templates_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_templates
+    ADD CONSTRAINT issue_templates_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE SET NULL (project_id);
+
+
+--
+-- Name: issue_templates issue_templates_state_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_templates
+    ADD CONSTRAINT issue_templates_state_fk FOREIGN KEY (team_id, state_id) REFERENCES public.workflow_states(team_id, id) ON DELETE SET NULL (state_id);
+
+
+--
+-- Name: issue_templates issue_templates_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issue_templates
+    ADD CONSTRAINT issue_templates_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
 -- Name: issues issues_assignee_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4375,6 +7730,14 @@ ALTER TABLE ONLY public.issues
 
 ALTER TABLE ONLY public.issues
     ADD CONSTRAINT issues_cycle_fk FOREIGN KEY (org_id, cycle_id) REFERENCES public.cycles(org_id, id) ON DELETE SET NULL (cycle_id);
+
+
+--
+-- Name: issues issues_delegate_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issues
+    ADD CONSTRAINT issues_delegate_id_fkey FOREIGN KEY (delegate_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -4407,6 +7770,14 @@ ALTER TABLE ONLY public.issues
 
 ALTER TABLE ONLY public.issues
     ADD CONSTRAINT issues_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE SET NULL (project_id);
+
+
+--
+-- Name: issues issues_source_comment_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.issues
+    ADD CONSTRAINT issues_source_comment_fk FOREIGN KEY (org_id, source_comment_id) REFERENCES public.comments(org_id, id) ON DELETE SET NULL (source_comment_id);
 
 
 --
@@ -4562,6 +7933,14 @@ ALTER TABLE ONLY public.notifications
 
 
 --
+-- Name: notifications notifications_document_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.notifications
+    ADD CONSTRAINT notifications_document_fk FOREIGN KEY (org_id, document_id) REFERENCES public.documents(org_id, id) ON DELETE CASCADE;
+
+
+--
 -- Name: notifications notifications_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4682,6 +8061,46 @@ ALTER TABLE ONLY public.orgs
 
 
 --
+-- Name: outbound_webhook_deliveries outbound_webhook_deliveries_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhook_deliveries
+    ADD CONSTRAINT outbound_webhook_deliveries_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: outbound_webhook_deliveries outbound_webhook_deliveries_webhook_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhook_deliveries
+    ADD CONSTRAINT outbound_webhook_deliveries_webhook_fk FOREIGN KEY (org_id, webhook_id) REFERENCES public.outbound_webhooks(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: outbound_webhooks outbound_webhooks_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhooks
+    ADD CONSTRAINT outbound_webhooks_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: outbound_webhooks outbound_webhooks_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhooks
+    ADD CONSTRAINT outbound_webhooks_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id);
+
+
+--
+-- Name: outbound_webhooks outbound_webhooks_updated_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbound_webhooks
+    ADD CONSTRAINT outbound_webhooks_updated_by_fkey FOREIGN KEY (updated_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
 -- Name: personal_webhook_outbox personal_webhook_outbox_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4746,6 +8165,54 @@ ALTER TABLE ONLY public.products
 
 
 --
+-- Name: project_dependencies project_dependencies_blocked_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_dependencies
+    ADD CONSTRAINT project_dependencies_blocked_fk FOREIGN KEY (org_id, blocked_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_dependencies project_dependencies_blocker_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_dependencies
+    ADD CONSTRAINT project_dependencies_blocker_fk FOREIGN KEY (org_id, blocker_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_dependencies project_dependencies_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_dependencies
+    ADD CONSTRAINT project_dependencies_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: project_dependencies project_dependencies_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_dependencies
+    ADD CONSTRAINT project_dependencies_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_follows project_follows_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_follows
+    ADD CONSTRAINT project_follows_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_follows project_follows_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_follows
+    ADD CONSTRAINT project_follows_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
 -- Name: project_label_assignments project_label_assignments_label_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4778,6 +8245,70 @@ ALTER TABLE ONLY public.project_labels
 
 
 --
+-- Name: project_members project_members_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_members
+    ADD CONSTRAINT project_members_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_members project_members_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_members
+    ADD CONSTRAINT project_members_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_resources project_resources_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_resources
+    ADD CONSTRAINT project_resources_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: project_resources project_resources_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_resources
+    ADD CONSTRAINT project_resources_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_resources project_resources_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_resources
+    ADD CONSTRAINT project_resources_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_snapshots project_snapshots_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_snapshots
+    ADD CONSTRAINT project_snapshots_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_snapshots project_snapshots_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_snapshots
+    ADD CONSTRAINT project_snapshots_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_snapshots project_snapshots_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_snapshots
+    ADD CONSTRAINT project_snapshots_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
 -- Name: project_statuses project_statuses_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4799,6 +8330,142 @@ ALTER TABLE ONLY public.project_teams
 
 ALTER TABLE ONLY public.project_teams
     ADD CONSTRAINT project_teams_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_issue_labels project_template_issue_labels_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issue_labels
+    ADD CONSTRAINT project_template_issue_labels_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.project_template_issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_issue_labels project_template_issue_labels_label_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issue_labels
+    ADD CONSTRAINT project_template_issue_labels_label_fk FOREIGN KEY (org_id, label_id) REFERENCES public.labels(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_issues project_template_issues_assignee_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_assignee_fk FOREIGN KEY (org_id, assignee_id) REFERENCES public.org_members(org_id, user_id) ON DELETE SET NULL (assignee_id);
+
+
+--
+-- Name: project_template_issues project_template_issues_milestone_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_milestone_fk FOREIGN KEY (org_id, template_id, milestone_id) REFERENCES public.project_template_milestones(org_id, template_id, id) ON DELETE SET NULL (milestone_id);
+
+
+--
+-- Name: project_template_issues project_template_issues_parent_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_parent_fk FOREIGN KEY (org_id, template_id, parent_id) REFERENCES public.project_template_issues(org_id, template_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_issues project_template_issues_state_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_state_fk FOREIGN KEY (team_id, state_id) REFERENCES public.workflow_states(team_id, id) ON DELETE SET NULL (state_id);
+
+
+--
+-- Name: project_template_issues project_template_issues_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_team_fk FOREIGN KEY (org_id, template_id, team_id) REFERENCES public.project_template_teams(org_id, template_id, team_id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_issues project_template_issues_template_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_issues
+    ADD CONSTRAINT project_template_issues_template_fk FOREIGN KEY (org_id, template_id) REFERENCES public.project_templates(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_labels project_template_labels_label_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_labels
+    ADD CONSTRAINT project_template_labels_label_fk FOREIGN KEY (org_id, label_id) REFERENCES public.project_labels(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_labels project_template_labels_template_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_labels
+    ADD CONSTRAINT project_template_labels_template_fk FOREIGN KEY (org_id, template_id) REFERENCES public.project_templates(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_milestones project_template_milestones_template_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_milestones
+    ADD CONSTRAINT project_template_milestones_template_fk FOREIGN KEY (org_id, template_id) REFERENCES public.project_templates(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_teams project_template_teams_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_teams
+    ADD CONSTRAINT project_template_teams_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_template_teams project_template_teams_template_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_template_teams
+    ADD CONSTRAINT project_template_teams_template_fk FOREIGN KEY (org_id, template_id) REFERENCES public.project_templates(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_templates project_templates_lead_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_templates
+    ADD CONSTRAINT project_templates_lead_fk FOREIGN KEY (org_id, lead_id) REFERENCES public.org_members(org_id, user_id) ON DELETE SET NULL (lead_id);
+
+
+--
+-- Name: project_templates project_templates_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_templates
+    ADD CONSTRAINT project_templates_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_templates project_templates_status_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_templates
+    ADD CONSTRAINT project_templates_status_fk FOREIGN KEY (org_id, status_id) REFERENCES public.project_statuses(org_id, id) ON DELETE SET NULL (status_id);
+
+
+--
+-- Name: project_templates project_templates_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.project_templates
+    ADD CONSTRAINT project_templates_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
 
 
 --
@@ -4839,6 +8506,14 @@ ALTER TABLE ONLY public.projects
 
 ALTER TABLE ONLY public.projects
     ADD CONSTRAINT projects_status_fk FOREIGN KEY (org_id, status_id, state) REFERENCES public.project_statuses(org_id, id, kind);
+
+
+--
+-- Name: pulse_preferences pulse_preferences_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.pulse_preferences
+    ADD CONSTRAINT pulse_preferences_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
 
 
 --
@@ -4887,6 +8562,222 @@ ALTER TABLE ONLY public.push_relays
 
 ALTER TABLE ONLY public.push_relays
     ADD CONSTRAINT push_relays_updated_by_fkey FOREIGN KEY (updated_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: reactions reactions_comment_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reactions
+    ADD CONSTRAINT reactions_comment_fk FOREIGN KEY (org_id, comment_id) REFERENCES public.comments(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: reactions reactions_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reactions
+    ADD CONSTRAINT reactions_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: reactions reactions_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reactions
+    ADD CONSTRAINT reactions_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: reactions reactions_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reactions
+    ADD CONSTRAINT reactions_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: reactions reactions_project_update_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reactions
+    ADD CONSTRAINT reactions_project_update_fk FOREIGN KEY (org_id, project_update_id) REFERENCES public.project_updates(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: recurring_issue_labels recurring_issue_labels_label_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issue_labels
+    ADD CONSTRAINT recurring_issue_labels_label_fk FOREIGN KEY (org_id, label_id) REFERENCES public.labels(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: recurring_issue_labels recurring_issue_labels_recurring_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issue_labels
+    ADD CONSTRAINT recurring_issue_labels_recurring_fk FOREIGN KEY (org_id, recurring_id) REFERENCES public.recurring_issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: recurring_issues recurring_issues_assignee_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issues
+    ADD CONSTRAINT recurring_issues_assignee_id_fkey FOREIGN KEY (assignee_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: recurring_issues recurring_issues_creator_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issues
+    ADD CONSTRAINT recurring_issues_creator_id_fkey FOREIGN KEY (creator_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: recurring_issues recurring_issues_last_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issues
+    ADD CONSTRAINT recurring_issues_last_issue_fk FOREIGN KEY (org_id, last_issue_id) REFERENCES public.issues(org_id, id) ON DELETE SET NULL (last_issue_id);
+
+
+--
+-- Name: recurring_issues recurring_issues_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issues
+    ADD CONSTRAINT recurring_issues_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: recurring_issues recurring_issues_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recurring_issues
+    ADD CONSTRAINT recurring_issues_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: release_issues release_issues_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.release_issues
+    ADD CONSTRAINT release_issues_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: release_issues release_issues_release_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.release_issues
+    ADD CONSTRAINT release_issues_release_fk FOREIGN KEY (org_id, release_id) REFERENCES public.releases(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: release_stages release_stages_target_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.release_stages
+    ADD CONSTRAINT release_stages_target_fk FOREIGN KEY (team_id, target_state_id) REFERENCES public.workflow_states(team_id, id);
+
+
+--
+-- Name: release_stages release_stages_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.release_stages
+    ADD CONSTRAINT release_stages_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: releases releases_created_by_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.releases
+    ADD CONSTRAINT releases_created_by_fk FOREIGN KEY (created_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: releases releases_stage_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.releases
+    ADD CONSTRAINT releases_stage_fk FOREIGN KEY (team_id, stage_id) REFERENCES public.release_stages(team_id, id);
+
+
+--
+-- Name: releases releases_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.releases
+    ADD CONSTRAINT releases_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: reminders reminders_document_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reminders
+    ADD CONSTRAINT reminders_document_fk FOREIGN KEY (org_id, document_id) REFERENCES public.documents(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: reminders reminders_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reminders
+    ADD CONSTRAINT reminders_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: reminders reminders_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reminders
+    ADD CONSTRAINT reminders_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: reminders reminders_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reminders
+    ADD CONSTRAINT reminders_project_fk FOREIGN KEY (org_id, project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: saved_views saved_views_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.saved_views
+    ADD CONSTRAINT saved_views_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: saved_views saved_views_owner_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.saved_views
+    ADD CONSTRAINT saved_views_owner_fk FOREIGN KEY (org_id, owner_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: search_recents search_recents_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.search_recents
+    ADD CONSTRAINT search_recents_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: search_recents search_recents_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.search_recents
+    ADD CONSTRAINT search_recents_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
 
 
 --
@@ -4986,6 +8877,22 @@ ALTER TABLE ONLY public.team_members
 
 
 --
+-- Name: team_triage_duty team_triage_duty_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.team_triage_duty
+    ADD CONSTRAINT team_triage_duty_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: team_triage_duty team_triage_duty_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.team_triage_duty
+    ADD CONSTRAINT team_triage_duty_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
 -- Name: teams teams_default_state_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5018,6 +8925,110 @@ ALTER TABLE ONLY public.teams
 
 
 --
+-- Name: token_teams token_teams_org_id_team_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.token_teams
+    ADD CONSTRAINT token_teams_org_id_team_id_fkey FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: token_teams token_teams_org_id_token_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.token_teams
+    ADD CONSTRAINT token_teams_org_id_token_id_fkey FOREIGN KEY (org_id, token_id) REFERENCES public.api_tokens(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_rule_labels triage_rule_labels_label_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rule_labels
+    ADD CONSTRAINT triage_rule_labels_label_fk FOREIGN KEY (org_id, label_id) REFERENCES public.labels(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_rule_labels triage_rule_labels_rule_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rule_labels
+    ADD CONSTRAINT triage_rule_labels_rule_fk FOREIGN KEY (org_id, rule_id) REFERENCES public.triage_rules(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_rules triage_rules_match_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rules
+    ADD CONSTRAINT triage_rules_match_project_fk FOREIGN KEY (org_id, match_project_id) REFERENCES public.projects(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_rules triage_rules_set_assignee_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rules
+    ADD CONSTRAINT triage_rules_set_assignee_fk FOREIGN KEY (set_assignee_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: triage_rules triage_rules_set_project_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rules
+    ADD CONSTRAINT triage_rules_set_project_fk FOREIGN KEY (org_id, set_project_id) REFERENCES public.projects(org_id, id) ON DELETE SET NULL (set_project_id);
+
+
+--
+-- Name: triage_rules triage_rules_team_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_rules
+    ADD CONSTRAINT triage_rules_team_fk FOREIGN KEY (org_id, team_id) REFERENCES public.teams(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_snoozes triage_snoozes_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_snoozes
+    ADD CONSTRAINT triage_snoozes_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_snoozes triage_snoozes_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_snoozes
+    ADD CONSTRAINT triage_snoozes_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_snoozes triage_snoozes_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_snoozes
+    ADD CONSTRAINT triage_snoozes_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_suggestion_decisions triage_suggestion_decisions_issue_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_suggestion_decisions
+    ADD CONSTRAINT triage_suggestion_decisions_issue_fk FOREIGN KEY (org_id, issue_id) REFERENCES public.issues(org_id, id) ON DELETE CASCADE;
+
+
+--
+-- Name: triage_suggestion_decisions triage_suggestion_decisions_member_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.triage_suggestion_decisions
+    ADD CONSTRAINT triage_suggestion_decisions_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
 -- Name: user_preferences user_preferences_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5031,6 +9042,14 @@ ALTER TABLE ONLY public.user_preferences
 
 ALTER TABLE ONLY public.user_view_preferences
     ADD CONSTRAINT user_view_preferences_member_fk FOREIGN KEY (org_id, user_id) REFERENCES public.org_members(org_id, user_id) ON DELETE CASCADE;
+
+
+--
+-- Name: webhook_cursors webhook_cursors_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.webhook_cursors
+    ADD CONSTRAINT webhook_cursors_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.orgs(id) ON DELETE CASCADE;
 
 
 --

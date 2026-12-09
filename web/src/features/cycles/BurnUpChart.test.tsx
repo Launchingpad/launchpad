@@ -66,11 +66,11 @@ describe('BurnUp', () => {
     const { container } = render(<BurnUp cycle={cycle} rows={rows} zone="UTC" now={NOW} />);
     const img = screen.getByRole('img');
     expect(img).toHaveAttribute('aria-label', expect.stringContaining('2 of 6 issues done'));
-    expect(container.querySelectorAll('path')).toHaveLength(2);
+    expect(container.querySelectorAll('path')).toHaveLength(4); // target, scope, started, done
     expect(screen.getByTestId('burn-today')).toBeInTheDocument();
     const table = screen.getByRole('table', { name: 'Burn-up by day, in issues' });
     expect(within(table).getAllByRole('row')).toHaveLength(4);
-    expect(within(table).getByRole('row', { name: '14 Oct 6 2' })).toBeInTheDocument();
+    expect(within(table).getByRole('row', { name: '14 Oct 6 2 0 4.3' })).toBeInTheDocument();
   });
   it('measures the box once data arrives after an empty first render', () => {
     const widths: number[] = [];

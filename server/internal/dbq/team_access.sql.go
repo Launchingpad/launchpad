@@ -11,6 +11,64 @@ import (
 	"github.com/google/uuid"
 )
 
+const clearDelegateInTeams = `-- name: ClearDelegateInTeams :many
+WITH locked AS MATERIALIZED (
+    SELECT x.id FROM issues x
+    WHERE x.org_id = $1 AND x.delegate_id = $2::uuid
+      AND x.team_id = ANY($3::uuid[])
+    ORDER BY x.id
+    FOR UPDATE OF x
+)
+UPDATE issues i
+SET delegate_id = NULL, version = i.version + 1, updated_at = now()
+FROM locked
+WHERE i.org_id = $1 AND i.id = locked.id
+RETURNING i.id, i.number, i.team_id, i.version
+`
+
+type ClearDelegateInTeamsParams struct {
+	OrgID       uuid.UUID
+	UserID      uuid.UUID
+	LostTeamIds []uuid.UUID
+}
+
+type ClearDelegateInTeamsRow struct {
+	ID      uuid.UUID
+	Number  int32
+	TeamID  uuid.UUID
+	Version int32
+}
+
+// scope: admin
+// Clears the delegate of every issue the agent is delegated, in the lost teams
+// (LAUN-265, decisions-T104 #6): a delegate always sees its issue's team. All
+// states and archived issues, because the rule is about access, not work.
+// Locked in id order first, as UnassignOpenIssuesInTeams.
+func (q *Queries) ClearDelegateInTeams(ctx context.Context, arg ClearDelegateInTeamsParams) ([]ClearDelegateInTeamsRow, error) {
+	rows, err := q.db.Query(ctx, clearDelegateInTeams, arg.OrgID, arg.UserID, arg.LostTeamIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ClearDelegateInTeamsRow{}
+	for rows.Next() {
+		var i ClearDelegateInTeamsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Number,
+			&i.TeamID,
+			&i.Version,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const countOpenAssignedIssuesByTeam = `-- name: CountOpenAssignedIssuesByTeam :many
 SELECT i.team_id, count(*)::bigint AS open_issues
 FROM issues i

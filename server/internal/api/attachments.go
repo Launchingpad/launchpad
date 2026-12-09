@@ -94,3 +94,19 @@ func (s *Server) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	http.Redirect(w, r, u, http.StatusFound)
 }
+
+// deleteAttachment: 204, hard delete (LAUN-331, decisions-T49). The uploader
+// or an org admin; the object goes with the row.
+func (s *Server) deleteAttachment(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	id, err := pathUUID(r, "attachment")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if err := s.svc.DeleteAttachment(r.Context(), o, p, id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

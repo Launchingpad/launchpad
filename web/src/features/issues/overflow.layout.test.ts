@@ -95,7 +95,7 @@ describe('long labels stay in an issue row and a board card (LAUN-233)', () => {
   it('the labels column takes its content width, but never the title floor of 120px', () => {
     // An `auto` labels column grew to three long pills and squeezed the title to nothing.
     expect(decls(issues, '.row')).toMatch(
-      /grid-template-columns:\s*20px 18px 74px var\(--row-state, 18px\) minmax\(120px, 1fr\) minmax\(0, max-content\) 28px var\(--row-date, 40px\)/,
+      /grid-template-columns:\s*20px 18px 74px var\(--row-state, 18px\) minmax\(120px, 1fr\) minmax\(0, max-content\) var\(--row-who, 28px\) var\(--row-date, 40px\)/,
     );
   });
   it('the labels box is one clipped line whose cap grows with the screen, with room for a focus ring', () => {
@@ -215,5 +215,32 @@ describe('rendered markdown stays in its box (LAUN-230)', () => {
         /overflow(-x|-y)?:\s*(hidden|clip)/.test(m[2]!),
     );
     expect(clip.map((m) => m[1]!.trim())).toEqual([]);
+  });
+});
+
+describe('Terminal @handle rules (LAUN-356)', () => {
+  const raw = (p: string) => readFileSync(resolve(process.cwd(), p), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const uiRaw = raw('src/styles/ui.module.css');
+  const issuesRaw = raw('src/features/issues/issues.module.css');
+  it('every .handle rule is Terminal-only, capped and shrinkable', () => {
+    const rules = [...uiRaw.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((m) => m[1]!.includes('.handle'));
+    expect(rules.length).toBe(2);
+    for (const m of rules) expect(m[1]!.trim()).toMatch(/^:global\(:root\[data-look='terminal'\]\)/);
+    const box = rules.find((m) => !m[1]!.includes('::after'))![2]!;
+    expect(box).toMatch(/flex:\s*0 1 auto/);
+    expect(box).toMatch(/min-width:\s*0/);
+    expect(box).toMatch(/font-size:\s*0/);
+    // `ch` resolves against the element's own font: on the font-size 0 box it would be 0px, so the cap is on ::after.
+    expect(box).not.toMatch(/max-width:\s*\d+ch/);
+    const after = rules.find((m) => m[1]!.includes('::after'))![2]!;
+    expect(after).toMatch(/font:\s*400 12px/);
+    expect(after).toMatch(/max-width:\s*12ch/);
+  });
+  it('--row-who is 96px in Terminal only and capped on a phone', () => {
+    expect(issuesRaw).toMatch(/data-look='terminal'\]\) \.row \{[^}]*--row-who:\s*96px/);
+    expect(issuesRaw.match(/--row-who:\s*\d+px;/g)).toHaveLength(1);
+    expect(issuesRaw).toMatch(
+      /@media \(max-width: 760px\) \{[\s\S]*data-look='terminal'\]\) \.row \.assignee \{\s*max-width:\s*8ch/,
+    );
   });
 });

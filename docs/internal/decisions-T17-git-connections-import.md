@@ -1741,3 +1741,34 @@ the same answer as before. No query, scope tag, team-access rule or event change
 team-scoped). The repository link needs no new field: the web cuts it from the request `url` (web-decisions,
 LAUN-239). Agents also see `integrationId` through the MCP `get_issue` (it passes the issue answer on): an
 id only, which gives no access to the connection. Test: `TestMRState_ChangesBlockShowsAllFiveStates` checks the id.
+
+## LAUN-243: a change request URL must be on the connection's host
+
+The change request URL comes from host text (`html_url`, `object_attributes.url`, `links.html.href`), and the
+repository link of the web card is cut from it. Whoever holds the webhook secret (on GitLab a plain header
+token) could write any URL there. So an event's URL is kept only when `scm.WebHostMatches(base_url, url)`
+holds; the check is `vetEventURL`, run in `HandleSCMEvent` and in the backfill, AFTER the secret or signature
+check, the duplicate and unmapped answers, and the syntax check (`validateLinkURL`, which stays a `400` for a
+bad scheme or user info in a GitLab payload). It adds no answer and no status: a delivery with another host is
+still `200`/processed.
+
+1. **Rule.** Same host after lower-casing and dropping one trailing dot; the port counts, the default port of
+   the scheme equals none; the scheme may differ (a proxy may show `http`); user info is refused. The
+   connection's web host is `git_integrations.base_url` (github.com and bitbucket.org for the clouds, the base
+   URL for GitLab and Enterprise). A base URL typed as `api.github.com` or `api.bitbucket.org` maps to the web
+   host. The API base URL (`api_base_url`) is not used.
+2. **IDN.** Hosts compare as written, with no punycode conversion (no new dependency). A Unicode form never
+   equals the punycode form, so it is refused (fail closed). Hosts send punycode in URLs.
+3. **On a mismatch** the URL is dropped and the change request is stored with `mr_links.url = ''`: it is still
+   linked, still moves the issue, and gets no link attachment (so no `attachment.created`). An existing link
+   keeps its stored URL (an event with no URL never clears it). The log line is the fixed word
+   `url_host_mismatch` with the provider; never the URL.
+4. **API and web.** `ChangeRequest.url` may be `''`. The card shows the title as plain text, with no link (the
+   web already treats a non-http URL so; `changes.test.tsx`).
+5. **Operator note.** The check compares the URL host with the host of the connection's typed base URL. A host
+   that sends URLs on another web host (GitLab `external_url` unlike an internal `base_url`, Bitbucket Data Center
+   behind a different public host) gets its links kept without a URL, and the log shows `url_host_mismatch`. The
+   fix is to set the connection's base URL to the host people use in the browser (`docs/deploy.md`).
+6. **Limit.** Links made before this change keep their stored URL; no migration rewrites them.
+Tests: `internal/scm/webhost_test.go` (match, mismatch, lookalike, user info, port, IDN, uppercase, API host),
+`internal/api/git_urlhost_integration_test.go` (the three parsers against a database).

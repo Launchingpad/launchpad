@@ -1,0 +1,311 @@
+/* Initiatives (LAUN-271). Colours are tokens only, so Linear, Paper and Terminal all follow. */
+.page {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.h1 {
+  margin: 0;
+  font-size: 18px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.group {
+  margin: 0;
+  padding: 0;
+}
+.groupHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 16px 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+.count {
+  font-weight: 400;
+}
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto auto auto;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+}
+.row:hover {
+  background: var(--surface-hover);
+  text-decoration: none;
+}
+.treeRow {
+  display: flex;
+  align-items: stretch;
+  padding-left: calc(var(--depth, 0) * 24px);
+}
+.treeRow > .row {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.fold,
+.foldSpace {
+  flex: none;
+  width: 28px;
+  border-bottom: 1px solid var(--border);
+}
+.fold {
+  border-top: 0;
+  border-left: 0;
+  border-right: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+}
+.fold:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+.title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 500;
+}
+.name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.emoji {
+  flex: none;
+}
+.muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.overdue {
+  color: var(--danger);
+}
+.progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.bar {
+  position: relative;
+  display: inline-block;
+  width: 80px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border);
+  overflow: hidden;
+}
+.fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--accent-solid);
+}
+.labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.body {
+  padding: 16px;
+  display: grid;
+  gap: 20px;
+  max-width: 960px;
+}
+.props {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 16px;
+  margin: 0;
+  font-size: 14px;
+}
+.props dt {
+  color: var(--muted);
+}
+.props dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.section h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+.card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.item:last-child {
+  border-bottom: 0;
+}
+.item > :first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.empty {
+  padding: 12px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.addRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.addRow input,
+.addRow select {
+  min-width: 0;
+  max-width: 100%;
+}
+.problem {
+  margin: 0;
+  color: var(--danger);
+  font-size: 13px;
+}
+.footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.checks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow: auto;
+  padding: 4px 0;
+}
+@media (max-width: 720px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .props {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* LAUN-272: health pill and the updates list. */
+.health {
+  display: inline-block;
+  padding: 0 8px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.health_none {
+  color: var(--muted);
+}
+.health_on_track {
+  color: var(--accent);
+}
+.health_at_risk {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+}
+.health_off_track {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+.updateForm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+  max-width: 640px;
+}
+.updateList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.update {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.update:last-child {
+  border-bottom: 0;
+}
+.updateHead {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.updateBody {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.crumbs {
+  margin: 0;
+}

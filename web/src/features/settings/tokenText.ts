@@ -10,6 +10,12 @@ export function accessText(scopes: readonly string[]): string {
   return scopes.includes('write') ? 'Read and write' : 'Read only';
 }
 
+/** The teams column (LAUN-300): null is no limit; an empty list is a limited token whose teams are gone. */
+export function teamsText(teams: readonly string[] | null | undefined): string {
+  if (!teams) return 'All teams';
+  return teams.length === 0 ? 'No team' : teams.join(', ');
+}
+
 /** A token works while it is not revoked and not past its expiry. */
 export function isLive(t: ApiToken, now = Date.now()): boolean {
   return t.revokedAt === null && (t.expiresAt === null || Date.parse(t.expiresAt) > now);

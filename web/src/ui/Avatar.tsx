@@ -6,7 +6,12 @@ function hue(s: string): number {
   return h;
 }
 
-export function Avatar({ name, username }: { name: string; username?: string }) {
+/**
+ * `handle` (LAUN-356): the Terminal theme draws "@username" in place of the initials. Only a place with room for it
+ * (an issue row, a board card) sets it. The avatar is decoration (aria-hidden); the person's name stays in the
+ * text next to it, so no accessible name changes.
+ */
+export function Avatar({ name, username, handle }: { name: string; username?: string; handle?: boolean }) {
   const initials = name
     .split(/\s+/)
     .filter(Boolean)
@@ -15,7 +20,8 @@ export function Avatar({ name, username }: { name: string; username?: string }) 
     .join('');
   return (
     <span
-      className={styles.avatar}
+      className={handle && username ? `${styles.avatar} ${styles.handle}` : styles.avatar}
+      data-handle={handle && username ? username : undefined}
       style={{ background: `hsl(${hue(username ?? name)} 70% 82%)` }}
       aria-hidden="true"
     >

@@ -7,11 +7,16 @@
 INSERT INTO issues (
     org_id, team_id, number, title, description, state_id, priority, estimate,
     assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date,
-    started_at, completed_at, canceled_at, sort_order
+    started_at, completed_at, canceled_at, sort_order, delegate_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20
 )
 RETURNING *;
+
+-- name: SetIssueSourceComment :exec
+-- scope: resolved
+-- LAUN-261: the comment an issue was made from (POST /comments/{comment}/issues), in the create transaction.
+UPDATE issues SET source_comment_id = $3 WHERE org_id = $1 AND id = $2;
 
 -- name: LockIssue :one
 -- scope: resolved
@@ -23,6 +28,7 @@ UPDATE issues SET
     title = $3, description = $4, state_id = $5, priority = $6, estimate = $7,
     assignee_id = $8, parent_id = $9, project_id = $10, milestone_id = $11, cycle_id = $12,
     due_date = $13, started_at = $14, completed_at = $15, canceled_at = $16, sort_order = $17,
+    delegate_id = $18,
     version = version + 1, updated_at = now()
 WHERE org_id = $1 AND id = $2
 RETURNING *;
@@ -84,6 +90,77 @@ JOIN teams t ON t.org_id = i.org_id AND t.id = i.team_id
 WHERE i.org_id = $1 AND t.key = $2 AND i.number = $3
   AND (sqlc.arg(all_teams)::bool OR i.team_id = ANY(sqlc.arg(team_ids)::uuid[]));
 
+-- name: ResolveIssueAlias :one
+-- scope: team
+-- LAUN-256 (decisions-T93 #13): the old identifier of an issue that moved to
+-- another team. Scoped by the issue's CURRENT team, like the live lookup.
+SELECT i.id FROM issue_aliases a
+JOIN teams t ON t.org_id = a.org_id AND t.id = a.team_id
+JOIN issues i ON i.org_id = a.org_id AND i.id = a.issue_id
+WHERE a.org_id = $1 AND t.key = $2 AND a.number = $3
+  AND (sqlc.arg(all_teams)::bool OR i.team_id = ANY(sqlc.arg(team_ids)::uuid[]));
+
+-- name: InsertIssueAlias :exec
+-- scope: resolved
+INSERT INTO issue_aliases (org_id, team_id, number, issue_id) VALUES ($1, $2, $3, $4);
+
+-- name: TakeIssueAliasNumber :one
+-- scope: resolved
+-- A move back reuses the lowest number the issue held in the target team and
+-- drops that alias (decisions-T93 #15). No row: the issue was never there.
+DELETE FROM issue_aliases ia
+WHERE ia.org_id = $1 AND ia.team_id = $2 AND ia.issue_id = $3
+  AND ia.number = (SELECT min(a.number) FROM issue_aliases a WHERE a.org_id = ia.org_id AND a.team_id = ia.team_id AND a.issue_id = ia.issue_id)
+RETURNING ia.number;
+
+-- name: MoveIssue :one
+-- scope: resolved
+-- LAUN-256: the row write of a team move. The (team_id, state_id) foreign key
+-- is checked at statement end, so the team and the state change together.
+UPDATE issues i SET
+    team_id = $3, number = $4, state_id = $5, cycle_id = $6,
+    started_at = $7, completed_at = $8, canceled_at = $9, sort_order = $10,
+    -- LAUN-389: a delegate sees its issue's team (T104 #2); an agent that
+    -- cannot see the target team stops being the delegate.
+    delegate_id = (SELECT m.user_id FROM org_members m
+                   WHERE m.org_id = i.org_id AND m.user_id = i.delegate_id
+                     AND (m.role = 'admin' OR m.team_access = 'all'
+                          OR EXISTS (SELECT 1 FROM team_members tm
+                                     WHERE tm.org_id = m.org_id AND tm.user_id = m.user_id AND tm.team_id = $3))),
+    -- LAUN-390: the target team's triage rules (T105 #34): null changes nothing.
+    assignee_id = COALESCE(sqlc.narg('triage_assignee')::uuid, i.assignee_id),
+    project_id = COALESCE(sqlc.narg('triage_project')::uuid, i.project_id),
+    priority = COALESCE(sqlc.narg('triage_priority')::smallint, i.priority),
+    version = version + 1, updated_at = now()
+WHERE i.org_id = $1 AND i.id = $2
+RETURNING *;
+
+-- name: ListIssueLabelTeams :many
+-- scope: resolved
+SELECT l.id, l.name, l.team_id FROM labels l
+JOIN issue_labels il ON il.org_id = l.org_id AND il.label_id = l.id
+WHERE il.org_id = $1 AND il.issue_id = $2
+ORDER BY l.name, l.id;
+
+-- name: DeleteSubscriptionsWithoutTeamAccess :many
+-- scope: resolved
+-- Subscribers of the issue who cannot see team_id: a non-admin member with
+-- selected access and no row for the team (decisions-T93 #8).
+DELETE FROM issue_subscriptions s
+USING org_members m
+WHERE s.org_id = $1 AND s.issue_id = $2
+  AND m.org_id = s.org_id AND m.user_id = s.user_id
+  AND m.role <> 'admin' AND m.team_access = 'selected'
+  AND NOT EXISTS (SELECT 1 FROM team_members tm WHERE tm.org_id = m.org_id AND tm.user_id = m.user_id AND tm.team_id = $3)
+RETURNING s.user_id;
+
+-- name: FindStateByNameAndType :one
+-- scope: resolved
+SELECT * FROM workflow_states
+WHERE org_id = $1 AND team_id = $2 AND type = $3 AND lower(name) = lower(sqlc.arg(name)::text) AND archived_at IS NULL
+ORDER BY position
+LIMIT 1;
+
 -- name: IssueExists :one
 -- scope: team
 SELECT i.id FROM issues i WHERE i.org_id = $1 AND i.id = $2
@@ -121,7 +198,11 @@ VALUES ($1, $2, $3, $4, $5, $6);
 
 -- name: ListStateChanges :many
 -- scope: resolved
-SELECT sc.id, sc.from_state_id, fs.name AS from_state_name, sc.to_state_id, ts.name AS to_state_name,
+-- The caller read the issue first; the state names are redacted in Go by team
+-- (from_team_id, to_team_id), because a moved issue keeps history from its old
+-- team (decisions-T93 #35).
+SELECT sc.id, sc.from_state_id, fs.name AS from_state_name, fs.team_id AS from_team_id,
+       sc.to_state_id, ts.name AS to_state_name, ts.team_id AS to_team_id,
        sc.actor_id, u.username AS actor_username, u.name AS actor_name, sc.source, sc.created_at
 FROM issue_state_changes sc
 LEFT JOIN workflow_states fs ON fs.org_id = sc.org_id AND fs.id = sc.from_state_id
@@ -213,3 +294,28 @@ WHERE org_id = sqlc.arg(org_id)
   AND issue_id <> sqlc.arg(id)::uuid
   AND ((kind = 'parent' AND ("from"->>'id' = sqlc.arg(id)::text OR "to"->>'id' = sqlc.arg(id)::text))
     OR (kind = 'relationRemoved' AND "from"->'issue'->>'id' = sqlc.arg(id)::text));
+
+-- name: CountIssueAliasesForTeams :many
+-- scope: resolved
+-- Old identifiers (LAUN-256) that point at a team's former numbers: the team's
+-- delete drops them. The teams come from a scoped list.
+SELECT team_id, count(*)::int AS n FROM issue_aliases
+WHERE org_id = $1 AND team_id = ANY(sqlc.arg(team_ids)::uuid[])
+GROUP BY team_id;
+-- name: LockSubIssuesOfTeam :many
+-- scope: resolved
+-- LAUN-259 (decisions-T74): the non-archived sub-issues of one issue that are
+-- in the SAME team as the issue, locked FOR UPDATE in number order. The caller
+-- holds the team's rank lock and already acted on a visible issue of that
+-- team, so every row is one the caller sees; a sub-issue of another team is
+-- never read.
+SELECT * FROM issues
+WHERE org_id = $1 AND parent_id = $2 AND team_id = $3 AND archived_at IS NULL
+ORDER BY number
+FOR UPDATE;
+
+-- name: GetIssueByIDSystem :one
+-- scope: system
+-- LAUN-259: an unlocked read of one issue with no caller, to compare its team
+-- before the automation locks it. Nothing of it reaches a response.
+SELECT * FROM issues WHERE org_id = $1 AND id = $2;

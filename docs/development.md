@@ -132,7 +132,9 @@ VITE_PROXY_TARGET=http://localhost:8090 npm run dev
 ```
 
 Open http://localhost:5173 and sign in with your email and the code
-`000000`. (`VITE_PROXY_TARGET` defaults to `http://localhost:18091`.)
+`000000`. `npm run dev` keeps this terminal busy: to stop the stack, open a
+second terminal and use "Stop and clean up" below. (`VITE_PROXY_TARGET`
+defaults to `http://localhost:18091`.)
 
 ## 6. Try the API and the smoke test
 
@@ -152,6 +154,16 @@ The smoke test needs an org-admin token (the first admin token is one).
 ```bash
 docker compose -p launchpad-dev down        # stop, keep the data
 docker compose -p launchpad-dev down -v     # stop and delete the data
+```
+
+## Update the dev stack
+
+Run `git pull` in the repository root, then rebuild in `server/`. Keep
+`AUTH_FIXED_OTP=000000` set (on the command or in `server/.env`):
+
+```bash
+cd server
+AUTH_FIXED_OTP=000000 docker compose -p launchpad-dev up -d --build
 ```
 
 ## Next steps

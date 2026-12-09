@@ -16,6 +16,7 @@
 #   3. nginx spooled nothing to disk (its temp folders are a 32 MiB tmpfs, so a
 #      spooled body fails the upload; the loaded config is also checked with nginx -T);
 #   4. GET /api/v1/platform/move/export/<ticket> streams MOVE_TEST_GIB GiB back;
+#   5. (and 5b: the file import path takes 10 MiB, LAUN-320)
 #   5. the limit is on that ONE path: 3 MiB to /api/v1/setup and to
 #      /api/v1/platform/move/export is 413 and the rest of /api/ stays at 2 MiB.
 # MOVE_TEST_TEMPLATE points at another template file: a negative control (a
@@ -130,6 +131,23 @@ for p in /api/v1/setup /api/v1/issues /api/v1/platform/move/export/ticket; do
 	[[ "$c" == 413 ]] || fail "3 MiB to $p: status $c, want 413"
 done
 ok "3 MiB to every other API path is still 413"
+# 5b. The file import (LAUN-320): its ONE path takes 10 MiB (11m limit, no
+# spooling); 12 MiB is 413; the same size to a sibling path is 413 as before.
+head -c 10485760 /dev/zero >"$scratch/10m"
+c="$(curl -s -o /dev/null -w '%{http_code}' "${H[@]}" -X POST -T "$scratch/10m" "$base/api/v1/orgs/acme/import/file")"
+[[ "$c" == 201 ]] || fail "10 MiB to the file import path: status $c, want 201"
+head -c 12582912 /dev/zero >"$scratch/12m"
+c="$(curl -s -o /dev/null -w '%{http_code}' "${H[@]}" -X POST -T "$scratch/12m" "$base/api/v1/orgs/acme/import/file")"
+[[ "$c" == 413 ]] || fail "12 MiB to the file import path: status $c, want 413"
+for p in /api/v1/orgs/acme/import/files /api/v1/orgs/acme/import/file/x /api/v1/orgs/acme/issues; do
+	c="$(curl -s -o /dev/null -w '%{http_code}' "${H[@]}" -X POST -T "$scratch/3m" "$base$p")"
+	[[ "$c" == 413 ]] || fail "3 MiB to $p: status $c, want 413 (only the import path is wide)"
+done
+fi_loc="$(loc 'location ~ ^/api/v1/orgs/[^/]+/import/file$')"
+for d in 'client_max_body_size 11m;' 'proxy_request_buffering off;'; do
+	[[ "$fi_loc" == *"$d"* ]] || fail "the file import location lacks '$d' in the loaded config"
+done
+ok "the file import path takes 10 MiB unbuffered; 12 MiB and other paths stay refused"
 # 6. The one-time ticket is in the export path: neither the access log nor the
 # error log (the 413 above writes an error line) may hold it.
 if docker logs "$id-web" 2>&1 | grep -q 'move/export'; then fail "the nginx logs hold the export path (the ticket)"; fi

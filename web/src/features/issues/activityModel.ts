@@ -41,7 +41,7 @@ export type EventItem =
   | { kind: 'link'; key: string; at: string; actor: Actor; items: Attachment[] }
   | { kind: 'file'; key: string; at: string; actor: Actor; items: Attachment[] }
   /** A recorded field edit (LAUN-49). `text` is the sentence after the actor's name, plain text. */
-  | { kind: 'edit'; key: string; at: string; actor: Actor; source: string; text: string }
+  | { kind: 'edit'; key: string; at: string; actor: Actor; source: string; text: string; rule?: string }
   | {
       kind: 'labels';
       key: string;
@@ -50,6 +50,8 @@ export type EventItem =
       source: string;
       verb: 'added' | 'removed';
       names: string[];
+      /** the triage rule that made it (source triage_rule, LAUN-282) */
+      rule?: string;
     }
   | { kind: 'relation'; key: string; at: string; actor: Actor; type: RelationType; items: IssueRef[] }
   | {
@@ -82,7 +84,16 @@ function field(v: unknown, k: string): string {
 }
 
 type Noun =
-  'title' | 'assignee' | 'priority' | 'estimate' | 'due date' | 'parent' | 'project' | 'milestone' | 'cycle';
+  | 'title'
+  | 'assignee'
+  | 'delegate'
+  | 'priority'
+  | 'estimate'
+  | 'due date'
+  | 'parent'
+  | 'project'
+  | 'milestone'
+  | 'cycle';
 
 /** The value of a snapshot as one plain phrase; '' when there is none. */
 function valueText(kind: ActivityEntry['kind'], v: unknown): string {
@@ -96,6 +107,7 @@ function valueText(kind: ActivityEntry['kind'], v: unknown): string {
     case 'estimate':
       return typeof v === 'number' ? String(v) : '';
     case 'assignee':
+    case 'delegate':
       return clip(field(v, 'name') || field(v, 'username'));
     case 'parent': {
       const id = field(v, 'identifier');
@@ -115,6 +127,7 @@ function valueText(kind: ActivityEntry['kind'], v: unknown): string {
 const NOUN: Partial<Record<ActivityEntry['kind'], Noun>> = {
   title: 'title',
   assignee: 'assignee',
+  delegate: 'delegate', // LAUN-265
   priority: 'priority',
   estimate: 'estimate',
   dueDate: 'due date',
@@ -126,6 +139,23 @@ const NOUN: Partial<Record<ActivityEntry['kind'], Noun>> = {
 
 function editText(a: ActivityEntry): string {
   if (a.kind === 'description') return 'edited the description';
+  if (a.kind === 'archived') return 'archived the issue'; // LAUN-257: by hand or by the team automation
+  if (a.kind === 'unarchived') return 'restored the issue from the archive';
+  if (a.kind === 'team') {
+    // LAUN-256 (decisions-T93 #31): a team the reader cannot see arrives as null.
+    const where = (v: unknown) => {
+      const name = clip(field(v, 'name') || field(v, 'key'));
+      const id = clip(field(v, 'identifier'));
+      return name ? `${name}${id ? ` (${id})` : ''}` : '';
+    };
+    const from = where(a.from);
+    const to = where(a.to);
+    if (from && to) return `moved the issue from ${from} to ${to}`;
+    if (to) return `moved the issue to ${to}`;
+    if (from) return `moved the issue out of ${from}`;
+    return 'moved the issue to another team';
+  }
+  if (a.kind === 'triage') return triageText(a.to); // LAUN-281
   if (a.kind === 'relationRemoved') {
     const from = a.from;
     const other = isObj(from) && isObj(from.issue) ? field(from.issue, 'identifier') : '';
@@ -141,6 +171,21 @@ function editText(a: ActivityEntry): string {
   if (to) return `set the ${noun} to ${to}`;
   if (from) return `removed the ${noun} (${from})`;
   return `changed the ${noun}`;
+}
+
+/** A Triage decision (decisions-T94 #9): the action and, for a duplicate, the original. */
+function triageText(to: unknown): string {
+  const action = isObj(to) && typeof to.action === 'string' ? to.action : '';
+  if (action === 'accepted') return 'accepted the issue from Triage';
+  if (action === 'declined') return 'declined the issue in Triage';
+  if (action === 'undone') return 'undid the Triage decision';
+  const of = isObj(to) && isObj(to.of) ? field(to.of, 'identifier') : '';
+  if (action === 'duplicate')
+    // `of` is null for a viewer who cannot see the original (T20 #43).
+    return of
+      ? `marked the issue as a duplicate of ${of}`
+      : 'marked the issue as a duplicate of another issue';
+  return 'made a Triage decision';
 }
 
 /** Relation types as the issue itself sees them (relationRemoved `from.type`). */
@@ -190,6 +235,7 @@ export function activityEvent(a: ActivityEntry): EventItem {
         source: a.source,
         verb: a.kind === 'labelAdded' ? 'added' : 'removed',
         names: [clip(field(v, 'name')) || 'a label'],
+        ...(a.ruleName ? { rule: clip(a.ruleName) } : {}),
       };
     }
     default:
@@ -200,6 +246,7 @@ export function activityEvent(a: ActivityEntry): EventItem {
         actor: a.actor,
         source: a.source,
         text: editText(a),
+        ...(a.ruleName ? { rule: clip(a.ruleName) } : {}),
       };
   }
 }

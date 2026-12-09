@@ -1,8 +1,12 @@
 import { useId, useState } from 'react';
-import { useMyPreferences } from '../../api/queries';
+import { useMyPreferences, useMyPrefs, useSetMyPrefs } from '../../api/queries';
+import type { UserPreferencesPatch } from '../../api/types';
+import ui from '../../styles/ui.module.css';
+import { useToast } from '../../ui/Toast';
+import { DENSITY_OPTIONS, FONT_OPTIONS, SAVE_FAILED } from './preferencesText';
 import { LOOKS, useLook, useTheme, type Look, type ThemePref } from '../../lib/theme';
 import { StatusIcon } from '../../ui/Icons';
-import { SettingsPage, SettingsSection } from './SettingsParts';
+import { SettingsCard, SettingsPage, SettingsRow, SettingsSection, SettingsToggle } from './SettingsParts';
 import { useChooseTheme } from './useChooseTheme';
 import {
   APPEARANCE_LEAD,
@@ -22,6 +26,11 @@ export function AppearancePage() {
   const shown = useLook();
   // Read the stored value here too, so the page also works where the shell's ThemeSync is not mounted.
   useMyPreferences();
+  const prefs = useMyPrefs();
+  const setPrefs = useSetMyPrefs();
+  const toast = useToast();
+  const save = (patch: UserPreferencesPatch) =>
+    setPrefs.mutate(patch, { onError: () => toast.show(SAVE_FAILED, { kind: 'error' }) });
   const { pref, setPref } = useTheme();
   const [error, setError] = useState<string | null>(null);
   const themeHead = useId();
@@ -65,6 +74,59 @@ export function AppearancePage() {
             {error}
           </p>
         )}
+      </SettingsSection>
+      <SettingsSection title="Display" description="Text and controls. These follow you to every device.">
+        <SettingsCard>
+          <SettingsRow label="Font size" labelFor={`${themeHead}-font`} description="The size of body text.">
+            <select
+              id={`${themeHead}-font`}
+              className={ui.select}
+              value={prefs.fontSize}
+              onChange={(e) => save({ fontSize: e.target.value as 'small' | 'default' | 'large' })}
+            >
+              {FONT_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </SettingsRow>
+          <SettingsRow
+            label="Density"
+            labelFor={`${themeHead}-density`}
+            description="How tall the rows of the issue list are. Touch screens keep the default."
+          >
+            <select
+              id={`${themeHead}-density`}
+              className={ui.select}
+              value={prefs.density}
+              onChange={(e) => save({ density: e.target.value as 'default' | 'compact' })}
+            >
+              {DENSITY_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </SettingsRow>
+          <SettingsRow label="Underline links" description="Links in text always show an underline.">
+            <SettingsToggle
+              checked={prefs.underlineLinks}
+              onChange={(v) => save({ underlineLinks: v })}
+              label="Underline links"
+            />
+          </SettingsRow>
+          <SettingsRow
+            label="Pointer cursor"
+            description="Show the hand cursor over buttons and other controls you can click."
+          >
+            <SettingsToggle
+              checked={prefs.pointerCursor}
+              onChange={(v) => save({ pointerCursor: v })}
+              label="Pointer cursor"
+            />
+          </SettingsRow>
+        </SettingsCard>
       </SettingsSection>
       <SettingsSection title="Light or dark" id={variantHead} description={VARIANT_SECTION_HINT}>
         <div role="radiogroup" aria-labelledby={variantHead} className={styles.variants}>

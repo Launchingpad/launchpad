@@ -12,6 +12,8 @@ const NEW = '01a00000-0000-7000-8000-0000000000aa';
 const created: Project = {
   id: NEW,
   name: 'Roadmap',
+  priority: null,
+  priorityLabel: 'No priority',
   description: '',
   content: '',
   contentTruncated: false,
@@ -30,9 +32,11 @@ const created: Project = {
   canceledAt: null,
   archivedAt: null,
   updateSchedule: { frequency: 'none', weekday: 5, hour: 9 },
+  updateOverdue: false,
   avatarUrl: null,
   emoji: null,
   issueCounts: { total: 0, scope: 0, done: 0, started: 0, canceled: 0 },
+  dependencies: { blocks: 0, blockedBy: 0, violated: 0 },
 };
 const ms = (name: string) => ({
   id: `m-${name}`,
@@ -509,5 +513,63 @@ describe('Keys and limits', () => {
     const pills = within(dlg).getByRole('group', { name: 'Project properties' });
     const desc = within(dlg).getByRole('textbox', { name: 'Description' });
     expect(pills.compareDocumentPosition(desc) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
+describe('Date pickers in the project form (LAUN-353)', () => {
+  it('the target date calendar marks days before the start, picks a day, and Clear empties the pill', async () => {
+    const api = server();
+    const dlg = await openNew();
+    await setDate(dlg, 'Start date', '2026-12-10');
+    await userEvent.click(within(dlg).getByRole('button', { name: /^Target date/ }));
+    const field = await within(dlg).findByLabelText('Target date', { selector: 'input' });
+    await userEvent.type(field, '2026-12-15');
+    await userEvent.click(within(dlg).getByRole('button', { name: 'Calendar for Target date' }));
+    expect(within(dlg).getByRole('gridcell', { name: 'Wednesday, 9 December 2026' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    await userEvent.click(within(dlg).getByRole('gridcell', { name: 'Friday, 18 December 2026' }));
+    await userEvent.keyboard('{Escape}');
+    expect(within(dlg).getByRole('button', { name: /^Target date: 18 Dec 2026/ })).toBeInTheDocument();
+    await userEvent.type(within(dlg).getByRole('textbox', { name: 'Name' }), 'Roadmap');
+    await choose(dlg, /^Teams/, /ORB/);
+    await userEvent.click(within(dlg).getByRole('button', { name: /^Target date/ }));
+    await userEvent.click(within(dlg).getByRole('button', { name: 'Clear' }));
+    await userEvent.keyboard('{Escape}');
+    expect(within(dlg).getByRole('button', { name: 'Target date' })).toBeInTheDocument();
+    await userEvent.click(within(dlg).getByRole('button', { name: 'Create project' }));
+    await screen.findByRole('heading', { name: 'Roadmap', level: 1 });
+    expect(callsTo(api, 'POST', '/orgs/orbit/projects')[0]!.body).toMatchObject({ startDate: '2026-12-10' });
+    expect(callsTo(api, 'POST', '/orgs/orbit/projects')[0]!.body).not.toHaveProperty('targetDate');
+  });
+
+  it('a milestone date picked in the calendar goes in the milestone body; Escape in the field keeps the dialog', async () => {
+    const api = server({
+      'POST /api/v1/orgs/:org/milestones': () => ({ status: 201, json: ms('x') }),
+    });
+    const dlg = await openNew();
+    await userEvent.type(within(dlg).getByRole('textbox', { name: 'Name' }), 'Roadmap');
+    await choose(dlg, /^Teams/, /ORB/);
+    await addMilestone(dlg);
+    await userEvent.type(within(dlg).getByRole('textbox', { name: 'Milestone 1 name' }), 'Alpha');
+    const date = within(dlg).getByLabelText('Milestone 1 target date', { selector: 'input' });
+    await userEvent.type(date, '2026-11-15');
+    await userEvent.click(within(dlg).getByRole('button', { name: 'Calendar for Milestone 1 target date' }));
+    await userEvent.click(await screen.findByRole('gridcell', { name: 'Friday, 20 November 2026' }));
+    expect(date).toHaveValue('2026-11-20');
+    await userEvent.click(date);
+    await userEvent.keyboard('{ArrowDown}');
+    expect(screen.getByRole('grid')).toBeInTheDocument();
+    await userEvent.keyboard('{Escape}'); // focus is in the text field: only the calendar closes
+    expect(screen.queryByRole('grid')).not.toBeInTheDocument();
+    expect(dlg).toBeInTheDocument();
+    expect(within(dlg).queryByText(/Discard this project/)).toBeNull();
+    await userEvent.click(within(dlg).getByRole('button', { name: 'Create project' }));
+    await screen.findByRole('heading', { name: 'Roadmap', level: 1 });
+    expect(callsTo(api, 'POST', '/orgs/orbit/milestones')[0]!.body).toMatchObject({
+      name: 'Alpha',
+      targetDate: '2026-11-20',
+    });
   });
 });

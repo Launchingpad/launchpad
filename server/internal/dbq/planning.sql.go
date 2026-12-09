@@ -12,6 +12,51 @@ import (
 	"github.com/google/uuid"
 )
 
+const addLateCompletionToSnapshot = `-- name: AddLateCompletionToSnapshot :exec
+UPDATE cycle_snapshots s
+SET completed_count = s.completed_count + 1,
+    completed_points = s.completed_points + $1::bigint,
+    started_count = GREATEST(0, s.started_count - (e.b = 'started')::int),
+    unstarted_count = GREATEST(0, s.unstarted_count - (e.b = 'unstarted')::int),
+    backlog_count = GREATEST(0, s.backlog_count - (e.b = 'backlog')::int),
+    started_points = GREATEST(0, s.started_points - CASE WHEN e.b = 'started' THEN $1::bigint ELSE 0 END),
+    updated_at = now()
+FROM (SELECT x.id, CASE
+          WHEN $2::text IN ('started', 'unstarted', 'backlog') THEN $2::text
+          WHEN x.started_count > 0 THEN 'started'
+          WHEN x.unstarted_count > 0 THEN 'unstarted'
+          ELSE 'backlog' END AS b
+      FROM cycle_snapshots x
+      WHERE x.org_id = $3 AND x.cycle_id = $4 AND x.snapshot_date = $5::date) e
+WHERE s.id = e.id
+`
+
+type AddLateCompletionToSnapshotParams struct {
+	Points       int64
+	StateType    string
+	OrgID        uuid.UUID
+	CycleID      uuid.UUID
+	SnapshotDate time.Time
+}
+
+// scope: system
+// Adds one late completion to a cycle's FINAL snapshot row WITHOUT recounting
+// (the final row was written before the rollover, so a recount would lose the
+// rolled-over issues): scope stays; completed goes up by one issue and its
+// points; the issue leaves the bucket it was in at the close (a state type; an
+// unknown one takes the first non-empty of started, unstarted, backlog); no
+// count goes below zero (decisions-T132 #2).
+func (q *Queries) AddLateCompletionToSnapshot(ctx context.Context, arg AddLateCompletionToSnapshotParams) error {
+	_, err := q.db.Exec(ctx, addLateCompletionToSnapshot,
+		arg.Points,
+		arg.StateType,
+		arg.OrgID,
+		arg.CycleID,
+		arg.SnapshotDate,
+	)
+	return err
+}
+
 const completeCycle = `-- name: CompleteCycle :exec
 UPDATE cycles SET completed_at = $3, updated_at = now()
 WHERE org_id = $1 AND id = $2 AND completed_at IS NULL
@@ -27,6 +72,24 @@ type CompleteCycleParams struct {
 func (q *Queries) CompleteCycle(ctx context.Context, arg CompleteCycleParams) error {
 	_, err := q.db.Exec(ctx, completeCycle, arg.OrgID, arg.ID, arg.CompletedAt)
 	return err
+}
+
+const countCycleDocuments = `-- name: CountCycleDocuments :one
+SELECT count(*) FROM documents WHERE org_id = $1 AND cycle_id = $2
+`
+
+type CountCycleDocumentsParams struct {
+	OrgID   uuid.UUID
+	CycleID *uuid.UUID
+}
+
+// scope: admin
+// The documents attached to the cycle (T100 #2): its delete is refused while any exists.
+func (q *Queries) CountCycleDocuments(ctx context.Context, arg CountCycleDocumentsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countCycleDocuments, arg.OrgID, arg.CycleID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const countCycleIssues = `-- name: CountCycleIssues :one
@@ -47,6 +110,35 @@ func (q *Queries) CountCycleIssues(ctx context.Context, arg CountCycleIssuesPara
 	return count, err
 }
 
+const countMilestoneIssuesOutsideTeams = `-- name: CountMilestoneIssuesOutsideTeams :one
+SELECT count(*)::int FROM issues
+WHERE org_id = $1 AND milestone_id = $2
+  AND NOT ($3::bool OR team_id = ANY($4::uuid[]))
+`
+
+type CountMilestoneIssuesOutsideTeamsParams struct {
+	OrgID       uuid.UUID
+	MilestoneID *uuid.UUID
+	AllTeams    bool
+	TeamIds     []uuid.UUID
+}
+
+// scope: team
+// Convert guard (LAUN-279, decisions-T66 #4): the issues of the milestone (archived ones too) whose
+// team the caller cannot see. The milestone is resolved and locked first: the lock keeps a new
+// issue out of the milestone (its foreign key check waits), so this count and the move see the same rows.
+func (q *Queries) CountMilestoneIssuesOutsideTeams(ctx context.Context, arg CountMilestoneIssuesOutsideTeamsParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countMilestoneIssuesOutsideTeams,
+		arg.OrgID,
+		arg.MilestoneID,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countProjectLabelChildren = `-- name: CountProjectLabelChildren :one
 SELECT count(*)::int FROM project_labels WHERE org_id = $1 AND parent_id = $2
 `
@@ -62,6 +154,25 @@ func (q *Queries) CountProjectLabelChildren(ctx context.Context, arg CountProjec
 	var column_1 int32
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const countUpcomingCycles = `-- name: CountUpcomingCycles :one
+SELECT count(*) FROM cycles WHERE org_id = $1 AND team_id = $2 AND starts_at > $3
+`
+
+type CountUpcomingCyclesParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+	Now    time.Time
+}
+
+// scope: system
+// Cycles of the team that start after now (the planning window, LAUN-268).
+func (q *Queries) CountUpcomingCycles(ctx context.Context, arg CountUpcomingCyclesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countUpcomingCycles, arg.OrgID, arg.TeamID, arg.Now)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const currentCycle = `-- name: CurrentCycle :one
@@ -228,6 +339,24 @@ func (q *Queries) DeleteCycle(ctx context.Context, arg DeleteCycleParams) error 
 	return err
 }
 
+const deleteMilestone = `-- name: DeleteMilestone :exec
+DELETE FROM milestones WHERE org_id = $1 AND id = $2
+`
+
+type DeleteMilestoneParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// scope: resolved
+// LAUN-279 (decisions-T66). The milestone is resolved and locked first. Its issues keep
+// the project; DetachMilestoneIssues clears their milestone_id (and bumps version, LAUN-412)
+// before this runs. issues_milestone_fk ON DELETE SET NULL is only a backstop.
+func (q *Queries) DeleteMilestone(ctx context.Context, arg DeleteMilestoneParams) error {
+	_, err := q.db.Exec(ctx, deleteMilestone, arg.OrgID, arg.ID)
+	return err
+}
+
 const deleteProject = `-- name: DeleteProject :exec
 DELETE FROM projects WHERE org_id = $1 AND id = $2
 `
@@ -239,7 +368,8 @@ type DeleteProjectParams struct {
 
 // scope: admin
 // Milestones and project_teams go with the project (ON DELETE CASCADE); issues
-// and documents keep existing with a null project_id (ON DELETE SET NULL).
+// and documents keep existing with a null project_id (ON DELETE SET NULL). DetachProjectIssues
+// and DetachProjectDocuments run first (LAUN-414, LAUN-419); the foreign keys are only a backstop.
 func (q *Queries) DeleteProject(ctx context.Context, arg DeleteProjectParams) error {
 	_, err := q.db.Exec(ctx, deleteProject, arg.OrgID, arg.ID)
 	return err
@@ -289,6 +419,110 @@ type DeleteProjectTeamParams struct {
 // scope: resolved
 func (q *Queries) DeleteProjectTeam(ctx context.Context, arg DeleteProjectTeamParams) error {
 	_, err := q.db.Exec(ctx, deleteProjectTeam, arg.OrgID, arg.ProjectID, arg.TeamID)
+	return err
+}
+
+const deleteProjectUpdate = `-- name: DeleteProjectUpdate :exec
+DELETE FROM project_updates WHERE org_id = $1 AND project_id = $2 AND id = $3
+`
+
+type DeleteProjectUpdateParams struct {
+	OrgID     uuid.UUID
+	ProjectID uuid.UUID
+	ID        uuid.UUID
+}
+
+// scope: resolved
+// Its reactions go with it (the foreign key cascades).
+func (q *Queries) DeleteProjectUpdate(ctx context.Context, arg DeleteProjectUpdateParams) error {
+	_, err := q.db.Exec(ctx, deleteProjectUpdate, arg.OrgID, arg.ProjectID, arg.ID)
+	return err
+}
+
+const detachMilestoneIssues = `-- name: DetachMilestoneIssues :exec
+UPDATE issues SET milestone_id = NULL, version = version + 1, updated_at = now()
+WHERE org_id = $1 AND milestone_id = $2
+`
+
+type DetachMilestoneIssuesParams struct {
+	OrgID       uuid.UUID
+	MilestoneID *uuid.UUID
+}
+
+// scope: resolved
+// LAUN-412: delete clears milestone_id on the milestone's issues (archived and hidden-team ones
+// too, as the foreign key would), so each gets version + 1 and a new updated_at. Run it BEFORE
+// DeleteMilestone, under the milestone lock.
+func (q *Queries) DetachMilestoneIssues(ctx context.Context, arg DetachMilestoneIssuesParams) error {
+	_, err := q.db.Exec(ctx, detachMilestoneIssues, arg.OrgID, arg.MilestoneID)
+	return err
+}
+
+const detachProjectDocuments = `-- name: DetachProjectDocuments :exec
+UPDATE documents SET project_id = NULL, version = version + 1, updated_at = now()
+WHERE org_id = $1 AND project_id = $2
+`
+
+type DetachProjectDocumentsParams struct {
+	OrgID     uuid.UUID
+	ProjectID *uuid.UUID
+}
+
+// scope: resolved
+// LAUN-419: a project delete clears project_id on the project's documents (archived and hidden-team
+// ones too, as the foreign key would), so each gets version + 1 and a new updated_at. A document has
+// at most one parent (T100), so a null project_id keeps documents_one_parent true. Run it BEFORE
+// DeleteProject, under the project lock.
+func (q *Queries) DetachProjectDocuments(ctx context.Context, arg DetachProjectDocumentsParams) error {
+	_, err := q.db.Exec(ctx, detachProjectDocuments, arg.OrgID, arg.ProjectID)
+	return err
+}
+
+const detachProjectIssues = `-- name: DetachProjectIssues :exec
+UPDATE issues SET project_id = NULL, milestone_id = NULL, version = version + 1, updated_at = now()
+WHERE org_id = $1 AND project_id = $2
+`
+
+type DetachProjectIssuesParams struct {
+	OrgID     uuid.UUID
+	ProjectID *uuid.UUID
+}
+
+// scope: resolved
+// LAUN-414: a project delete clears project_id and milestone_id on the project's issues (archived
+// and hidden-team ones too, as the foreign keys would), so each gets version + 1 and a new
+// updated_at. Run it BEFORE DeleteProject, under the project lock.
+func (q *Queries) DetachProjectIssues(ctx context.Context, arg DetachProjectIssuesParams) error {
+	_, err := q.db.Exec(ctx, detachProjectIssues, arg.OrgID, arg.ProjectID)
+	return err
+}
+
+const editProjectUpdate = `-- name: EditProjectUpdate :exec
+UPDATE project_updates SET health = $4, body = $5, edited_at = $6, edited_health_changed = edited_health_changed OR $7::boolean
+WHERE org_id = $1 AND project_id = $2 AND id = $3
+`
+
+type EditProjectUpdateParams struct {
+	OrgID         uuid.UUID
+	ProjectID     uuid.UUID
+	ID            uuid.UUID
+	Health        string
+	Body          string
+	EditedAt      *time.Time
+	HealthChanged bool
+}
+
+// scope: resolved
+func (q *Queries) EditProjectUpdate(ctx context.Context, arg EditProjectUpdateParams) error {
+	_, err := q.db.Exec(ctx, editProjectUpdate,
+		arg.OrgID,
+		arg.ProjectID,
+		arg.ID,
+		arg.Health,
+		arg.Body,
+		arg.EditedAt,
+		arg.HealthChanged,
+	)
 	return err
 }
 
@@ -353,6 +587,91 @@ func (q *Queries) GetCycle(ctx context.Context, arg GetCycleParams) (GetCycleRow
 		&i.ArchivedAt,
 		&i.TeamKey,
 		&i.TeamName,
+	)
+	return i, err
+}
+
+const getCycleCapacity = `-- name: GetCycleCapacity :one
+WITH c AS (
+  SELECT c.id, c.org_id, c.team_id, c.number, c.starts_at, c.ends_at, c.completed_at
+  FROM cycles c
+  WHERE c.org_id = $1 AND c.id = $2
+    AND ($3::bool OR c.team_id = ANY($4::uuid[]))
+), snap AS (
+  SELECT f.completed_points, f.completed_count
+  FROM cycles h JOIN c ON h.org_id = c.org_id AND h.team_id = c.team_id
+  CROSS JOIN LATERAL (
+    SELECT s.completed_points, s.completed_count, s.scope_count
+    FROM cycle_snapshots s
+    WHERE s.org_id = h.org_id AND s.cycle_id = h.id
+    ORDER BY s.snapshot_date DESC
+    LIMIT 1
+  ) f
+  WHERE h.completed_at IS NOT NULL AND h.archived_at IS NULL AND h.number < c.number
+    AND f.scope_count > 0
+  ORDER BY h.number DESC
+  LIMIT $5::int
+)
+SELECT c.starts_at, c.ends_at, c.completed_at,
+  (SELECT count(*) FROM issues i JOIN workflow_states ws ON ws.org_id = i.org_id AND ws.id = i.state_id
+    WHERE i.org_id = c.org_id AND i.cycle_id = c.id AND i.archived_at IS NULL
+      AND ws.type NOT IN ('canceled', 'triage'))::bigint AS planned_count,
+  (SELECT COALESCE(sum(i.estimate), 0) FROM issues i JOIN workflow_states ws ON ws.org_id = i.org_id AND ws.id = i.state_id
+    WHERE i.org_id = c.org_id AND i.cycle_id = c.id AND i.archived_at IS NULL
+      AND ws.type NOT IN ('canceled', 'triage'))::bigint AS planned_points,
+  (SELECT count(*) FROM snap)::bigint AS history_cycles,
+  (SELECT COALESCE(sum(completed_count), 0) FROM snap)::bigint AS history_count,
+  (SELECT COALESCE(sum(completed_points), 0) FROM snap)::bigint AS history_points
+FROM c
+`
+
+type GetCycleCapacityParams struct {
+	OrgID    uuid.UUID
+	ID       uuid.UUID
+	AllTeams bool
+	TeamIds  []uuid.UUID
+	HistoryN int32
+}
+
+type GetCycleCapacityRow struct {
+	StartsAt      time.Time
+	EndsAt        time.Time
+	CompletedAt   *time.Time
+	PlannedCount  int64
+	PlannedPoints int64
+	HistoryCycles int64
+	HistoryCount  int64
+	HistoryPoints int64
+}
+
+// scope: team
+// Team scoped (T20 #14); the capacity of one cycle (decisions-T78). One row:
+// the cycle's window, its planned load (issues in it that are not archived,
+// canceled or triage), and the velocity history: the final snapshot of each
+// of the last history_n completed, not archived cycles of the same team
+// before it that held work. The cycle job writes an all-zero final snapshot
+// for an empty cycle (the aggregate in UpsertCycleSnapshot has no GROUP BY),
+// so a final snapshot with scope_count = 0 is skipped: an empty or holiday
+// cycle is no velocity sample. The LIMIT comes AFTER that filter, so the
+// sample still reaches back to history_n cycles that held work.
+func (q *Queries) GetCycleCapacity(ctx context.Context, arg GetCycleCapacityParams) (GetCycleCapacityRow, error) {
+	row := q.db.QueryRow(ctx, getCycleCapacity,
+		arg.OrgID,
+		arg.ID,
+		arg.AllTeams,
+		arg.TeamIds,
+		arg.HistoryN,
+	)
+	var i GetCycleCapacityRow
+	err := row.Scan(
+		&i.StartsAt,
+		&i.EndsAt,
+		&i.CompletedAt,
+		&i.PlannedCount,
+		&i.PlannedPoints,
+		&i.HistoryCycles,
+		&i.HistoryCount,
+		&i.HistoryPoints,
 	)
 	return i, err
 }
@@ -437,13 +756,21 @@ func (q *Queries) GetCycleTeamID(ctx context.Context, arg GetCycleTeamIDParams) 
 }
 
 const getDocument = `-- name: GetDocument :one
-SELECT d.id, d.org_id, d.project_id, d.title, d.content, d.slug, d.creator_id, d.version, d.created_at, d.updated_at, d.archived_at FROM documents d
+SELECT d.id, d.org_id, d.project_id, d.title, d.content, d.slug, d.creator_id, d.version, d.created_at, d.updated_at, d.archived_at, d.team_id, d.issue_id, d.cycle_id, d.initiative_id FROM documents d
 LEFT JOIN projects p ON p.org_id = d.org_id AND p.id = d.project_id
+LEFT JOIN issues di ON di.org_id = d.org_id AND di.id = d.issue_id
+LEFT JOIN cycles dc ON dc.org_id = d.org_id AND dc.id = d.cycle_id
+LEFT JOIN initiatives dini ON dini.org_id = d.org_id AND dini.id = d.initiative_id
 WHERE d.org_id = $1 AND d.id = $2
-  AND (d.project_id IS NULL OR ($3::bool
-    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
-    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
-               AND pst.team_id = ANY($4::uuid[]))))
+  AND ((d.project_id IS NULL AND d.team_id IS NULL AND d.issue_id IS NULL AND d.cycle_id IS NULL AND d.initiative_id IS NULL)
+    OR (d.project_id IS NOT NULL AND ($3::bool
+      OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
+      OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
+                 AND pst.team_id = ANY($4::uuid[]))))
+    OR (d.team_id IS NOT NULL AND ($3::bool OR d.team_id = ANY($4::uuid[])))
+    OR (d.issue_id IS NOT NULL AND ($3::bool OR di.team_id = ANY($4::uuid[])))
+    OR (d.cycle_id IS NOT NULL AND ($3::bool OR dc.team_id = ANY($4::uuid[])))
+    OR (d.initiative_id IS NOT NULL AND (dini.team_id IS NULL OR $3::bool OR dini.team_id = ANY($4::uuid[]))))
 `
 
 type GetDocumentParams struct {
@@ -454,7 +781,8 @@ type GetDocumentParams struct {
 }
 
 // scope: project
-// Project scoped: a document with no project is org-level (T20 #7, #38).
+// Project scoped: a document with no parent is org-level (T20 #7, #38); a team,
+// issue or cycle parent resolves to one team (T100 #5).
 func (q *Queries) GetDocument(ctx context.Context, arg GetDocumentParams) (Document, error) {
 	row := q.db.QueryRow(ctx, getDocument,
 		arg.OrgID,
@@ -475,18 +803,30 @@ func (q *Queries) GetDocument(ctx context.Context, arg GetDocumentParams) (Docum
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.TeamID,
+		&i.IssueID,
+		&i.CycleID,
+		&i.InitiativeID,
 	)
 	return i, err
 }
 
 const getDocumentBySlug = `-- name: GetDocumentBySlug :one
-SELECT d.id, d.org_id, d.project_id, d.title, d.content, d.slug, d.creator_id, d.version, d.created_at, d.updated_at, d.archived_at FROM documents d
+SELECT d.id, d.org_id, d.project_id, d.title, d.content, d.slug, d.creator_id, d.version, d.created_at, d.updated_at, d.archived_at, d.team_id, d.issue_id, d.cycle_id, d.initiative_id FROM documents d
 LEFT JOIN projects p ON p.org_id = d.org_id AND p.id = d.project_id
+LEFT JOIN issues di ON di.org_id = d.org_id AND di.id = d.issue_id
+LEFT JOIN cycles dc ON dc.org_id = d.org_id AND dc.id = d.cycle_id
+LEFT JOIN initiatives dini ON dini.org_id = d.org_id AND dini.id = d.initiative_id
 WHERE d.org_id = $1 AND d.slug = $2
-  AND (d.project_id IS NULL OR ($3::bool
-    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
-    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
-               AND pst.team_id = ANY($4::uuid[]))))
+  AND ((d.project_id IS NULL AND d.team_id IS NULL AND d.issue_id IS NULL AND d.cycle_id IS NULL AND d.initiative_id IS NULL)
+    OR (d.project_id IS NOT NULL AND ($3::bool
+      OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
+      OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
+                 AND pst.team_id = ANY($4::uuid[]))))
+    OR (d.team_id IS NOT NULL AND ($3::bool OR d.team_id = ANY($4::uuid[])))
+    OR (d.issue_id IS NOT NULL AND ($3::bool OR di.team_id = ANY($4::uuid[])))
+    OR (d.cycle_id IS NOT NULL AND ($3::bool OR dc.team_id = ANY($4::uuid[])))
+    OR (d.initiative_id IS NOT NULL AND (dini.team_id IS NULL OR $3::bool OR dini.team_id = ANY($4::uuid[]))))
 `
 
 type GetDocumentBySlugParams struct {
@@ -517,6 +857,10 @@ func (q *Queries) GetDocumentBySlug(ctx context.Context, arg GetDocumentBySlugPa
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.TeamID,
+		&i.IssueID,
+		&i.CycleID,
+		&i.InitiativeID,
 	)
 	return i, err
 }
@@ -636,7 +980,7 @@ func (q *Queries) GetOrgTimeZone(ctx context.Context, id uuid.UUID) (string, err
 }
 
 const getProject = `-- name: GetProject :one
-SELECT p.id, p.org_id, p.name, p.description, p.content, p.state, p.lead_id, p.start_date, p.target_date, p.version, p.created_at, p.updated_at, p.started_at, p.completed_at, p.canceled_at, p.archived_at, p.avatar_key, p.avatar_content_type, p.avatar_version, p.status_id, p.update_frequency, p.update_weekday, p.update_hour, p.update_last_due_at, p.emoji FROM projects p WHERE p.org_id = $1 AND p.id = $2
+SELECT p.id, p.org_id, p.name, p.description, p.content, p.state, p.lead_id, p.start_date, p.target_date, p.version, p.created_at, p.updated_at, p.started_at, p.completed_at, p.canceled_at, p.archived_at, p.avatar_key, p.avatar_content_type, p.avatar_version, p.status_id, p.update_frequency, p.update_weekday, p.update_hour, p.update_last_due_at, p.emoji, p.priority FROM projects p WHERE p.org_id = $1 AND p.id = $2
   AND ($3::bool
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
@@ -686,6 +1030,7 @@ func (q *Queries) GetProject(ctx context.Context, arg GetProjectParams) (Project
 		&i.UpdateHour,
 		&i.UpdateLastDueAt,
 		&i.Emoji,
+		&i.Priority,
 	)
 	return i, err
 }
@@ -715,7 +1060,7 @@ func (q *Queries) GetProjectLabel(ctx context.Context, arg GetProjectLabelParams
 }
 
 const getProjectSystem = `-- name: GetProjectSystem :one
-SELECT id, org_id, name, description, content, state, lead_id, start_date, target_date, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, avatar_key, avatar_content_type, avatar_version, status_id, update_frequency, update_weekday, update_hour, update_last_due_at, emoji FROM projects WHERE org_id = $1 AND id = $2
+SELECT id, org_id, name, description, content, state, lead_id, start_date, target_date, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, avatar_key, avatar_content_type, avatar_version, status_id, update_frequency, update_weekday, update_hour, update_last_due_at, emoji, priority FROM projects WHERE org_id = $1 AND id = $2
 `
 
 type GetProjectSystemParams struct {
@@ -754,12 +1099,13 @@ func (q *Queries) GetProjectSystem(ctx context.Context, arg GetProjectSystemPara
 		&i.UpdateHour,
 		&i.UpdateLastDueAt,
 		&i.Emoji,
+		&i.Priority,
 	)
 	return i, err
 }
 
 const getProjectUpdate = `-- name: GetProjectUpdate :one
-SELECT id, org_id, project_id, author_id, health, body, created_at FROM project_updates WHERE org_id = $1 AND project_id = $2 AND id = $3
+SELECT id, org_id, project_id, author_id, health, body, created_at, edited_at, edited_health_changed FROM project_updates WHERE org_id = $1 AND project_id = $2 AND id = $3
 `
 
 type GetProjectUpdateParams struct {
@@ -780,6 +1126,36 @@ func (q *Queries) GetProjectUpdate(ctx context.Context, arg GetProjectUpdatePara
 		&i.Health,
 		&i.Body,
 		&i.CreatedAt,
+		&i.EditedAt,
+		&i.EditedHealthChanged,
+	)
+	return i, err
+}
+
+const getProjectUpdateForUpdate = `-- name: GetProjectUpdateForUpdate :one
+SELECT id, org_id, project_id, author_id, health, body, created_at, edited_at, edited_health_changed FROM project_updates WHERE org_id = $1 AND project_id = $2 AND id = $3 FOR UPDATE
+`
+
+type GetProjectUpdateForUpdateParams struct {
+	OrgID     uuid.UUID
+	ProjectID uuid.UUID
+	ID        uuid.UUID
+}
+
+// scope: resolved
+func (q *Queries) GetProjectUpdateForUpdate(ctx context.Context, arg GetProjectUpdateForUpdateParams) (ProjectUpdate, error) {
+	row := q.db.QueryRow(ctx, getProjectUpdateForUpdate, arg.OrgID, arg.ProjectID, arg.ID)
+	var i ProjectUpdate
+	err := row.Scan(
+		&i.ID,
+		&i.OrgID,
+		&i.ProjectID,
+		&i.AuthorID,
+		&i.Health,
+		&i.Body,
+		&i.CreatedAt,
+		&i.EditedAt,
+		&i.EditedHealthChanged,
 	)
 	return i, err
 }
@@ -858,18 +1234,22 @@ func (q *Queries) InsertCycle(ctx context.Context, arg InsertCycleParams) (Cycle
 
 const insertDocument = `-- name: InsertDocument :one
 
-INSERT INTO documents (org_id, project_id, title, content, slug, creator_id)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, org_id, project_id, title, content, slug, creator_id, version, created_at, updated_at, archived_at
+INSERT INTO documents (org_id, project_id, team_id, issue_id, cycle_id, initiative_id, title, content, slug, creator_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, org_id, project_id, title, content, slug, creator_id, version, created_at, updated_at, archived_at, team_id, issue_id, cycle_id, initiative_id
 `
 
 type InsertDocumentParams struct {
-	OrgID     uuid.UUID
-	ProjectID *uuid.UUID
-	Title     string
-	Content   string
-	Slug      string
-	CreatorID *uuid.UUID
+	OrgID        uuid.UUID
+	ProjectID    *uuid.UUID
+	TeamID       *uuid.UUID
+	IssueID      *uuid.UUID
+	CycleID      *uuid.UUID
+	InitiativeID *uuid.UUID
+	Title        string
+	Content      string
+	Slug         string
+	CreatorID    *uuid.UUID
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +1260,10 @@ func (q *Queries) InsertDocument(ctx context.Context, arg InsertDocumentParams) 
 	row := q.db.QueryRow(ctx, insertDocument,
 		arg.OrgID,
 		arg.ProjectID,
+		arg.TeamID,
+		arg.IssueID,
+		arg.CycleID,
+		arg.InitiativeID,
 		arg.Title,
 		arg.Content,
 		arg.Slug,
@@ -898,6 +1282,10 @@ func (q *Queries) InsertDocument(ctx context.Context, arg InsertDocumentParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.TeamID,
+		&i.IssueID,
+		&i.CycleID,
+		&i.InitiativeID,
 	)
 	return i, err
 }
@@ -990,9 +1378,9 @@ const insertProject = `-- name: InsertProject :one
 
 
 INSERT INTO projects (org_id, name, description, content, state, status_id, lead_id, start_date, target_date,
-                      started_at, completed_at, canceled_at, emoji)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-RETURNING id, org_id, name, description, content, state, lead_id, start_date, target_date, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, avatar_key, avatar_content_type, avatar_version, status_id, update_frequency, update_weekday, update_hour, update_last_due_at, emoji
+                      started_at, completed_at, canceled_at, emoji, priority)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING id, org_id, name, description, content, state, lead_id, start_date, target_date, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, avatar_key, avatar_content_type, avatar_version, status_id, update_frequency, update_weekday, update_hour, update_last_due_at, emoji, priority
 `
 
 type InsertProjectParams struct {
@@ -1009,6 +1397,7 @@ type InsertProjectParams struct {
 	CompletedAt *time.Time
 	CanceledAt  *time.Time
 	Emoji       *string
+	Priority    *int16
 }
 
 // T3: projects, milestones, documents, cycles and snapshots.
@@ -1033,6 +1422,7 @@ func (q *Queries) InsertProject(ctx context.Context, arg InsertProjectParams) (P
 		arg.CompletedAt,
 		arg.CanceledAt,
 		arg.Emoji,
+		arg.Priority,
 	)
 	var i Project
 	err := row.Scan(
@@ -1061,6 +1451,7 @@ func (q *Queries) InsertProject(ctx context.Context, arg InsertProjectParams) (P
 		&i.UpdateHour,
 		&i.UpdateLastDueAt,
 		&i.Emoji,
+		&i.Priority,
 	)
 	return i, err
 }
@@ -1135,7 +1526,7 @@ const insertProjectUpdate = `-- name: InsertProjectUpdate :one
 
 INSERT INTO project_updates (org_id, project_id, author_id, health, body)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id, org_id, project_id, author_id, health, body, created_at
+RETURNING id, org_id, project_id, author_id, health, body, created_at, edited_at, edited_health_changed
 `
 
 type InsertProjectUpdateParams struct {
@@ -1167,6 +1558,8 @@ func (q *Queries) InsertProjectUpdate(ctx context.Context, arg InsertProjectUpda
 		&i.Health,
 		&i.Body,
 		&i.CreatedAt,
+		&i.EditedAt,
+		&i.EditedHealthChanged,
 	)
 	return i, err
 }
@@ -1199,6 +1592,91 @@ func (q *Queries) LastCycle(ctx context.Context, arg LastCycleParams) (Cycle, er
 		&i.ArchivedAt,
 	)
 	return i, err
+}
+
+const lateCompletionStateType = `-- name: LateCompletionStateType :one
+SELECT COALESCE(
+    (SELECT s.type FROM issue_state_changes c JOIN workflow_states s ON s.org_id = c.org_id AND s.id = c.to_state_id
+     WHERE c.org_id = $1 AND c.issue_id = $2 AND c.created_at <= $3::timestamptz
+     ORDER BY c.created_at DESC, c.id DESC LIMIT 1),
+    (SELECT s.type FROM issue_state_changes c JOIN workflow_states s ON s.org_id = c.org_id AND s.id = c.from_state_id
+     WHERE c.org_id = $1 AND c.issue_id = $2 AND c.created_at > $3::timestamptz
+     ORDER BY c.created_at, c.id LIMIT 1),
+    '')::text AS state_type
+`
+
+type LateCompletionStateTypeParams struct {
+	OrgID    uuid.UUID
+	IssueID  uuid.UUID
+	ClosedAt time.Time
+}
+
+// scope: system
+// The state type an issue was in when a cycle closed (LAUN-363, decisions-T132
+// #2): the target of its newest state change at or before the close; else the
+// source of its first change after it; else empty (unknown).
+func (q *Queries) LateCompletionStateType(ctx context.Context, arg LateCompletionStateTypeParams) (string, error) {
+	row := q.db.QueryRow(ctx, lateCompletionStateType, arg.OrgID, arg.IssueID, arg.ClosedAt)
+	var state_type string
+	err := row.Scan(&state_type)
+	return state_type, err
+}
+
+const latestCycleSnapshotDate = `-- name: LatestCycleSnapshotDate :one
+SELECT max(snapshot_date)::date AS snapshot_date FROM cycle_snapshots
+WHERE org_id = $1 AND cycle_id = $2
+HAVING count(*) > 0
+`
+
+type LatestCycleSnapshotDateParams struct {
+	OrgID   uuid.UUID
+	CycleID uuid.UUID
+}
+
+// scope: system
+// The date of a cycle's newest snapshot row: its final row once it is complete.
+func (q *Queries) LatestCycleSnapshotDate(ctx context.Context, arg LatestCycleSnapshotDateParams) (time.Time, error) {
+	row := q.db.QueryRow(ctx, latestCycleSnapshotDate, arg.OrgID, arg.CycleID)
+	var snapshot_date time.Time
+	err := row.Scan(&snapshot_date)
+	return snapshot_date, err
+}
+
+const latestProjectUpdateTimes = `-- name: LatestProjectUpdateTimes :many
+SELECT project_id, max(created_at)::timestamptz AS last_at
+FROM project_updates WHERE org_id = $1 AND project_id = ANY($2::uuid[])
+GROUP BY project_id
+`
+
+type LatestProjectUpdateTimesParams struct {
+	OrgID   uuid.UUID
+	Column2 []uuid.UUID
+}
+
+type LatestProjectUpdateTimesRow struct {
+	ProjectID uuid.UUID
+	LastAt    time.Time
+}
+
+// scope: resolved
+func (q *Queries) LatestProjectUpdateTimes(ctx context.Context, arg LatestProjectUpdateTimesParams) ([]LatestProjectUpdateTimesRow, error) {
+	rows, err := q.db.Query(ctx, latestProjectUpdateTimes, arg.OrgID, arg.Column2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LatestProjectUpdateTimesRow{}
+	for rows.Next() {
+		var i LatestProjectUpdateTimesRow
+		if err := rows.Scan(&i.ProjectID, &i.LastAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const leadIsHuman = `-- name: LeadIsHuman :one
@@ -1452,6 +1930,81 @@ func (q *Queries) ListLabelsForProjects(ctx context.Context, arg ListLabelsForPr
 	return items, nil
 }
 
+const listLateCompletions = `-- name: ListLateCompletions :many
+WITH cand AS MATERIALIZED (
+    SELECT x.id FROM issues x
+    JOIN workflow_states s ON s.org_id = x.org_id AND s.id = x.state_id
+    WHERE x.org_id = $2 AND x.cycle_id = $3::uuid AND x.archived_at IS NULL
+      AND s.type = 'completed'
+      AND x.completed_at > $4
+      AND x.completed_at <= $4::timestamptz + make_interval(hours => $5::int)
+      AND EXISTS (SELECT 1 FROM issue_activity a
+                  WHERE a.org_id = x.org_id AND a.issue_id = x.id AND a.kind = 'cycle' AND a.source = 'system'
+                    AND a."from" ->> 'id' = ($1::uuid)::text
+                    AND a."to" ->> 'id' = ($3::uuid)::text)
+    ORDER BY x.id
+    FOR UPDATE OF x
+)
+UPDATE issues i
+SET cycle_id = $1::uuid, version = i.version + 1, updated_at = now()
+FROM cand
+WHERE i.org_id = $2 AND i.id = cand.id
+RETURNING i.id, i.number, i.version, i.estimate
+`
+
+type ListLateCompletionsParams struct {
+	FromCycleID uuid.UUID
+	OrgID       uuid.UUID
+	ToCycleID   uuid.UUID
+	ClosedAt    *time.Time
+	GraceHours  int32
+}
+
+type ListLateCompletionsRow struct {
+	ID       uuid.UUID
+	Number   int32
+	Version  int32
+	Estimate *int32
+}
+
+// scope: system
+// Issues that were rolled over from one cycle to its successor, are still in
+// the successor, and completed after the old cycle ended but within the
+// team's grace hours (LAUN-363, decisions-T132 #2). The rollover is found in
+// the activity log (a system "cycle" row from the old cycle to the successor),
+// so an issue planned straight into the successor never matches. The rows are
+// locked in id order, the rollover's order.
+func (q *Queries) ListLateCompletions(ctx context.Context, arg ListLateCompletionsParams) ([]ListLateCompletionsRow, error) {
+	rows, err := q.db.Query(ctx, listLateCompletions,
+		arg.FromCycleID,
+		arg.OrgID,
+		arg.ToCycleID,
+		arg.ClosedAt,
+		arg.GraceHours,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLateCompletionsRow{}
+	for rows.Next() {
+		var i ListLateCompletionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Number,
+			&i.Version,
+			&i.Estimate,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listProjectLabelIDs = `-- name: ListProjectLabelIDs :many
 SELECT label_id FROM project_label_assignments WHERE org_id = $1 AND project_id = $2
 `
@@ -1571,6 +2124,55 @@ func (q *Queries) ListProjectTeamRows(ctx context.Context, arg ListProjectTeamRo
 			return nil, err
 		}
 		items = append(items, team_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecentlyCompletedCycles = `-- name: ListRecentlyCompletedCycles :many
+SELECT id, org_id, team_id, number, name, description, starts_at, ends_at, completed_at, created_at, updated_at, archived_at FROM cycles
+WHERE org_id = $1 AND team_id = $2 AND completed_at IS NOT NULL
+  AND ends_at > $3::timestamptz
+ORDER BY starts_at, number
+`
+
+type ListRecentlyCompletedCyclesParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+	Since  time.Time
+}
+
+// scope: system
+// Completed cycles of a team that closed within the grace window, with the
+// end of the cycle as the close time the grace counts from.
+func (q *Queries) ListRecentlyCompletedCycles(ctx context.Context, arg ListRecentlyCompletedCyclesParams) ([]Cycle, error) {
+	rows, err := q.db.Query(ctx, listRecentlyCompletedCycles, arg.OrgID, arg.TeamID, arg.Since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Cycle{}
+	for rows.Next() {
+		var i Cycle
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrgID,
+			&i.TeamID,
+			&i.Number,
+			&i.Name,
+			&i.Description,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.CompletedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ArchivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1703,13 +2305,21 @@ func (q *Queries) LockCycle(ctx context.Context, arg LockCycleParams) (Cycle, er
 }
 
 const lockDocument = `-- name: LockDocument :one
-SELECT d.id, d.org_id, d.project_id, d.title, d.content, d.slug, d.creator_id, d.version, d.created_at, d.updated_at, d.archived_at FROM documents d
+SELECT d.id, d.org_id, d.project_id, d.title, d.content, d.slug, d.creator_id, d.version, d.created_at, d.updated_at, d.archived_at, d.team_id, d.issue_id, d.cycle_id, d.initiative_id FROM documents d
 LEFT JOIN projects p ON p.org_id = d.org_id AND p.id = d.project_id
+LEFT JOIN issues di ON di.org_id = d.org_id AND di.id = d.issue_id
+LEFT JOIN cycles dc ON dc.org_id = d.org_id AND dc.id = d.cycle_id
+LEFT JOIN initiatives dini ON dini.org_id = d.org_id AND dini.id = d.initiative_id
 WHERE d.org_id = $1 AND d.id = $2
-  AND (d.project_id IS NULL OR ($3::bool
-    OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
-    OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
-               AND pst.team_id = ANY($4::uuid[]))))
+  AND ((d.project_id IS NULL AND d.team_id IS NULL AND d.issue_id IS NULL AND d.cycle_id IS NULL AND d.initiative_id IS NULL)
+    OR (d.project_id IS NOT NULL AND ($3::bool
+      OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
+      OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
+                 AND pst.team_id = ANY($4::uuid[]))))
+    OR (d.team_id IS NOT NULL AND ($3::bool OR d.team_id = ANY($4::uuid[])))
+    OR (d.issue_id IS NOT NULL AND ($3::bool OR di.team_id = ANY($4::uuid[])))
+    OR (d.cycle_id IS NOT NULL AND ($3::bool OR dc.team_id = ANY($4::uuid[])))
+    OR (d.initiative_id IS NOT NULL AND (dini.team_id IS NULL OR $3::bool OR dini.team_id = ANY($4::uuid[]))))
 FOR UPDATE OF d
 `
 
@@ -1741,6 +2351,10 @@ func (q *Queries) LockDocument(ctx context.Context, arg LockDocumentParams) (Doc
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.TeamID,
+		&i.IssueID,
+		&i.CycleID,
+		&i.InitiativeID,
 	)
 	return i, err
 }
@@ -1789,7 +2403,7 @@ func (q *Queries) LockMilestone(ctx context.Context, arg LockMilestoneParams) (M
 }
 
 const lockProject = `-- name: LockProject :one
-SELECT p.id, p.org_id, p.name, p.description, p.content, p.state, p.lead_id, p.start_date, p.target_date, p.version, p.created_at, p.updated_at, p.started_at, p.completed_at, p.canceled_at, p.archived_at, p.avatar_key, p.avatar_content_type, p.avatar_version, p.status_id, p.update_frequency, p.update_weekday, p.update_hour, p.update_last_due_at, p.emoji FROM projects p WHERE p.org_id = $1 AND p.id = $2
+SELECT p.id, p.org_id, p.name, p.description, p.content, p.state, p.lead_id, p.start_date, p.target_date, p.version, p.created_at, p.updated_at, p.started_at, p.completed_at, p.canceled_at, p.archived_at, p.avatar_key, p.avatar_content_type, p.avatar_version, p.status_id, p.update_frequency, p.update_weekday, p.update_hour, p.update_last_due_at, p.emoji, p.priority FROM projects p WHERE p.org_id = $1 AND p.id = $2
   AND ($3::bool
     OR NOT EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id)
     OR EXISTS (SELECT 1 FROM project_teams pst WHERE pst.org_id = p.org_id AND pst.project_id = p.id
@@ -1840,6 +2454,7 @@ func (q *Queries) LockProject(ctx context.Context, arg LockProjectParams) (Proje
 		&i.UpdateHour,
 		&i.UpdateLastDueAt,
 		&i.Emoji,
+		&i.Priority,
 	)
 	return i, err
 }
@@ -1980,6 +2595,88 @@ func (q *Queries) LockScheduledProject(ctx context.Context, arg LockScheduledPro
 		&i.TimeZone,
 	)
 	return i, err
+}
+
+const milestoneIssueCounts = `-- name: MilestoneIssueCounts :many
+SELECT i.milestone_id,
+       count(*)::int AS total,
+       (count(*) FILTER (WHERE s.type = 'completed'))::int AS done,
+       (count(*) FILTER (WHERE s.type = 'started'))::int AS started,
+       (count(*) FILTER (WHERE s.type = 'canceled'))::int AS canceled
+FROM issues i
+JOIN workflow_states s ON s.org_id = i.org_id AND s.id = i.state_id
+WHERE i.org_id = $1 AND i.archived_at IS NULL AND i.milestone_id = ANY($2::uuid[])
+  AND ($3::bool OR i.team_id = ANY($4::uuid[]))
+GROUP BY i.milestone_id
+`
+
+type MilestoneIssueCountsParams struct {
+	OrgID        uuid.UUID
+	MilestoneIds []uuid.UUID
+	AllTeams     bool
+	TeamIds      []uuid.UUID
+}
+
+type MilestoneIssueCountsRow struct {
+	MilestoneID *uuid.UUID
+	Total       int32
+	Done        int32
+	Started     int32
+	Canceled    int32
+}
+
+// scope: team
+// Issue counts per milestone by state type (LAUN-279), as ProjectIssueCounts: archived
+// issues are out, sub-issues count, only issues of teams the caller sees count (T20 #37).
+func (q *Queries) MilestoneIssueCounts(ctx context.Context, arg MilestoneIssueCountsParams) ([]MilestoneIssueCountsRow, error) {
+	rows, err := q.db.Query(ctx, milestoneIssueCounts,
+		arg.OrgID,
+		arg.MilestoneIds,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MilestoneIssueCountsRow{}
+	for rows.Next() {
+		var i MilestoneIssueCountsRow
+		if err := rows.Scan(
+			&i.MilestoneID,
+			&i.Total,
+			&i.Done,
+			&i.Started,
+			&i.Canceled,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const moveMilestoneIssuesToProject = `-- name: MoveMilestoneIssuesToProject :exec
+UPDATE issues SET project_id = $3, milestone_id = NULL, version = version + 1, updated_at = now()
+WHERE org_id = $1 AND milestone_id = $2
+`
+
+type MoveMilestoneIssuesToProjectParams struct {
+	OrgID       uuid.UUID
+	MilestoneID *uuid.UUID
+	ProjectID   *uuid.UUID
+}
+
+// scope: resolved
+// Convert (LAUN-279): every issue of the milestone, archived and hidden-team ones too (the
+// caller sees the milestone, so it sees the project), moves to the new project and
+// loses the milestone. The milestone is resolved and locked first.
+func (q *Queries) MoveMilestoneIssuesToProject(ctx context.Context, arg MoveMilestoneIssuesToProjectParams) error {
+	_, err := q.db.Exec(ctx, moveMilestoneIssuesToProject, arg.OrgID, arg.MilestoneID, arg.ProjectID)
+	return err
 }
 
 const nextCycleAfter = `-- name: NextCycleAfter :one
@@ -2243,7 +2940,7 @@ func (q *Queries) SetProjectUpdateSchedule(ctx context.Context, arg SetProjectUp
 const touchProject = `-- name: TouchProject :one
 UPDATE projects SET version = version + 1, updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, name, description, content, state, lead_id, start_date, target_date, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, avatar_key, avatar_content_type, avatar_version, status_id, update_frequency, update_weekday, update_hour, update_last_due_at, emoji
+RETURNING id, org_id, name, description, content, state, lead_id, start_date, target_date, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, avatar_key, avatar_content_type, avatar_version, status_id, update_frequency, update_weekday, update_hour, update_last_due_at, emoji, priority
 `
 
 type TouchProjectParams struct {
@@ -2282,6 +2979,7 @@ func (q *Queries) TouchProject(ctx context.Context, arg TouchProjectParams) (Pro
 		&i.UpdateHour,
 		&i.UpdateLastDueAt,
 		&i.Emoji,
+		&i.Priority,
 	)
 	return i, err
 }
@@ -2327,17 +3025,21 @@ func (q *Queries) UpdateCycleText(ctx context.Context, arg UpdateCycleTextParams
 
 const updateDocument = `-- name: UpdateDocument :one
 UPDATE documents
-SET title = $3, content = $4, project_id = $5, version = version + 1, updated_at = now()
+SET title = $3, content = $4, project_id = $5, team_id = $6, issue_id = $7, cycle_id = $8, initiative_id = $9, version = version + 1, updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, project_id, title, content, slug, creator_id, version, created_at, updated_at, archived_at
+RETURNING id, org_id, project_id, title, content, slug, creator_id, version, created_at, updated_at, archived_at, team_id, issue_id, cycle_id, initiative_id
 `
 
 type UpdateDocumentParams struct {
-	OrgID     uuid.UUID
-	ID        uuid.UUID
-	Title     string
-	Content   string
-	ProjectID *uuid.UUID
+	OrgID        uuid.UUID
+	ID           uuid.UUID
+	Title        string
+	Content      string
+	ProjectID    *uuid.UUID
+	TeamID       *uuid.UUID
+	IssueID      *uuid.UUID
+	CycleID      *uuid.UUID
+	InitiativeID *uuid.UUID
 }
 
 // scope: resolved
@@ -2348,6 +3050,10 @@ func (q *Queries) UpdateDocument(ctx context.Context, arg UpdateDocumentParams) 
 		arg.Title,
 		arg.Content,
 		arg.ProjectID,
+		arg.TeamID,
+		arg.IssueID,
+		arg.CycleID,
+		arg.InitiativeID,
 	)
 	var i Document
 	err := row.Scan(
@@ -2362,6 +3068,10 @@ func (q *Queries) UpdateDocument(ctx context.Context, arg UpdateDocumentParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ArchivedAt,
+		&i.TeamID,
+		&i.IssueID,
+		&i.CycleID,
+		&i.InitiativeID,
 	)
 	return i, err
 }
@@ -2411,10 +3121,10 @@ func (q *Queries) UpdateMilestone(ctx context.Context, arg UpdateMilestoneParams
 const updateProject = `-- name: UpdateProject :one
 UPDATE projects
 SET name = $3, description = $4, content = $5, state = $6, status_id = $13, lead_id = $7, start_date = $8,
-    target_date = $9, started_at = $10, completed_at = $11, canceled_at = $12, emoji = $14,
+    target_date = $9, started_at = $10, completed_at = $11, canceled_at = $12, emoji = $14, priority = $15,
     version = version + 1, updated_at = now()
 WHERE org_id = $1 AND id = $2
-RETURNING id, org_id, name, description, content, state, lead_id, start_date, target_date, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, avatar_key, avatar_content_type, avatar_version, status_id, update_frequency, update_weekday, update_hour, update_last_due_at, emoji
+RETURNING id, org_id, name, description, content, state, lead_id, start_date, target_date, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, avatar_key, avatar_content_type, avatar_version, status_id, update_frequency, update_weekday, update_hour, update_last_due_at, emoji, priority
 `
 
 type UpdateProjectParams struct {
@@ -2432,6 +3142,7 @@ type UpdateProjectParams struct {
 	CanceledAt  *time.Time
 	StatusID    uuid.UUID
 	Emoji       *string
+	Priority    *int16
 }
 
 // scope: resolved
@@ -2451,6 +3162,7 @@ func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (P
 		arg.CanceledAt,
 		arg.StatusID,
 		arg.Emoji,
+		arg.Priority,
 	)
 	var i Project
 	err := row.Scan(
@@ -2479,6 +3191,7 @@ func (q *Queries) UpdateProject(ctx context.Context, arg UpdateProjectParams) (P
 		&i.UpdateHour,
 		&i.UpdateLastDueAt,
 		&i.Emoji,
+		&i.Priority,
 	)
 	return i, err
 }
@@ -2519,6 +3232,11 @@ func (q *Queries) UpdateProjectLabel(ctx context.Context, arg UpdateProjectLabel
 }
 
 const upsertCycleSnapshot = `-- name: UpsertCycleSnapshot :one
+WITH d AS (
+    SELECT t.default_estimate AS v FROM cycles c
+    JOIN teams t ON t.org_id = c.org_id AND t.id = c.team_id
+    WHERE c.org_id = $1::uuid AND c.id = $2::uuid
+)
 INSERT INTO cycle_snapshots (org_id, cycle_id, snapshot_date,
     scope_count, triage_count, backlog_count, unstarted_count, started_count, completed_count, canceled_count,
     scope_points, started_points, completed_points)
@@ -2530,11 +3248,12 @@ SELECT $1::uuid, $2::uuid, $3::date,
     count(*) FILTER (WHERE s.type = 'started')::integer,
     count(*) FILTER (WHERE s.type = 'completed')::integer,
     count(*) FILTER (WHERE s.type = 'canceled')::integer,
-    COALESCE(sum(i.estimate) FILTER (WHERE s.type NOT IN ('canceled', 'triage')), 0)::bigint,
-    COALESCE(sum(i.estimate) FILTER (WHERE s.type = 'started'), 0)::bigint,
-    COALESCE(sum(i.estimate) FILTER (WHERE s.type = 'completed'), 0)::bigint
+    COALESCE(sum(COALESCE(i.estimate, d.v)) FILTER (WHERE s.type NOT IN ('canceled', 'triage')), 0)::bigint,
+    COALESCE(sum(COALESCE(i.estimate, d.v)) FILTER (WHERE s.type = 'started'), 0)::bigint,
+    COALESCE(sum(COALESCE(i.estimate, d.v)) FILTER (WHERE s.type = 'completed'), 0)::bigint
 FROM issues i
 JOIN workflow_states s ON s.org_id = i.org_id AND s.id = i.state_id
+CROSS JOIN d
 WHERE i.org_id = $1::uuid AND i.cycle_id = $2::uuid AND i.archived_at IS NULL
 HAVING EXISTS (SELECT 1 FROM cycles c WHERE c.org_id = $1::uuid AND c.id = $2::uuid
                AND c.completed_at IS NULL)
@@ -2566,6 +3285,8 @@ type UpsertCycleSnapshotParams struct {
 // One row per cycle per day. The counts are of the issues IN the cycle at
 // the moment this runs (archived issues excluded); scope is every such issue
 // whose state is not canceled or triage (decisions-T3, decisions-T19-triage).
+// Points use the team's default estimate for an unestimated issue when the
+// team has one (LAUN-363, decisions-T132 #1).
 // Never for a completed cycle: after its rollover the counts would be of
 // what is left, not of the cycle as it ended. No row then (pgx.ErrNoRows).
 // A refresh that changes nothing writes nothing (no row, no WAL): a read

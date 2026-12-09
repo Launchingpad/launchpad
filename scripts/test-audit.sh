@@ -307,6 +307,13 @@ echo "ok: identity: GIT_DIR in the environment is ignored"
 
 # The user-info case of the chat URL tests is not an address; others are.
 expect_clean "user:pw@ in a fake Slack URL" a/x_test.go "u := \"https://user:pw@hooks.""slack.com/services/T0001/B0001/abc\""
+# The two parser-test userinfo fixtures read as addresses: allowed in their one file and value only.
+expect_clean "teams userinfo fixture in its test" server/internal/notify/chat_teams_unit_test.go "u := \"https://u:p""@prod-1.westus.logic.azure.com/workflows/a/b\""
+expect_hit "teams userinfo fixture in another file" server/internal/notify/other_test.go "u := \"https://u:p""@prod-1.westus.logic.azure.com/workflows/a/b\""
+expect_hit "another userinfo in the teams test" server/internal/notify/chat_teams_unit_test.go "u := \"https://u:q""@prod-1.westus.logic.azure.com/workflows/a/b\""
+expect_clean "bitbucket userinfo fixture in its test" server/internal/scm/webhost_test.go "u := \"https://u:p""@bitbucket.org/o/r\""
+expect_hit "bitbucket userinfo fixture in another file" server/internal/scm/other_test.go "u := \"https://u:p""@bitbucket.org/o/r\""
+expect_hit "another userinfo in the bitbucket test" server/internal/scm/webhost_test.go "u := \"https://u:q""@bitbucket.org/o/r\""
 expect_hit "another address at hooks.slack.com" a/n.txt "mail ops""@hooks.slack.com"
 
 # Names that must not ship, at any depth and in any letter case.
@@ -415,6 +422,10 @@ if command -v docker >/dev/null 2>&1; then
 	gl_case "the fake relay secret in its test" server/internal/api/push_integration_test.go "$relay" clean
 	gl_case "the fake relay secret in another file" server/internal/other/push_integration_test.go "$relay" hit
 	gl_case "another value in the push test" server/internal/api/push_integration_test.go "Zq8vR2mX""k7PwL4tN9sYb3" hit
+	key="launchpad.initiatives.""collapsed.v1"
+	gl_case "the initiatives storage key in its file" web/src/features/initiatives/initiativeText.ts "$key" clean
+	gl_case "the initiatives storage key in another file" web/src/features/other/initiativeText.ts "$key" hit
+	gl_case "another value in the initiatives file" web/src/features/initiatives/initiativeText.ts "launchpad.initiatives.""expanded.v2" hit
 else
 	echo "test-audit: SKIP: the gitleaks cases need docker" >&2
 fi

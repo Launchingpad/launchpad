@@ -22,6 +22,8 @@ cp "$here/scripts/export-public.sh" "$here/scripts/audit-public.sh" "$here/scrip
 printf 'hello\n' >"$src/README.md"
 printf 'private\n' >"$src/CLAUDE.local.md"
 printf 'ci\n' >"$src/.gitlab-ci.yml"
+mkdir -p "$src/.circleci"
+printf 'ci\n' >"$src/.circleci/config.yml"
 git -C "$src" init -q
 git -C "$src" config user.name Tester
 git -C "$src" config user.email tester@example.com
@@ -36,7 +38,7 @@ echo "-- default run under /bin/bash"
 [[ "$(git -C "$work/out" rev-parse --abbrev-ref HEAD)" == master ]] || fail "branch is not master"
 [[ "$(git -C "$work/out" rev-list --count HEAD)" == 1 ]] || fail "not exactly one commit"
 [[ -z "$(git -C "$work/out" remote)" ]] || fail "a remote was added"
-[[ ! -e "$work/out/CLAUDE.local.md" && ! -e "$work/out/.gitlab-ci.yml" ]] || fail "an ignored path shipped"
+[[ ! -e "$work/out/CLAUDE.local.md" && ! -e "$work/out/.gitlab-ci.yml" && ! -e "$work/out/.circleci" ]] || fail "an ignored path shipped"
 grep -q 'docs/releasing.md, "Later releases"' "$work/out.log" || fail "the hint does not point to the pull request flow"
 if grep -q 'git push\|remote add' "$work/out.log"; then fail "the hint prints a push or remote command"; fi
 [[ "$(git -C "$work/out" log -1 --format='%an <%ae> %cn <%ce>')" == "Tester <tester@example.com> Tester <tester@example.com>" ]] || fail "the default identity is not the git config"

@@ -93,7 +93,12 @@ type Event struct {
 	// webhook change event leaves it false, so its Review (always none) never
 	// wipes a review a review event set.
 	ReviewRead bool
-	Checks     ChecksState
+	// Reviewers are the logins the host asks for a review (LAUN-309). They are
+	// stored only when ReviewersRead is true: the payload or API answer held
+	// the whole list, so an event without the field never wipes the stored one.
+	Reviewers     []string
+	ReviewersRead bool
+	Checks        ChecksState
 	// CheckName names the check a KindChecks event is about (a GitHub app slug
 	// or status context, a GitLab pipeline name, decisions-T17 #19). Host text.
 	CheckName string

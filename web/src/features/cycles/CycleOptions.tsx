@@ -4,6 +4,9 @@ import { useOrgSlug } from '../../api/org';
 import type { Cycle } from '../../api/types';
 import { uuid } from '../../lib/uuid';
 import { useIsOrgAdmin } from '../settings/access';
+import { DateField } from '../../ui/DatePicker';
+import { cycleMarks } from '../../lib/dates';
+import { useCycles } from '../../api/queries';
 import { Dialog } from '../../ui/Dialog';
 import { IconMore } from '../../ui/Icons';
 import { Menu, type MenuItem } from '../../ui/Menu';
@@ -86,7 +89,9 @@ export function CycleOptions({
         items={items}
       />
       {open === 'edit' && <EditDialog cycle={cycle} onClose={close} />}
-      {open === 'dates' && <DatesDialog cycle={cycle} zone={zone} now={now} onClose={close} />}
+      {open === 'dates' && (
+        <DatesDialog cycle={cycle} teamKey={teamKey} zone={zone} now={now} onClose={close} />
+      )}
       {open === 'complete' && (
         <CompleteDialog cycle={cycle} next={next} rollover={rollover} onClose={close} />
       )}
@@ -163,17 +168,27 @@ function EditDialog({ cycle, onClose }: { cycle: Cycle; onClose: () => void }) {
 
 function DatesDialog({
   cycle,
+  teamKey,
   zone,
   now,
   onClose,
 }: {
   cycle: Cycle;
+  teamKey: string;
   zone: string | undefined;
   now: number;
   onClose: () => void;
 }) {
   const update = useUpdateCycle(cycle.id);
   const days = cycleDays(cycle, zone);
+  // The first and last day of the team's cycles are marked on the calendars (decisions-T128 #5).
+  const teamCycles = useCycles(teamKey, true).data;
+  const marks = cycleMarks(
+    (teamCycles ?? [cycle]).flatMap((c) => {
+      const d = cycleDays(c, zone);
+      return d ? [{ name: cycleName(c), first: d.first, last: d.last }] : [];
+    }),
+  );
   const [first, setFirst] = useState(days?.first ?? '');
   const [last, setLast] = useState(days?.last ?? '');
   const [error, setError] = useState<string | null>(null);
@@ -204,23 +219,27 @@ function DatesDialog({
         </p>
         <div className={ui.field}>
           <label htmlFor="cycle-first">First day</label>
-          <input
+          <DateField
             id="cycle-first"
-            type="date"
+            name="First day"
+            popover
+            marks={marks}
             className={ui.input}
             value={first}
             disabled={started}
-            onChange={(e) => setFirst(e.target.value)}
+            onChange={setFirst}
           />
         </div>
         <div className={ui.field}>
           <label htmlFor="cycle-last">Last day</label>
-          <input
+          <DateField
             id="cycle-last"
-            type="date"
+            name="Last day"
+            popover
+            marks={marks}
             className={ui.input}
             value={last}
-            onChange={(e) => setLast(e.target.value)}
+            onChange={setLast}
             data-autofocus
           />
         </div>

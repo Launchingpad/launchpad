@@ -108,6 +108,28 @@ func (q *Queries) CountRecentPushes(ctx context.Context, arg CountRecentPushesPa
 	return count, err
 }
 
+const deferPushOutbox = `-- name: DeferPushOutbox :execrows
+UPDATE push_outbox SET state = 'pending', next_attempt_at = $3
+WHERE org_id = $1 AND id = $2 AND state = 'sending'
+`
+
+type DeferPushOutboxParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+	Until time.Time
+}
+
+// LAUN-295 (T97 #21): quiet hours defer a push to the end of the window. The row
+// stays pending and no attempt is counted.
+// scope: system
+func (q *Queries) DeferPushOutbox(ctx context.Context, arg DeferPushOutboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deferPushOutbox, arg.OrgID, arg.ID, arg.Until)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteMyPushDevice = `-- name: DeleteMyPushDevice :execrows
 DELETE FROM push_devices WHERE org_id = $1 AND user_id = $2 AND id = $3
 `
@@ -628,6 +650,29 @@ WHERE state = 'sending' AND next_attempt_at <= $1
 // scope: system
 func (q *Queries) RecoverStuckPushOutbox(ctx context.Context, cutoff time.Time) (int64, error) {
 	result, err := q.db.Exec(ctx, recoverStuckPushOutbox, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const releaseHeldPushOutbox = `-- name: ReleaseHeldPushOutbox :execrows
+UPDATE push_outbox o SET next_attempt_at = $3
+FROM push_devices d
+WHERE o.org_id = $1 AND d.org_id = o.org_id AND d.id = o.device_id AND d.user_id = $2
+  AND o.state = 'pending' AND o.attempts = 0 AND o.next_attempt_at > $3
+`
+
+type ReleaseHeldPushOutboxParams struct {
+	OrgID  uuid.UUID
+	UserID uuid.UUID
+	Now    time.Time
+}
+
+// scope: own
+// A change of the person's quiet setting: their deferred pushes are due again.
+func (q *Queries) ReleaseHeldPushOutbox(ctx context.Context, arg ReleaseHeldPushOutboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseHeldPushOutbox, arg.OrgID, arg.UserID, arg.Now)
 	if err != nil {
 		return 0, err
 	}

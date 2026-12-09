@@ -105,12 +105,25 @@ func TestBackfillPlace(t *testing.T) {
 		{"project", row(ProjectUpdated, w.projAB, nil), teams(w.teamA, w.teamB)},
 		{"project with no team", row(ProjectCreated, w.projNone, nil), ScopeOrg()},
 		{"deleted project", row(ProjectDeleted, w.goneProj, nil), legacy},
+		{"resource created", row(ProjectResourceCreated, uuid.New(), map[string]any{"projectId": w.projA}), teams(w.teamA)},
+		{"resource reordered", row(ProjectResourceReordered, w.projA, map[string]any{"projectId": w.projA}), teams(w.teamA)},
 		{"update due", row(ProjectUpdateDue, w.projA, map[string]any{"projectId": w.projA}), teams(w.teamA)},
 		{"project update", row(ProjectUpdateCreated, w.update, nil), ScopeOrg()},
+		// LAUN-287: a customer is org-wide; a request is placed from the payload.
+		{"customer", row(CustomerUpdated, uuid.New(), map[string]any{"name": "x"}), ScopeOrg()},
+		{"customer request on an issue", row(CustomerRequestCreated, uuid.New(), map[string]any{"issueId": w.issueA, "projectId": nil}), teams(w.teamA)},
+		{"customer request on a project", row(CustomerRequestUpdated, uuid.New(), map[string]any{"issueId": nil, "projectId": w.projA}), teams(w.teamA)},
+		{"customer request on neither", row(CustomerRequestDeleted, uuid.New(), map[string]any{"issueId": nil, "projectId": nil}), ScopeOrg()},
+		{"customer request: issue gone", row(CustomerRequestCreated, uuid.New(), map[string]any{"issueId": w.goneIssue, "projectId": nil}), legacy},
+		{"customer request: no payload", row(CustomerRequestCreated, uuid.New(), nil), legacy},
 		{"project update gone: payload project", row(ProjectUpdateCreated, uuid.New(), map[string]any{"projectId": w.projA}), teams(w.teamA)},
+		{"project update edited", row(ProjectUpdateEdited, w.update, nil), ScopeOrg()},
+		{"project update deleted: payload project", row(ProjectUpdateDeleted, uuid.New(), map[string]any{"projectId": w.projA}), teams(w.teamA)},
 		{"milestone", row(MilestoneUpdated, w.milestone, nil), teams(w.teamA, w.teamB)},
 		{"milestone gone: payload project", row(MilestoneCreated, uuid.New(), map[string]any{"projectId": w.projA}), teams(w.teamA)},
 		{"milestone gone: project gone", row(MilestoneCreated, uuid.New(), map[string]any{"projectId": w.goneProj}), legacy},
+		{"milestone deleted: payload project", row(MilestoneDeleted, uuid.New(), map[string]any{"projectId": w.projA}), teams(w.teamA)},
+		{"milestone converted: payload project", row(MilestoneConverted, uuid.New(), map[string]any{"projectId": w.projA}), teams(w.teamA)},
 		{"document", row(DocumentUpdated, w.docA, nil), teams(w.teamA)},
 		{"document with no project", row(DocumentCreated, w.docNone, map[string]any{"projectId": w.projA}), ScopeOrg()},
 		{"document gone: payload project", row(DocumentCreated, w.goneDoc, map[string]any{"projectId": w.projAB}), teams(w.teamA, w.teamB)},
@@ -168,12 +181,25 @@ func TestBackfillPlace(t *testing.T) {
 // Every event type has a backfill rule or is named here as never placed.
 func TestBackfillCoversEveryType(t *testing.T) {
 	w := newWorld()
-	neverPlaced := map[string]bool{} // none: every type can be placed in some case
+	// A reaction event (LAUN-260) was always written with a scope: no row of
+	// it is legacy. A down past 0038 and up again would make them legacy,
+	// which stays closed (fail closed, as for any unplaced row).
+	neverPlaced := map[string]bool{ReactionAdded: true, ReactionRemoved: true,
+		ProjectMemberAdded: true, ProjectMemberRemoved: true, // LAUN-357: always written with a scope
+		ViewCreated: true, ViewUpdated: true, ViewDeleted: true,
+		ProjectDependencyCreated: true, ProjectDependencyDeleted: true,
+		IssueMoved:        true,
+		InitiativeCreated: true, InitiativeUpdated: true, InitiativeDeleted: true,
+		InitiativeUpdateCreated: true, InitiativeUpdateEdited: true, InitiativeUpdateDeleted: true, // LAUN-272: always written with a scope
+		DashboardCreated: true, DashboardUpdated: true, DashboardDeleted: true, // LAUN-271: always written with a scope; LAUN-253: always written with the org scope; LAUN-305 dashboards
+		// LAUN-287: placed from the payload's issueId or projectId, which this world's payload lacks.
+		CustomerRequestCreated: true, CustomerRequestUpdated: true, CustomerRequestDeleted: true,
+		ReleaseCreated: true, ReleaseUpdated: true, ReleaseDeleted: true} // LAUN-308: always written with a team scope
 	for typ := range kindScopes {
 		placedSome := false
 		for _, entity := range []uuid.UUID{w.issueA, w.commentIssue, w.attachment, w.relation, w.teamA, w.cycle, w.projA,
 			w.update, w.milestone, w.docA, w.orgLabel, w.product} {
-			p := map[string]any{"teamId": w.teamA, "teamIds": []uuid.UUID{w.teamA}, "team": nil}
+			p := map[string]any{"teamId": w.teamA, "teamIds": []uuid.UUID{w.teamA}, "team": nil, "projectId": w.projA}
 			w.f.resetWants()
 			if _, ok := w.f.place(row(typ, entity, p)); ok {
 				placedSome = true

@@ -1,9 +1,11 @@
 import { useCallback, useMemo, useState } from 'react';
+import { PersonName } from '../../ui/PersonName';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { useOrgSlug } from '../../api/org';
 import { useProject } from '../../api/queries';
 import { ApiError } from '../../api/errors';
 import type { Project } from '../../api/types';
+import { FavoriteStar } from '../favorites/FavoriteStar';
 import { usePageTitle } from '../../lib/documentTitle';
 import { EmptyState, ErrorState, SkeletonRows } from '../../ui/States';
 import { IssueBrowser } from '../issues/IssueBrowser';
@@ -13,14 +15,27 @@ import { useUi } from '../shell/ui-context';
 import { Logo } from '../../ui/Logo';
 import { LabelPill } from '../../ui/LabelPill';
 import { DeleteProjectDialog } from './DeleteProjectDialog';
+import { SaveAsTemplateDialog } from './SaveAsTemplateDialog';
+import { useProjectInitiatives } from '../../api/initiatives';
 import { ProjectFormDialog } from './ProjectFormDialog';
 import { useIsOrgAdmin } from '../settings/access';
+import { ProjectDependencies } from './ProjectDependencies';
+import { ProjectFollowButton } from './ProjectFollowButton';
 import { ProjectEmojiField } from './ProjectEmojiField';
+import { ProjectPriorityField } from './ProjectPriorityField';
 import { ProjectLogoField } from './ProjectLogoField';
 import { ProjectProgress } from './ProjectProgress';
+import { ProjectMembers } from './ProjectMembers';
+import { ProjectGraph } from './ProjectGraph';
+import { ProjectResources } from './ProjectResources';
 import { ProjectUpdates } from './ProjectUpdates';
-import { formatDay, isOverdue, todayString } from './projects';
-import { useMilestones } from './queries';
+import { CustomerRequestsBlock } from '../customers/CustomerRequestsBlock';
+import { DocumentList } from '../documents/DocumentList';
+import docStyles from '../documents/documentsPage.module.css';
+import { RemindMe } from '../reminders/RemindMe';
+import { isOverdue, todayString } from './projects';
+import { useFormatDay } from '../../lib/useFormatDay';
+import { MilestoneList } from './MilestoneList';
 import ui from '../../styles/ui.module.css';
 import issueStyles from '../issues/issues.module.css';
 import { ProjectStatusBadge } from './ProjectStatusIcon';
@@ -44,45 +59,14 @@ export function ProjectPage() {
   return <Body p={q.data} />;
 }
 
-function Milestones({ id }: { id: string }) {
-  const q = useMilestones(id);
-  if (q.isPending) return <SkeletonRows />;
-  if (q.isError)
-    return <ErrorState error={q.error} onRetry={() => void q.refetch()} title="Could not load milestones" />;
-  if (q.data.length === 0) return null;
-  const sorted = [...q.data].sort((a, b) => a.sortOrder - b.sortOrder);
-  return (
-    <section aria-labelledby="milestones-h" className={styles.milestones}>
-      <h2 id="milestones-h" className={styles.h2}>
-        Milestones
-      </h2>
-      <ul className={styles.msList}>
-        {sorted.map((m) => (
-          <li key={m.id} className={styles.ms}>
-            <span className={styles.msName}>{m.name}</span>
-            <span className={styles.dates}>
-              {m.targetDate ? (
-                <>
-                  <span className={styles.srOnly}>Target date </span>
-                  {formatDay(m.targetDate)}
-                </>
-              ) : (
-                <span className={styles.muted}>No target date</span>
-              )}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </section>
-  );
-}
-
 function Body({ p }: { p: Project }) {
+  const fmtDay = useFormatDay();
   const org = useOrgSlug();
   const [sp, setSp] = useSearchParams();
   const { openCreate } = useUi();
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [savingTemplate, setSavingTemplate] = useState(false);
   const isAdmin = useIsOrgAdmin();
   const keys = useMemo(() => p.teams.map((t) => t.key), [p.teams]);
   const archived = p.archivedAt !== null;
@@ -103,6 +87,18 @@ function Body({ p }: { p: Project }) {
   const extra = useMemo(() => ({ project: p.id }), [p.id]);
   const create = () => openCreate({ firstTeams: keys });
   const overdue = isOverdue(p, todayString());
+  // LAUN-381: the Issues and Documents tabs; `?tab=documents` in the address.
+  const tab = sp.get('tab') === 'documents' ? 'documents' : 'issues';
+  const pickTab = (t: 'issues' | 'documents') =>
+    setSp(
+      (prev) => {
+        const n = new URLSearchParams(prev);
+        if (t === 'documents') n.set('tab', 'documents');
+        else n.delete('tab');
+        return n;
+      },
+      { replace: true },
+    );
 
   return (
     <div className={issueStyles.page}>
@@ -113,11 +109,19 @@ function Body({ p }: { p: Project }) {
         <div className={styles.titleRow}>
           <Logo name={p.name} src={p.avatarUrl} emoji={p.emoji} size={28} decorative />
           <h1 className={`${issueStyles.h1} ${styles.pTitle}`}>{p.name}</h1>
+          <FavoriteStar kind="project" targetId={p.id} name={p.name} />
           <ProjectStatusBadge status={p.status} className={styles.state} />
           <span className={styles.spacer} />
+          <ProjectFollowButton projectId={p.id} />
+          <RemindMe type="project" id={p.id} className={`${ui.btn} ${ui.ghost}`} />
           <button type="button" className={`${ui.btn} ${ui.ghost}`} onClick={() => setEditing(true)}>
             Edit project
           </button>
+          {isAdmin && (
+            <button type="button" className={`${ui.btn} ${ui.ghost}`} onClick={() => setSavingTemplate(true)}>
+              Save as template
+            </button>
+          )}
           {isAdmin && (
             <button type="button" className={`${ui.btn} ${ui.ghost}`} onClick={() => setDeleting(true)}>
               Delete project
@@ -133,16 +137,16 @@ function Body({ p }: { p: Project }) {
         <dl className={styles.facts}>
           <div>
             <dt>Lead</dt>
-            <dd>{p.lead ? p.lead.name : <span className={styles.muted}>No lead</span>}</dd>
+            <dd>{p.lead ? <PersonName person={p.lead} /> : <span className={styles.muted}>No lead</span>}</dd>
           </div>
           <div>
             <dt>Start</dt>
-            <dd>{p.startDate ? formatDay(p.startDate) : <span className={styles.muted}>Not set</span>}</dd>
+            <dd>{p.startDate ? fmtDay(p.startDate) : <span className={styles.muted}>Not set</span>}</dd>
           </div>
           <div>
             <dt>Target</dt>
             <dd className={overdue ? styles.overdue : undefined}>
-              {p.targetDate ? formatDay(p.targetDate) : <span className={styles.muted}>Not set</span>}
+              {p.targetDate ? fmtDay(p.targetDate) : <span className={styles.muted}>Not set</span>}
               {overdue && <span className={styles.srOnly}> (overdue)</span>}
             </dd>
           </div>
@@ -162,6 +166,7 @@ function Body({ p }: { p: Project }) {
             ))}
           </ul>
         )}
+        <ProjectInitiatives projectId={p.id} org={org} />
         {p.teams.length > 0 && (
           <ul className={styles.teams} aria-label="Teams in this project">
             {p.teams.map((t) => (
@@ -181,30 +186,103 @@ function Body({ p }: { p: Project }) {
         )}
       </div>
       {editing && <ProjectFormDialog project={p} onClose={() => setEditing(false)} />}
+      {savingTemplate && <SaveAsTemplateDialog project={p} onClose={() => setSavingTemplate(false)} />}
       {deleting && <DeleteProjectDialog project={p} onClose={() => setDeleting(false)} />}
       <ProjectLogoField project={p} />
+      <ProjectPriorityField project={p} />
       <ProjectEmojiField project={p} />
-      <Milestones id={p.id} />
+      <ProjectGraph projectId={p.id} orgSlug={org} noIssues={p.issueCounts.total === 0} />
+      <ProjectDependencies project={p} />
+      <MilestoneList projectId={p.id} filterId={filters.milestone} />
+      <ProjectResources project={p} canEdit={!archived} />
+      <ProjectMembers project={p} canEdit={!archived} />
+      <CustomerRequestsBlock scope={{ kind: 'project', id: p.id }} canAdd={!archived} />
       <ProjectUpdates project={p} canPost={!archived} />
-      <IssueBrowser
-        filters={filters}
-        onChange={remembered.setFilters}
-        onResetView={remembered.customised ? remembered.resetView : undefined}
-        columns={remembered.columns}
-        onColumnsChange={remembered.setColumns}
-        extra={extra}
-        lockProduct
-        lockProject
-        scopeTeams={keys.length > 0 ? keys : undefined}
-        emptyTitle="No issues in this project yet"
-        emptyNone={
-          open && keys.length > 0 ? (
-            <button type="button" className={`${ui.btn} ${ui.primary}`} onClick={create}>
-              Create the first issue
-            </button>
-          ) : undefined
-        }
-      />
+      <div role="tablist" aria-label="Project content" className={docStyles.tabs}>
+        {(['issues', 'documents'] as const).map((t) => (
+          <button
+            key={t}
+            type="button"
+            role="tab"
+            id={`ptab-${t}`}
+            aria-selected={tab === t}
+            aria-controls="ptab-panel"
+            tabIndex={tab === t ? 0 : -1}
+            className={`${docStyles.tab} ${tab === t ? docStyles.tabOn : ''}`}
+            onClick={() => pickTab(t)}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+                e.preventDefault();
+                const next =
+                  e.key === 'Home'
+                    ? 'issues'
+                    : e.key === 'End'
+                      ? 'documents'
+                      : t === 'issues'
+                        ? 'documents'
+                        : 'issues';
+                pickTab(next);
+                document.getElementById(`ptab-${next}`)?.focus();
+              }
+            }}
+          >
+            {t === 'issues' ? 'Issues' : 'Documents'}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" id="ptab-panel" aria-labelledby={`ptab-${tab}`} className={docStyles.panel}>
+        {tab === 'documents' ? (
+          <div className={docStyles.inTab}>
+            <DocumentList
+              parent={{ kind: 'project', id: p.id }}
+              parentLabel={`the project ${p.name}`}
+              emptyHint="Documents attached to this project are listed here."
+            />
+          </div>
+        ) : (
+          <IssueBrowser
+            filters={filters}
+            onChange={remembered.setFilters}
+            onResetView={remembered.customised ? remembered.resetView : undefined}
+            columns={remembered.columns}
+            onColumnsChange={remembered.setColumns}
+            display={remembered.display}
+            onDisplayChange={remembered.setDisplay}
+            extra={extra}
+            lockProduct
+            lockProject
+            scopeTeams={keys.length > 0 ? keys : undefined}
+            emptyTitle="No issues in this project yet"
+            emptyNone={
+              open && keys.length > 0 ? (
+                <button type="button" className={`${ui.btn} ${ui.primary}`} onClick={create}>
+                  Create the first issue
+                </button>
+              ) : undefined
+            }
+          />
+        )}
+      </div>
     </div>
+  );
+}
+
+/** Links to the initiatives that hold this project; nothing shows while there is none (LAUN-387). */
+function ProjectInitiatives({ projectId, org }: { projectId: string; org: string }) {
+  const q = useProjectInitiatives(projectId);
+  if (q.isError) return <p className={styles.muted}>Could not load the initiatives.</p>;
+  const items = q.data ?? [];
+  if (items.length === 0) return null;
+  return (
+    <ul className={styles.teams} aria-label="Initiatives with this project">
+      {items.map((i) => (
+        <li key={i.id}>
+          <Link to={`/${org}/initiatives/${i.id}`} className={styles.team}>
+            <span className={styles.teamKey}>Initiative</span>
+            <span>{i.name}</span>
+          </Link>
+        </li>
+      ))}
+    </ul>
   );
 }

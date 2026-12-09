@@ -261,3 +261,65 @@ func (s *Service) scheduleStart(ctx context.Context, q *dbq.Queries, orgID uuid.
 	}
 	return &due, nil
 }
+
+// overdueAt says whether an open project with schedule sched is overdue at
+// now: a due time D has come and no update was posted since the PREVIOUS due
+// time (the rule the reminder job uses). lastUpdate is nil with no update.
+func (sched UpdateSchedule) overdueAt(loc *time.Location, now time.Time, lastUpdate *time.Time) bool {
+	due, ok := sched.dueAtOrBefore(loc, now)
+	if !ok {
+		return false
+	}
+	prev, ok := sched.dueAtOrBefore(loc, due.Add(-time.Nanosecond))
+	if !ok {
+		return false
+	}
+	return lastUpdate == nil || lastUpdate.Before(prev)
+}
+
+// overdueCandidate says whether the overdue flag can be true for pr at all: a
+// schedule, and a project that is not archived, completed or canceled.
+func overdueCandidate(pr Project) bool {
+	return pr.UpdateSchedule.Frequency != FreqNone && pr.ArchivedAt == nil && pr.State != "completed" && pr.State != "canceled"
+}
+
+// attachUpdateOverdue fills UpdateOverdue for a batch with ONE query for the
+// scheduled, open projects (LAUN-280, decisions-T71 #6).
+func (s *Service) attachUpdateOverdue(ctx context.Context, orgID uuid.UUID, ps []Project) error {
+	var ids []uuid.UUID
+	idx := map[uuid.UUID]int{}
+	for i, pr := range ps {
+		if overdueCandidate(pr) {
+			ids = append(ids, pr.ID)
+			idx[pr.ID] = i
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	tz, err := s.q.GetOrgTimeZone(ctx, orgID)
+	if err != nil {
+		return fmt.Errorf("org time zone: %w", err)
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return fmt.Errorf("org time zone %q: %w", tz, err)
+	}
+	rows, err := s.q.LatestProjectUpdateTimes(ctx, dbq.LatestProjectUpdateTimesParams{OrgID: orgID, Column2: ids})
+	if err != nil {
+		return fmt.Errorf("latest project updates: %w", err)
+	}
+	last := map[uuid.UUID]time.Time{}
+	for _, r := range rows {
+		last[r.ProjectID] = r.LastAt
+	}
+	now := s.now()
+	for id, i := range idx {
+		var lu *time.Time
+		if t, ok := last[id]; ok {
+			lu = &t
+		}
+		ps[i].UpdateOverdue = ps[i].UpdateSchedule.overdueAt(loc, now, lu)
+	}
+	return nil
+}

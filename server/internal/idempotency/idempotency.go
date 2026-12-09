@@ -30,6 +30,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -132,6 +133,13 @@ func Middleware(store Store, log *slog.Logger, opts Options) func(http.Handler) 
 			if !validKey(key) {
 				httpx.WriteError(w, http.StatusBadRequest, httpx.CodeBadRequest, "Idempotency-Key must be 1-255 printable ASCII characters")
 				return
+			}
+			if p.TeamLimited {
+				// Keys are stored per user. A team-limited token (T67) has its own
+				// namespace, so it never replays the stored answer of a wider
+				// token of the same user (and the reverse).
+				sum := sha256.Sum256([]byte(p.TokenID.String() + "\x00" + key))
+				key = "lt:" + hex.EncodeToString(sum[:])
 			}
 			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, httpx.MaxBodyBytes))
 			if err != nil {

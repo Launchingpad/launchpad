@@ -1,15 +1,20 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useOrgSlug } from '../../api/org';
 import { flatRows, useUpdateNotification, type useInbox, type InboxFilter } from '../../api/notifications';
 import type { InboxNotification } from '../../api/types';
 import { nextPageStep, useEntryMemory, useScrollRestore } from '../../lib/backNav';
-import { relativeTime, fullDate } from '../../lib/time';
+import { relativeTime, fullDate, useDisplayFormats } from '../../lib/time';
 import { isTypingTarget, useHotkeys } from '../../lib/hotkeys';
-import { Avatar } from '../../ui/Avatar';
-import { IconArchive, IconCheck, IconDot } from '../../ui/Icons';
+import { PersonAvatar } from '../../ui/PersonName';
+import { useMyPrefs } from '../../api/queries';
+import { IconArchive, IconCheck, IconClock, IconDot } from '../../ui/Icons';
+import { TimeMenu } from '../../ui/TimeMenu';
 import { ErrorState, SkeletonRows } from '../../ui/States';
-import { EMPTY, summary, target } from './inboxModel';
+import { useBulkSubscription } from '../../api/queries';
+import { useToast } from '../../ui/Toast';
+import { useMarkShownRead } from './InboxControls';
+import { arrange, EMPTY, isFiltered, summary, target, type ViewOptions } from './inboxModel';
 import ui from '../../styles/ui.module.css';
 import styles from './inbox.module.css';
 
@@ -24,6 +29,7 @@ function Row({
   onFocus,
   onRead,
   onArchive,
+  onSnooze,
 }: {
   n: InboxNotification;
   org: string;
@@ -33,7 +39,11 @@ function Row({
   onFocus: (id: string) => void;
   onRead: (n: InboxNotification) => void;
   onArchive: (n: InboxNotification) => void;
+  /** An ISO time snoozes the row; null wakes it now (LAUN-293). */
+  onSnooze: (n: InboxNotification, until: string | null) => void;
 }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
+  const { nameDisplay } = useMyPrefs();
   const unread = n.readAt === null;
   const archived = n.archivedAt !== null;
   const dest = target(n, org);
@@ -62,7 +72,7 @@ function Row({
         <span className={styles.dot} aria-hidden="true" />
         {unread && <span className="sr-only">Unread. </span>}
         {n.actor ? (
-          <Avatar name={n.actor.name || n.actor.username} username={n.actor.username} />
+          <PersonAvatar person={{ ...n.actor, name: n.actor.name || n.actor.username }} />
         ) : (
           <span className={styles.noActor} aria-hidden="true" />
         )}
@@ -71,13 +81,39 @@ function Row({
             <span className={styles.ident}>{dest.ident}</span>
             <span className={styles.title}>{dest.title}</span>
           </span>
-          <span className={styles.sub}>{summary(n)}</span>
+          <span className={styles.sub}>
+            {summary(n, nameDisplay)}
+            {n.snoozedUntil && ` · Snoozed until ${fullDate(n.snoozedUntil)}`}
+          </span>
         </span>
         <time className={styles.time} dateTime={n.createdAt} title={fullDate(n.createdAt)}>
           {relativeTime(n.createdAt)}
         </time>
       </Link>
       <span className={styles.rowActions}>
+        {n.snoozedUntil ? (
+          <button
+            type="button"
+            className={`${ui.btn} ${ui.ghost} ${ui.icon}`}
+            aria-label={`Wake now: ${dest.ident}`}
+            title="Wake now"
+            onClick={() => onSnooze(n, null)}
+          >
+            <IconClock />
+          </button>
+        ) : (
+          !archived && (
+            <TimeMenu
+              label={`Snooze: ${dest.ident}`}
+              dialogTitle="Snooze until"
+              maxDays={180}
+              triggerClassName={`${ui.btn} ${ui.ghost} ${ui.icon}`}
+              trigger={<IconClock />}
+              align="right"
+              onPick={(iso) => onSnooze(n, iso)}
+            />
+          )
+        )}
         <button
           type="button"
           className={`${ui.btn} ${ui.ghost} ${ui.icon}`}
@@ -113,6 +149,7 @@ export function InboxList({
   onNavigate,
   className,
   autoFocus,
+  view,
 }: {
   query: Query;
   filter: InboxFilter;
@@ -122,11 +159,21 @@ export function InboxList({
   className?: string;
   /** Take focus when shown, so the keys work at once (the popover). */
   autoFocus?: boolean;
+  /** LAUN-294: scope, search, unread first and grouping (the page). The popover shows the plain list. */
+  view?: ViewOptions;
 }) {
   const org = useOrgSlug();
   const nav = useNavigate();
   const update = useUpdateNotification();
-  const rows = useMemo(() => flatRows(query.data), [query.data]);
+  const loaded = useMemo(() => flatRows(query.data), [query.data]);
+  const shown = useMemo(
+    () => (view ? arrange(loaded, view) : { rows: loaded, groups: null, hidden: false }),
+    [loaded, view],
+  );
+  const rows = shown.rows;
+  const markRead = useMarkShownRead(loaded, rows, !!view && isFiltered(view));
+  const bulkSub = useBulkSubscription();
+  const toast = useToast();
   // LAUN-90: on the page, Back puts the selected row and the scroll offset back (per history entry).
   const page = keys === 'global';
   const [savedFocus, saveFocus] = useEntryMemory('inbox-row');
@@ -218,6 +265,8 @@ export function InboxList({
   };
   const toggleRead = (n: InboxNotification) => update.mutate({ id: n.id, read: n.readAt === null });
   const archive = (n: InboxNotification) => update.mutate({ id: n.id, archived: n.archivedAt === null });
+  const snooze = (n: InboxNotification, until: string | null) =>
+    update.mutate({ id: n.id, snoozedUntil: until });
   const move = (d: number) => {
     if (rows.length === 0) return;
     const next = rows[Math.max(0, Math.min(rows.length - 1, (idx < 0 ? 0 : idx) + d))]!.id;
@@ -235,6 +284,38 @@ export function InboxList({
     },
     e: () => focused && archive(focused),
     u: () => focused && toggleRead(focused),
+    // LAUN-294: R marks everything loaded read (the button's call); Shift+S leaves the issue of the focused row.
+    // `r` and `R` (Shift+R) both work. Not in Archived: there is nothing to mark read there.
+    r: () => filter !== 'archived' && markRead.run(),
+    R: () => filter !== 'archived' && markRead.run(),
+    S: () => {
+      if (!focused) return;
+      const id = focused.issue?.identifier;
+      if (!id) {
+        toast.show('This notification has no issue to unsubscribe from.');
+        return;
+      }
+      if (bulkSub.isPending) return;
+      bulkSub.mutate(
+        { identifiers: [id], subscribe: false },
+        {
+          onSuccess: (failed) =>
+            failed
+              ? toast.show(`Could not unsubscribe from ${id}.`, { kind: 'error' })
+              : toast.show(`Unsubscribed from ${id}.`, {
+                  action: (
+                    <button
+                      type="button"
+                      className={`${ui.btn} ${ui.ghost}`}
+                      onClick={() => bulkSub.mutate({ identifiers: [id], subscribe: true })}
+                    >
+                      Resubscribe
+                    </button>
+                  ),
+                }),
+        },
+      );
+    },
   };
   useHotkeys(handlers, keys === 'global');
   const onKeyDown = (ev: KeyboardEvent) => {
@@ -272,14 +353,31 @@ export function InboxList({
   else if (query.isError && !query.data)
     content = <ErrorState error={query.error} onRetry={() => void query.refetch()} />;
   else if (rows.length === 0) {
-    const e = EMPTY[filter];
+    const noKinds = !!view && view.scope === 'priority' && view.priorityKinds.length === 0;
+    const e = noKinds
+      ? { title: 'No kinds selected', text: 'Choose what the Priority tab shows in Display.' }
+      : shown.hidden || (!!view && isFiltered(view))
+        ? { title: 'Nothing matches', text: 'No notification fits the tab or the search.' }
+        : EMPTY[filter];
     content = (
       <>
         {inlineError}
-        <div className={styles.empty}>
+        <div className={styles.empty} role="status">
           <strong>{e.title}</strong>
           <span>{e.text}</span>
         </div>
+        {shown.hidden && query.hasNextPage && (
+          <div className={styles.more}>
+            <button
+              type="button"
+              className={ui.btn}
+              disabled={query.isFetchingNextPage}
+              onClick={() => void query.fetchNextPage()}
+            >
+              {query.isFetchingNextPage ? 'Loading…' : 'Load more'}
+            </button>
+          </div>
+        )}
       </>
     );
   } else {
@@ -287,18 +385,28 @@ export function InboxList({
       <>
         {inlineError}
         <ul className={styles.list} aria-label="Notifications">
-          {rows.map((n) => (
-            <Row
-              key={n.id}
-              n={n}
-              org={org}
-              focused={focused?.id === n.id}
-              onOpen={open}
-              onAux={(n) => n.readAt === null && update.mutate({ id: n.id, read: true })}
-              onFocus={setFocusId}
-              onRead={toggleRead}
-              onArchive={archive}
-            />
+          {(shown.groups ?? [{ key: '', label: '', rows }]).map((g) => (
+            <Fragment key={g.key}>
+              {shown.groups && (
+                <li role="presentation" className={styles.groupHead}>
+                  <h2>{g.label}</h2>
+                </li>
+              )}
+              {g.rows.map((n) => (
+                <Row
+                  key={n.id}
+                  n={n}
+                  org={org}
+                  focused={focused?.id === n.id}
+                  onOpen={open}
+                  onAux={(n) => n.readAt === null && update.mutate({ id: n.id, read: true })}
+                  onFocus={setFocusId}
+                  onRead={toggleRead}
+                  onArchive={archive}
+                  onSnooze={snooze}
+                />
+              ))}
+            </Fragment>
           ))}
         </ul>
         {query.hasNextPage && (
@@ -319,6 +427,7 @@ export function InboxList({
   return (
     <div
       ref={root}
+      aria-busy={query.isFetching || query.isPlaceholderData ? true : undefined}
       className={`${className ?? ''} ${styles.listBox}`}
       onKeyDown={onKeyDown}
       onFocus={() => (inside.current = true)}

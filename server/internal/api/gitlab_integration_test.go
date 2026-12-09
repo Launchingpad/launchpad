@@ -1024,7 +1024,11 @@ func TestGitlabWebhook_TwoIntegrationsSameProjectAndIID(t *testing.T) {
 	open := glFixture(t, "mr_open.json", naming(is.Identifier, ""))
 
 	for _, secret := range []string{glSecret, otherSecret} {
-		r := e.hookResult(e.hook("orbit", secret, uuid.NewString(), open), http.StatusOK)
+		body := open
+		if secret == otherSecret { // the URL is on the instance that sends it (LAUN-243)
+			body = []byte(strings.ReplaceAll(string(open), "gitlab.example.com", "gitlab.other.example"))
+		}
+		r := e.hookResult(e.hook("orbit", secret, uuid.NewString(), body), http.StatusOK)
 		if len(r.Linked) != 1 || r.Linked[0] != is.Identifier {
 			t.Fatalf("open from the instance with secret %.6s...: %+v, want a new link", secret, r)
 		}

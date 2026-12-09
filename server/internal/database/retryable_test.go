@@ -30,7 +30,9 @@ func TestRetryable(t *testing.T) {
 		"issues_project_fk": "project", "milestones_project_fk": "project", "documents_project_fk": "project",
 		"project_teams_project_fk": "project", "issues_milestone_fk": "milestone", "issues_cycle_fk": "cycle", "projects_status_fk": "project status",
 		"comments_issue_fk": "issue", "attachments_issue_fk": "issue", "issue_labels_issue_fk": "issue", "issue_relations_issue_fk": "issue",
-		"issue_relations_related_fk": "issue", "issues_parent_fk": "issue",
+		"issue_relations_related_fk": "issue", "issues_parent_fk": "issue", "documents_initiative_fk": "initiative",
+		"issue_labels_label_fk": "label", "issue_template_labels_label_fk": "label", "recurring_issue_labels_label_fk": "label",
+		"project_template_issue_labels_label_fk": "label", "triage_rule_labels_label_fk": "label",
 	} {
 		err := Retryable(&pgconn.PgError{Code: CodeForeignKeyViolation, ConstraintName: c})
 		var g *GoneError

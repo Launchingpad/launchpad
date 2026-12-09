@@ -37,6 +37,29 @@ describe('delete a team', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
+  it('says how many old identifiers stop working (LAUN-256), and nothing when there are none', async () => {
+    joinServer({
+      routes: {
+        'GET /api/v1/orgs/:org/teams': () => ({
+          json: page([
+            { ...team, oldIdentifierCount: 3 },
+            { ...team, id: 'team2', key: 'AAA', name: 'Alpha' },
+          ]),
+        }),
+      },
+    });
+    const user = userEvent.setup();
+    renderApp('/orbit/settings/teams');
+    await user.click(await screen.findByRole('button', { name: 'Delete team ORB' }));
+    expect(await screen.findByTestId('old-identifiers-note')).toHaveTextContent(
+      '3 old identifiers of issues that moved out of this team will stop working.',
+    );
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(await screen.findByRole('button', { name: 'Delete team AAA' }));
+    await screen.findByRole('dialog');
+    expect(screen.queryByTestId('old-identifiers-note')).not.toBeInTheDocument();
+  });
+
   it('shows the 409 sentence of the server and keeps the dialog and the row', async () => {
     const api = joinServer({
       routes: {

@@ -14,6 +14,275 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const fileImportCountIssues = `-- name: FileImportCountIssues :one
+SELECT count(*)::int FROM issues WHERE org_id = $1 AND id = ANY($2::uuid[])
+`
+
+type FileImportCountIssuesParams struct {
+	OrgID uuid.UUID
+	Ids   []uuid.UUID
+}
+
+// scope: resolved
+// How many of these issues exist in the org (the verify step).
+func (q *Queries) FileImportCountIssues(ctx context.Context, arg FileImportCountIssuesParams) (int32, error) {
+	row := q.db.QueryRow(ctx, fileImportCountIssues, arg.OrgID, arg.Ids)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const fileImportGetIssues = `-- name: FileImportGetIssues :many
+SELECT id, org_id, team_id, number, title, description, state_id, priority, estimate, assignee_id, creator_id, parent_id, project_id, milestone_id, cycle_id, due_date, sort_order, version, created_at, updated_at, started_at, completed_at, canceled_at, archived_at, delegate_id, source_comment_id, cycle_added_at, imported_at FROM issues
+WHERE org_id = $1 AND team_id = $2 AND archived_at IS NULL AND id = ANY($3::uuid[])
+ORDER BY id
+FOR UPDATE
+`
+
+type FileImportGetIssuesParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+	Ids    []uuid.UUID
+}
+
+// scope: resolved
+// The live, unarchived issues of ONE team that these ids name (update-existing
+// option, LAUN-384). An id of another team, another org or an archived issue is
+// simply absent, so the importer never touches it. The rows are locked in id
+// order, so a concurrent PATCH is not overwritten from this snapshot.
+func (q *Queries) FileImportGetIssues(ctx context.Context, arg FileImportGetIssuesParams) ([]Issue, error) {
+	rows, err := q.db.Query(ctx, fileImportGetIssues, arg.OrgID, arg.TeamID, arg.Ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Issue{}
+	for rows.Next() {
+		var i Issue
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrgID,
+			&i.TeamID,
+			&i.Number,
+			&i.Title,
+			&i.Description,
+			&i.StateID,
+			&i.Priority,
+			&i.Estimate,
+			&i.AssigneeID,
+			&i.CreatorID,
+			&i.ParentID,
+			&i.ProjectID,
+			&i.MilestoneID,
+			&i.CycleID,
+			&i.DueDate,
+			&i.SortOrder,
+			&i.Version,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.CanceledAt,
+			&i.ArchivedAt,
+			&i.DelegateID,
+			&i.SourceCommentID,
+			&i.CycleAddedAt,
+			&i.ImportedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const fileImportListMappings = `-- name: FileImportListMappings :many
+
+SELECT m.source_id, m.target_id, (i.id IS NOT NULL)::bool AS issue_exists
+FROM import_mappings m
+LEFT JOIN issues i ON i.org_id = m.org_id AND i.id = m.target_id
+WHERE m.org_id = $1 AND m.source = $2 AND m.entity_type = 'issue'
+  AND m.source_id = ANY($3::text[])
+`
+
+type FileImportListMappingsParams struct {
+	OrgID     uuid.UUID
+	Source    string
+	SourceIds []string
+}
+
+type FileImportListMappingsRow struct {
+	SourceID    string
+	TargetID    uuid.UUID
+	IssueExists bool
+}
+
+// ---------------------------------------------------------------------------
+// File import (LAUN-320, decisions-T102): CSV and Jira export files. The
+// memory is import_mappings with source = the admin's source name (never
+// 'linear'), entity_type = 'issue'.
+// ---------------------------------------------------------------------------
+// scope: system
+// The issues earlier runs made for these external ids; exists says the issue
+// is still there (a deleted one is made again).
+func (q *Queries) FileImportListMappings(ctx context.Context, arg FileImportListMappingsParams) ([]FileImportListMappingsRow, error) {
+	rows, err := q.db.Query(ctx, fileImportListMappings, arg.OrgID, arg.Source, arg.SourceIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileImportListMappingsRow{}
+	for rows.Next() {
+		var i FileImportListMappingsRow
+		if err := rows.Scan(&i.SourceID, &i.TargetID, &i.IssueExists); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const fileImportListMembers = `-- name: FileImportListMembers :many
+SELECT u.id, u.username, u.email
+FROM org_members m
+JOIN users u ON u.id = m.user_id
+WHERE m.org_id = $1 AND u.deactivated_at IS NULL
+`
+
+type FileImportListMembersRow struct {
+	ID       uuid.UUID
+	Username string
+	Email    *string
+}
+
+// scope: org
+// The people an assignee cell can match: active members, by email or username.
+// The addresses stay in memory for the request; nothing is logged.
+func (q *Queries) FileImportListMembers(ctx context.Context, orgID uuid.UUID) ([]FileImportListMembersRow, error) {
+	rows, err := q.db.Query(ctx, fileImportListMembers, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FileImportListMembersRow{}
+	for rows.Next() {
+		var i FileImportListMembersRow
+		if err := rows.Scan(&i.ID, &i.Username, &i.Email); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const fileImportSetIssueDates = `-- name: FileImportSetIssueDates :exec
+UPDATE issues SET created_at = $3, updated_at = $4, imported_at = $5
+WHERE org_id = $1 AND id = $2
+`
+
+type FileImportSetIssueDatesParams struct {
+	OrgID      uuid.UUID
+	ID         uuid.UUID
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	ImportedAt *time.Time
+}
+
+// scope: resolved
+// LAUN-385: the created and updated times the file gave, on an issue THIS run
+// just made (the id is from the insert). Runs after the parent pass, so
+// nothing later bumps updated_at. Never version. LAUN-424: imported_at is the
+// import time; the T80 automations count it as last activity.
+func (q *Queries) FileImportSetIssueDates(ctx context.Context, arg FileImportSetIssueDatesParams) error {
+	_, err := q.db.Exec(ctx, fileImportSetIssueDates,
+		arg.OrgID,
+		arg.ID,
+		arg.CreatedAt,
+		arg.UpdatedAt,
+		arg.ImportedAt,
+	)
+	return err
+}
+
+const fileImportUpdateIssue = `-- name: FileImportUpdateIssue :exec
+UPDATE issues SET
+    title = $3, description = $4, state_id = $5, priority = $6, estimate = $7,
+    assignee_id = $8, due_date = $9, started_at = $10, completed_at = $11, canceled_at = $12,
+    sort_order = $13, version = version + 1, updated_at = now()
+WHERE org_id = $1 AND id = $2 AND archived_at IS NULL
+`
+
+type FileImportUpdateIssueParams struct {
+	OrgID       uuid.UUID
+	ID          uuid.UUID
+	Title       string
+	Description string
+	StateID     uuid.UUID
+	Priority    int16
+	Estimate    *int32
+	AssigneeID  *uuid.UUID
+	DueDate     *time.Time
+	StartedAt   *time.Time
+	CompletedAt *time.Time
+	CanceledAt  *time.Time
+	SortOrder   float64
+}
+
+// scope: resolved
+// The fields a file may change on an issue it made earlier. Never team, number,
+// parent, project, cycle or creator.
+func (q *Queries) FileImportUpdateIssue(ctx context.Context, arg FileImportUpdateIssueParams) error {
+	_, err := q.db.Exec(ctx, fileImportUpdateIssue,
+		arg.OrgID,
+		arg.ID,
+		arg.Title,
+		arg.Description,
+		arg.StateID,
+		arg.Priority,
+		arg.Estimate,
+		arg.AssigneeID,
+		arg.DueDate,
+		arg.StartedAt,
+		arg.CompletedAt,
+		arg.CanceledAt,
+		arg.SortOrder,
+	)
+	return err
+}
+
+const fileImportUpsertMapping = `-- name: FileImportUpsertMapping :exec
+INSERT INTO import_mappings (org_id, source, entity_type, source_id, target_id)
+VALUES ($1, $2, 'issue', $3, $4)
+ON CONFLICT (org_id, source, entity_type, source_id) DO UPDATE SET target_id = EXCLUDED.target_id
+`
+
+type FileImportUpsertMappingParams struct {
+	OrgID    uuid.UUID
+	Source   string
+	SourceID string
+	TargetID uuid.UUID
+}
+
+// scope: system
+func (q *Queries) FileImportUpsertMapping(ctx context.Context, arg FileImportUpsertMappingParams) error {
+	_, err := q.db.Exec(ctx, fileImportUpsertMapping,
+		arg.OrgID,
+		arg.Source,
+		arg.SourceID,
+		arg.TargetID,
+	)
+	return err
+}
+
 const importAddIssueLabel = `-- name: ImportAddIssueLabel :execrows
 INSERT INTO issue_labels (org_id, issue_id, label_id, created_at) VALUES ($1, $2, $3, $4)
 ON CONFLICT (issue_id, label_id) DO NOTHING
@@ -626,6 +895,43 @@ func (q *Queries) ImportTeamCycleNumbers(ctx context.Context, arg ImportTeamCycl
 	for rows.Next() {
 		var i ImportTeamCycleNumbersRow
 		if err := rows.Scan(&i.ID, &i.Number); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const importTeamIssueAliases = `-- name: ImportTeamIssueAliases :many
+SELECT issue_id, number FROM issue_aliases WHERE org_id = $1 AND team_id = $2
+`
+
+type ImportTeamIssueAliasesParams struct {
+	OrgID  uuid.UUID
+	TeamID uuid.UUID
+}
+
+type ImportTeamIssueAliasesRow struct {
+	IssueID uuid.UUID
+	Number  int32
+}
+
+// The numbers a team's moved-away issues left behind (decisions-T93 #12, #39,
+// LAUN-378): the importer skips a row that wants one of them.
+// scope: system
+func (q *Queries) ImportTeamIssueAliases(ctx context.Context, arg ImportTeamIssueAliasesParams) ([]ImportTeamIssueAliasesRow, error) {
+	rows, err := q.db.Query(ctx, importTeamIssueAliases, arg.OrgID, arg.TeamID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ImportTeamIssueAliasesRow{}
+	for rows.Next() {
+		var i ImportTeamIssueAliasesRow
+		if err := rows.Scan(&i.IssueID, &i.Number); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

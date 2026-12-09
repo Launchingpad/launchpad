@@ -95,8 +95,12 @@ type Change struct {
 	// same payload). Otherwise Review is none and means "not read"; the
 	// backfill asks a ReviewReader (LAUN-96).
 	ReviewKnown bool
-	Checks      ChecksState
-	UpdatedAt   time.Time
+	// Reviewers and ReviewersKnown: the requested reviewers (LAUN-309), as
+	// ReviewKnown for the review. Known is false when the host left the field out.
+	Reviewers      []string
+	ReviewersKnown bool
+	Checks         ChecksState
+	UpdatedAt      time.Time
 }
 
 // ReviewReader is implemented by an APIClient that can read the review state

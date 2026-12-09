@@ -46,11 +46,19 @@
         "additionalProperties": false,
         "properties": {
           "assignee": {
-            "description": "username, display name, `me`, or `none`",
+            "description": "username, display name, `me`, or `none`. `me` from an agent also lists the issues delegated to it",
             "type": "string"
+          },
+          "blocked": {
+            "description": "true: issues with an open blocker; false: issues without one",
+            "type": "boolean"
           },
           "createdAt": {
             "description": "created on or after: ISO-8601 duration (-P1D) or timestamp",
+            "type": "string"
+          },
+          "createdBy": {
+            "description": "username, display name or `me`: the issues that person created (by hand or through an integration)",
             "type": "string"
           },
           "cursor": {
@@ -61,6 +69,10 @@
             "description": "cycle number, `active`, or cycle id",
             "type": "string"
           },
+          "delegate": {
+            "description": "agent username, display name, `me`, or `none`: the issues delegated to that agent",
+            "type": "string"
+          },
           "fields": {
             "description": "accepted for Linear compatibility; every field is returned. description returns the full text instead of the first 400 characters",
             "items": {
@@ -68,9 +80,20 @@
             },
             "type": "array"
           },
+          "filter": {
+            "description": "Typed filter, ANDed with the other arguments. A group is {\"and\":[...]}, {\"or\":[...]} or {\"not\":node} (at most 4 deep, 20 members, 50 nodes); a rule is {\"field\",\"op\",\"value\"}. in/nin (value: list): assignee, createdBy (usernames, `me`, `none`), subscriber (`me`), state, stateType, team, product, project (name, id or `none`), milestone (ids), cycle (number, `active`, id, `none`), parent, priority (0-4), estimate (also none). estimate also lt/lte/gt/gte. label: any/all/none (names). createdAt, updatedAt, completedAt, dueDate, addedToCycleAt (when the issue joined its cycle; empty for older joins): before, after (on or after), lastDays (N), month (YYYY-MM), quarter (YYYY-Qn), set, unset. blocked, blocking, duplicate, hasChangeRequest, hasLink (a link attachment), hasFile (a file attachment), hasCustomerRequest: is (true/false). customer (id or name), customerTier: in/nin over the customers with a request on the issue; customerRevenue: lt/lte/gt/gte (one whole number). query: contains (text). nin/none/unset also match issues with no value. Example: {\"or\":[{\"field\":\"assignee\",\"op\":\"in\",\"value\":[\"me\"]},{\"field\":\"priority\",\"op\":\"in\",\"value\":[1]}]}",
+            "type": "object"
+          },
           "includeArchived": {
             "description": "include archived rows (default false)",
             "type": "boolean"
+          },
+          "involved": {
+            "description": "`me`: the issues assigned to the caller, commented on, mentioned in, or whose change request the caller wrote",
+            "enum": [
+              "me"
+            ],
+            "type": "string"
           },
           "label": {
             "description": "label names, comma-separated",
@@ -114,6 +137,13 @@
           },
           "stateType": {
             "description": "triage, backlog, unstarted, started, completed, canceled (comma-separated)",
+            "type": "string"
+          },
+          "subscriber": {
+            "description": "`me`: the issues the caller subscribed to (a stored subscription; an agent has none)",
+            "enum": [
+              "me"
+            ],
             "type": "string"
           },
           "team": {
@@ -172,6 +202,13 @@
               "null"
             ]
           },
+          "delegate": {
+            "description": "agent username, display name or `me` (an agent caller): the agent that works on the issue while the assignee stays a person; it must see the issue's team; null clears",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "description": {
             "description": "markdown; replaces the whole description",
             "type": [
@@ -196,6 +233,10 @@
               "integer",
               "null"
             ]
+          },
+          "fromComment": {
+            "description": "create only: the id of a comment on an issue; makes an issue in that comment's team and project that quotes the comment and links back to it. title and description are optional (they replace the generated ones). No other field is allowed with it. Set subIssue to make it a sub-issue of the comment's issue",
+            "type": "string"
           },
           "id": {
             "description": "identifier or id of the issue to update; omit to create",
@@ -348,12 +389,24 @@
             "description": "state name or id in the issue's team",
             "type": "string"
           },
+          "subIssue": {
+            "description": "with fromComment: make the new issue a sub-issue of the comment's issue",
+            "type": "boolean"
+          },
+          "subIssues": {
+            "description": "create only, with `template`: also make one sub-issue under the new issue for each sub-issue template of that template (see save_issue_template subTemplates). Default false",
+            "type": "boolean"
+          },
           "team": {
-            "description": "team key, name or id, create only (default LAUNCHPAD_TEAM)",
+            "description": "team key, name or id, create only (default LAUNCHPAD_TEAM). To move an issue to another team use move_issue",
+            "type": "string"
+          },
+          "template": {
+            "description": "create only: an issue template, by name or id (see list_issue_templates). Every field you leave out (description, state, priority, estimate, assignee, project, labels) takes the template's value; the title is yours. To opt out of a default, leave `template` out",
             "type": "string"
           },
           "title": {
-            "description": "required to create",
+            "description": "required to create (optional with fromComment)",
             "type": "string"
           },
           "version": {
@@ -415,6 +468,47 @@
       },
       "annotations": {
         "readOnlyHint": true
+      }
+    },
+    {
+      "name": "update_team_cycle_settings",
+      "description": "Change a team's cycle graph and planning settings. Needs an admin-scope token (a human admin's PAT; agent tokens never hold admin scope); any other token gets the server's 403. Pass only what changes (at least one). cycleMeasure: issues or points, the unit of the cycle graph and success score. defaultEstimate: the points an unestimated issue counts in cycle snapshots (1-1000; null is off). cycleLateHours: hours after a cycle closes in which a rolled-over issue that completes counts in the old cycle (0 is off, at most 168). cycleWeekendDays: weekday numbers the graph target line skips, 0 Sunday to 6 Saturday (default [0, 6]; [] means every day works). Returns the team.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cycleLateHours": {
+            "description": "grace hours for late completions, 0-168; 0 is off",
+            "type": "integer"
+          },
+          "cycleMeasure": {
+            "description": "issues or points",
+            "type": "string"
+          },
+          "cycleWeekendDays": {
+            "description": "weekday numbers, 0 Sunday to 6 Saturday",
+            "items": {
+              "maximum": 6,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "defaultEstimate": {
+            "description": "points for an unestimated issue, 1-1000; null turns it off",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
       }
     },
     {
@@ -494,6 +588,125 @@
       },
       "annotations": {
         "readOnlyHint": true
+      }
+    },
+    {
+      "name": "list_issue_templates",
+      "description": "List issue templates: the org templates and the templates of the teams you can see. A template holds defaults (description, priority, estimate, assigneeId, projectId, stateId, labelIds) that save_issue applies to a new issue with `template`; isDefault marks the template a team's web dialog starts from. Read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page",
+            "type": "string"
+          },
+          "limit": {
+            "description": "page size, 1-250 (default 50; larger values are cut to 250)",
+            "type": "integer"
+          },
+          "query": {
+            "description": "substring of the template name",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id: only the org templates and this team's",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "save_issue_template",
+      "description": "Create an issue template (no id), edit one (id), or delete one (id with remove: true). Needs an admin token. No team makes an org template (no state, no team label, never the default); team makes a team template. On an edit, absent fields stay and null clears; labels replaces the set. remove: true takes only id.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee": {
+            "description": "username, display name or email",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "markdown, at most 20000 characters",
+            "type": "string"
+          },
+          "estimate": {
+            "description": "points, 0-1000",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "template id to edit or remove; omit to create",
+            "type": "string"
+          },
+          "isDefault": {
+            "description": "make it the team's default template (team templates only)",
+            "type": "boolean"
+          },
+          "labels": {
+            "description": "label names or ids; REPLACES the set ([] clears). Org templates take org labels only",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "required to create; unique in its scope",
+            "type": "string"
+          },
+          "priority": {
+            "description": "0 none, 1 urgent, 2 high, 3 medium, 4 low",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project": {
+            "description": "project name or id",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remove": {
+            "description": "delete the template named by id (default false); no other argument",
+            "type": "boolean"
+          },
+          "state": {
+            "description": "state name or id of the template's team (team templates only)",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subTemplates": {
+            "description": "templates (names or ids) whose issues save_issue makes as sub-issues when it creates from this template with subIssues: true; REPLACES the list in order ([] clears). Org templates or this team's, each with a title, one level, at most 10",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "team": {
+            "description": "team key, name or id, create only; omit for an org template",
+            "type": "string"
+          },
+          "title": {
+            "description": "the title the web dialog starts with (the server never takes a title from a template)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
       }
     },
     {
@@ -673,6 +886,56 @@
       }
     },
     {
+      "name": "search",
+      "description": "Full-text search over issues (title, description, comments), projects and documents, ranked. Words are AND-ed; \"a phrase\" is exact; or / -word work; a ticket id such as ORB-12 finds that issue first. Open work comes before backlog, completed, canceled and archived. Each hit has a type, an id, a title and a plain-text snippet; use get_issue, get_project or get_document for the full object.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page",
+            "type": "string"
+          },
+          "limit": {
+            "description": "page size, 1-100 (default 25; larger values are cut to 100)",
+            "type": "integer"
+          },
+          "query": {
+            "description": "the search text, 1 to 200 characters",
+            "type": "string"
+          },
+          "sort": {
+            "description": "order inside each group (default relevance)",
+            "enum": [
+              "relevance",
+              "updated",
+              "created"
+            ],
+            "type": "string"
+          },
+          "team": {
+            "description": "team key; limits issues, and projects and documents of the team",
+            "type": "string"
+          },
+          "type": {
+            "description": "only this kind (default all)",
+            "enum": [
+              "issue",
+              "project",
+              "document"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
       "name": "get_document",
       "description": "Get one document by id or slug.",
       "inputSchema": {
@@ -702,9 +965,17 @@
             "description": "nextCursor from the previous page",
             "type": "string"
           },
+          "cycle": {
+            "description": "cycle id: documents attached to that cycle",
+            "type": "string"
+          },
           "includeArchived": {
             "description": "include archived rows (default false)",
             "type": "boolean"
+          },
+          "issue": {
+            "description": "issue identifier or id: documents attached to that issue",
+            "type": "string"
           },
           "limit": {
             "description": "page size, 1-250 (default 50; larger values are cut to 250)",
@@ -717,6 +988,10 @@
           "query": {
             "description": "substring of the title or the content",
             "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id: documents attached to that team",
+            "type": "string"
           }
         },
         "type": "object"
@@ -727,7 +1002,7 @@
     },
     {
       "name": "save_document",
-      "description": "Create a document (no id) or update one (id or slug). The slug never changes.",
+      "description": "Create a document (no id) or update one (id or slug). The slug never changes. A document has at most one parent: project, team, issue or cycle (null clears one; set one and clear the others to move it).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -738,12 +1013,33 @@
               "null"
             ]
           },
+          "cycle": {
+            "description": "cycle id",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "description": "document id or slug to update; omit to create",
             "type": "string"
           },
+          "issue": {
+            "description": "issue identifier or id",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "project": {
             "description": "project name or id",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "team": {
+            "description": "team key, name or id",
             "type": [
               "string",
               "null"
@@ -774,6 +1070,10 @@
             "description": "nextCursor from the previous page",
             "type": "string"
           },
+          "dependency": {
+            "description": "comma-separated: any, blocks, blockedBy, violated (a project matches any)",
+            "type": "string"
+          },
           "includeArchived": {
             "description": "include archived rows (default false)",
             "type": "boolean"
@@ -789,6 +1089,14 @@
           "limit": {
             "description": "page size, 1-250 (default 50; larger values are cut to 250)",
             "type": "integer"
+          },
+          "member": {
+            "description": "username, display name or `me`: only projects this person is a member of",
+            "type": "string"
+          },
+          "priority": {
+            "description": "comma-separated: 0 none, 1 urgent, 2 high, 3 medium, 4 low",
+            "type": "string"
           },
           "query": {
             "description": "substring of the name",
@@ -830,8 +1138,37 @@
       }
     },
     {
+      "name": "list_project_templates",
+      "description": "List project templates (starting values, preset milestones and preset issues) you can read, org templates first. Pass a name or id as `template` to save_project to create a project from one. Dates are day offsets from the day of creation. A template that names a team you cannot see is not listed. A preset issue keeps its own team (and state, assignee and labels), even when you give save_project other `teams`.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page",
+            "type": "string"
+          },
+          "limit": {
+            "description": "page size, 1-250 (default 50; larger values are cut to 250)",
+            "type": "integer"
+          },
+          "query": {
+            "description": "substring of the name",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id: the org templates plus that team's",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
       "name": "save_project",
-      "description": "Create a project (no id) or update one (id). teams replaces the set; addTeams only adds.",
+      "description": "Create a project (no id) or update one (id). teams replaces the set; addTeams only adds. On create, `template` starts the project from a project template: the fields you leave out come from it and its preset milestones and issues are made too. Template dates are day offsets from today; a status, lead, state, assignee or label that was deleted since is dropped silently. `teams` replaces only the project's teams: preset issues keep the template's issue teams.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -885,6 +1222,13 @@
             "description": "required to create",
             "type": "string"
           },
+          "priority": {
+            "description": "0 none, 1 urgent, 2 high, 3 medium, 4 low; null clears",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "startDate": {
             "description": "YYYY-MM-DD",
             "type": [
@@ -910,11 +1254,261 @@
             },
             "type": "array"
           },
+          "template": {
+            "description": "create only: a project template name or id (list_project_templates); with it, fields you omit come from the template (`teams` replaces only the project teams; preset issues keep their own teams)",
+            "type": "string"
+          },
           "version": {
             "description": "update only: compare-and-swap",
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_initiatives",
+      "description": "List initiatives (a goal that groups projects), most recently updated first. Each has a rollup over the projects you can see, including its sub-initiatives you can see; parentId names its parent and childCount counts its children.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page",
+            "type": "string"
+          },
+          "includeArchived": {
+            "description": "include archived rows (default false)",
+            "type": "boolean"
+          },
+          "label": {
+            "description": "project label name or id; a group matches the labels in it",
+            "type": "string"
+          },
+          "limit": {
+            "description": "page size, 1-250 (default 50; larger values are cut to 250)",
+            "type": "integer"
+          },
+          "owner": {
+            "description": "username, display name, `me`, or `none`",
+            "type": "string"
+          },
+          "parent": {
+            "description": "an initiative id or exact name: only its direct sub-initiatives; `none`: only initiatives with no parent",
+            "type": "string"
+          },
+          "query": {
+            "description": "substring of the name",
+            "type": "string"
+          },
+          "status": {
+            "description": "comma-separated: proposed, planned, active, completed, canceled",
+            "type": "string"
+          },
+          "team": {
+            "description": "lead team key, name or id",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "get_initiative",
+      "description": "Get one initiative by id or exact name, with its visible projects (first page) and its resources (links and documents).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "description": "initiative id or name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "save_initiative",
+      "description": "Create an initiative (no id) or update one (id). Needs an admin-scope token (a human admin's PAT; agent tokens never hold admin scope); any other token gets the server's 403. projects adds projects to it and removeProjects removes them; labels REPLACES the set of project labels ([] clears). parent puts it under another initiative (up to 5 levels; a loop is refused); null makes it a root.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "archived": {
+            "description": "update only: true archives, false restores",
+            "type": "boolean"
+          },
+          "content": {
+            "description": "markdown body",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "short summary",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "emoji": {
+            "description": "one emoji as the icon; empty or null clears",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "initiative id to update; omit to create",
+            "type": "string"
+          },
+          "labels": {
+            "description": "project label names or ids; REPLACES the set ([] clears)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "required to create",
+            "type": "string"
+          },
+          "owner": {
+            "description": "username, display name or `me`",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "parent initiative id or exact name; null makes it a root",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "priority": {
+            "description": "0 none, 1 urgent, 2 high, 3 medium, 4 low; null clears",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "projects": {
+            "description": "project names or ids to add",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removeProjects": {
+            "description": "update only: project names or ids to remove",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "description": "default planned",
+            "enum": [
+              "proposed",
+              "planned",
+              "active",
+              "completed",
+              "canceled"
+            ],
+            "type": "string"
+          },
+          "targetDate": {
+            "description": "YYYY-MM-DD",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "team": {
+            "description": "lead team key, name or id; it limits who can see the initiative; null makes it org-level",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "update only: compare-and-swap",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "save_initiative_resource",
+      "description": "Add a link or a document to an initiative (no id), edit a resource (id) or remove it (id and remove: true). Admin scope, as save_initiative. A link is an http or https URL with a label; the server never fetches it. At most 20 per initiative.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "documentId": {
+            "description": "a document id (a document resource); add only",
+            "type": "string"
+          },
+          "id": {
+            "description": "resource id to edit or remove; omit to add",
+            "type": "string"
+          },
+          "initiative": {
+            "description": "initiative id or exact name",
+            "type": "string"
+          },
+          "label": {
+            "description": "required for a link; defaults to the document title",
+            "type": "string"
+          },
+          "remove": {
+            "description": "true removes the resource (needs id)",
+            "type": "boolean"
+          },
+          "url": {
+            "description": "absolute http or https URL (a link)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "initiative"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "delete_project",
+      "description": "Delete a project. Needs an admin-scope token (a human admin's PAT; agent tokens never hold admin scope); any other token gets the server's 403. The project's issues and documents are detached (they stay, with no project); its milestones, project updates and their reactions are deleted. This cannot be undone. Returns {deleted: true, id}.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "description": "project id or exact name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
         "type": "object"
       },
       "annotations": {
@@ -951,7 +1545,7 @@
     },
     {
       "name": "save_project_update",
-      "description": "Post a status update on a project. An update cannot be edited or deleted.",
+      "description": "Post a status update on a project. This tool cannot edit or delete an update (the web app and the API can; decisions-T71).",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -976,6 +1570,957 @@
         "required": [
           "project",
           "health"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_project_members",
+      "description": "List a project's members (people named on the project, beside its lead), oldest first. Membership grants no access.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "save_project_member",
+      "description": "Add a person to a project's members, or remove them (remove: true). Only an org admin or the project lead can change another person; anyone can change themself (user `me`). A human only: an agent cannot be a member. Adding follows the project for the person with the default choices (project follow); removing drops that follow only if the membership made it. A repeat changes nothing. Membership grants no access.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          },
+          "remove": {
+            "description": "true removes the member instead of adding",
+            "type": "boolean"
+          },
+          "user": {
+            "description": "username, display name or `me`",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "user"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_project_resources",
+      "description": "List a project's resources: external links with a label, in display order (at most 20).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "save_project_resource",
+      "description": "Add, edit, remove or reorder the external links on a project. No id: add a link (label and url required). With id: edit label and/or url, or remove it (remove: true). With order (every resource id of the project, in the new order) and no id: reorder. Only http and https URLs; a project holds at most 20. The server stores the URL and never fetches it.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "resource id, from list_project_resources; omit to add",
+            "type": "string"
+          },
+          "label": {
+            "description": "link text, 1 to 100 characters",
+            "type": "string"
+          },
+          "order": {
+            "description": "no id: every resource id of the project, in the new order",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          },
+          "remove": {
+            "description": "with id: delete the link (default false)",
+            "type": "boolean"
+          },
+          "url": {
+            "description": "absolute http or https URL",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_project_dependencies",
+      "description": "List what a project is blocked by (`blockedBy`) and what it blocks (`blocks`). Each edge has an id, the other project and `violated` (both projects open, both dates set, the blocked project starts before the blocker's target date). Edges to projects you cannot see are left out.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "save_project_dependency",
+      "description": "Add a dependency between two projects, or remove one (remove: true with the edge `id` from list_project_dependencies). To add, name exactly one of blockedBy (the project that blocks `project`) or blocks (the project `project` blocks). A project cannot depend on itself; a pair already linked, or a loop, is refused; at most 50 per project.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "blockedBy": {
+            "description": "add: the project (name or id) that blocks `project`",
+            "type": "string"
+          },
+          "blocks": {
+            "description": "add: the project (name or id) that `project` blocks",
+            "type": "string"
+          },
+          "id": {
+            "description": "remove only: the dependency id from list_project_dependencies",
+            "type": "string"
+          },
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          },
+          "remove": {
+            "description": "remove the dependency `id` instead of adding one (default false)",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "get_project_graph",
+      "description": "Read a project's graph: daily scope, started and completed points (summed over the teams you see), completed points per week, the breakdown by assignee and label, and the prediction (status, expected, optimistic and pessimistic dates). Read only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "get_insights",
+      "description": "Aggregate the issues you can see (LAUN-388, decisions-T101): one measure, sliced by one dimension, with an optional segment. Returns numbers and group labels only, never an issue title or text. Filters combine with AND; `filter` is the typed filter of list_issues (it allows several priorities or label operators). cumulative with slice created or completed gives the two lines of a burn-up. A group has `ref`, the list_issues value that selects it. Read only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "archived": {
+            "description": "only archived issues (the archive view); a filter, so includeArchived is not needed",
+            "type": "boolean"
+          },
+          "assignee": {
+            "description": "username, display name, `me`, or `none`",
+            "type": "string"
+          },
+          "bucket": {
+            "description": "the period of slice created or completed (default week, org time zone)",
+            "enum": [
+              "day",
+              "week",
+              "month"
+            ],
+            "type": "string"
+          },
+          "completedFrom": {
+            "description": "completed at or after; leaves out issues that are not completed",
+            "type": "string"
+          },
+          "completedTo": {
+            "description": "completed before (exclusive)",
+            "type": "string"
+          },
+          "createdBy": {
+            "description": "username, display name or `me`",
+            "type": "string"
+          },
+          "createdFrom": {
+            "description": "created at or after: ISO-8601 duration (-P30D), timestamp or date (UTC)",
+            "type": "string"
+          },
+          "createdTo": {
+            "description": "created before (exclusive)",
+            "type": "string"
+          },
+          "cumulative": {
+            "description": "running totals over slice created or completed (measure count or estimate)",
+            "type": "boolean"
+          },
+          "cycle": {
+            "description": "cycle number, `active`, or cycle id",
+            "type": "string"
+          },
+          "filter": {
+            "description": "Typed filter, ANDed with the other arguments. A group is {\"and\":[...]}, {\"or\":[...]} or {\"not\":node} (at most 4 deep, 20 members, 50 nodes); a rule is {\"field\",\"op\",\"value\"}. in/nin (value: list): assignee, createdBy (usernames, `me`, `none`), subscriber (`me`), state, stateType, team, product, project (name, id or `none`), milestone (ids), cycle (number, `active`, id, `none`), parent, priority (0-4), estimate (also none). estimate also lt/lte/gt/gte. label: any/all/none (names). createdAt, updatedAt, completedAt, dueDate, addedToCycleAt (when the issue joined its cycle; empty for older joins): before, after (on or after), lastDays (N), month (YYYY-MM), quarter (YYYY-Qn), set, unset. blocked, blocking, duplicate, hasChangeRequest, hasLink (a link attachment), hasFile (a file attachment), hasCustomerRequest: is (true/false). customer (id or name), customerTier: in/nin over the customers with a request on the issue; customerRevenue: lt/lte/gt/gte (one whole number). query: contains (text). nin/none/unset also match issues with no value. Example: {\"or\":[{\"field\":\"assignee\",\"op\":\"in\",\"value\":[\"me\"]},{\"field\":\"priority\",\"op\":\"in\",\"value\":[1]}]}",
+            "type": "object"
+          },
+          "includeArchived": {
+            "description": "include archived rows (default false)",
+            "type": "boolean"
+          },
+          "label": {
+            "description": "label names, comma-separated",
+            "type": "string"
+          },
+          "measure": {
+            "description": "default count; the time measures are in seconds",
+            "enum": [
+              "count",
+              "estimate",
+              "cycleTime",
+              "leadTime",
+              "triageTime",
+              "age"
+            ],
+            "type": "string"
+          },
+          "parentId": {
+            "description": "parent issue identifier or id (the sub-issues of one issue)",
+            "type": "string"
+          },
+          "points": {
+            "description": "also one point per issue (needs cycleTime, leadTime, triageTime or age); up to 1000, so use it sparingly",
+            "type": "boolean"
+          },
+          "priority": {
+            "description": "0 none, 1 urgent, 2 high, 3 medium, 4 low",
+            "type": "integer"
+          },
+          "product": {
+            "description": "product slug or id",
+            "type": "string"
+          },
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          },
+          "query": {
+            "description": "substring of title or description (a filter only; no text comes back)",
+            "type": "string"
+          },
+          "segment": {
+            "description": "the colour; must differ from slice",
+            "enum": [
+              "none",
+              "team",
+              "state",
+              "stateType",
+              "assignee",
+              "creator",
+              "label",
+              "project",
+              "milestone",
+              "cycle",
+              "priority",
+              "created",
+              "completed"
+            ],
+            "type": "string"
+          },
+          "slice": {
+            "description": "the x axis (default none: one total)",
+            "enum": [
+              "none",
+              "team",
+              "state",
+              "stateType",
+              "assignee",
+              "creator",
+              "label",
+              "project",
+              "milestone",
+              "cycle",
+              "priority",
+              "created",
+              "completed"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "description": "state names, comma-separated",
+            "type": "string"
+          },
+          "stateType": {
+            "description": "triage, backlog, unstarted, started, completed, canceled (comma-separated)",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "list_releases",
+      "description": "List a team's releases (LAUN-398), newest first: id, name, version, stageId, issueCount. Optionally one stage (by name or id). Also returns the team's pipeline stages as `stages` so a stage name maps to its id. Read only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page",
+            "type": "string"
+          },
+          "limit": {
+            "description": "page size, 1-200 (default 50)",
+            "type": "integer"
+          },
+          "stage": {
+            "description": "only releases in this stage (name or id)",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "get_release",
+      "description": "Read one release with its linked issues (identifier, title, state) and its release notes (markdown made on read). Read only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "release id, from list_releases",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "save_release",
+      "description": "Create a release (no id: name and version required; it starts in `stage`, or the first stage) or update one (id: name, version, stage). `issues` links issues of the team by identifier (up to 100). Entering a stage with a target state moves the linked issues forward only. Create plus link is not atomic: if the link fails the release exists and the error names its id, so retry with that id. A version the team already has is refused. Deleting a release and changing the pipeline are admin routes with no MCP tool.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "release id; omit to create",
+            "type": "string"
+          },
+          "issues": {
+            "description": "identifiers of issues of this team to link (e.g. LAUN-12)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "1 to 100 characters",
+            "type": "string"
+          },
+          "stage": {
+            "description": "pipeline stage name or id",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          },
+          "version": {
+            "description": "1 to 64 characters, no spaces, unique per team",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "get_triage_settings",
+      "description": "Read a team's Triage settings (LAUN-391): whether Triage is on, whether accepting needs a priority, the duty mode (none, assign, notify), the rotation (none, day, week; UTC) and the duty list with who is on duty now. Read only. Changing them is an admin route with no MCP tool.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "list_triage_rules",
+      "description": "List a team's Triage rules and the mode (first: the first matching rule runs; all: every matching rule runs in order). Each rule has its conditions (match), its actions (set) and a problem word when it no longer works. Human tokens only: an agent token gets 403. Changing the rules is an admin route and has no tool.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "list_recurring_issues",
+      "description": "List a team's recurring issues (schedules that make an issue every day, week or month). Human tokens only: an agent token gets 403. Returns {items}.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "save_recurring_issue",
+      "description": "Create a recurring issue (no id) or update one (id). On update, absent fields are left alone and null clears. The job makes one issue per due time, in the team's time zone, with these fields. Pause with paused: true. Human tokens only: an agent token gets 403.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee": {
+            "description": "username, display name, email or `me`; null unassigns",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "description": "markdown",
+            "type": "string"
+          },
+          "dueInDays": {
+            "description": "days after the day an issue is made, 0-365; null: no due date",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "estimate": {
+            "description": "points, 0-1000",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "frequency": {
+            "description": "required to create",
+            "enum": [
+              "daily",
+              "weekly",
+              "monthly"
+            ],
+            "type": "string"
+          },
+          "fromIssue": {
+            "description": "create only: an issue of the team whose title, description, priority, estimate, assignee and labels fill the fields left out",
+            "type": "string"
+          },
+          "id": {
+            "description": "id of the schedule to update; omit to create",
+            "type": "string"
+          },
+          "interval": {
+            "description": "every N days, weeks or months (default 1; at most 365 daily, 52 weekly, 12 monthly)",
+            "type": "integer"
+          },
+          "labels": {
+            "description": "label names or ids for every new issue; REPLACES the set; null clears",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "paused": {
+            "description": "true pauses, false resumes",
+            "type": "boolean"
+          },
+          "priority": {
+            "description": "0 none, 1 urgent, 2 high, 3 medium, 4 low",
+            "type": "integer"
+          },
+          "runTime": {
+            "description": "HH:MM (24 hours) in the team's time zone (default 00:01)",
+            "type": "string"
+          },
+          "startDate": {
+            "description": "YYYY-MM-DD in the team's time zone (default today)",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          },
+          "title": {
+            "description": "required to create unless fromIssue is given",
+            "type": "string"
+          },
+          "waitForDone": {
+            "description": "true: make no new issue while the last one made is neither completed nor canceled",
+            "type": "boolean"
+          },
+          "weekdays": {
+            "description": "weekly only: weekdays as mon, tue, wed, thu, fri, sat, sun; [] goes back to the weekday of startDate",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "delete_recurring_issue",
+      "description": "Delete a recurring issue. The issues it already made stay. Human tokens only: an agent token gets 403.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "id of the schedule",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "react",
+      "description": "Add your emoji reaction to an issue, a comment or a project update, or remove it (remove: true). Name exactly one target. One emoji only (a skin tone or a ZWJ sequence counts as one); no custom emoji. A repeat or removing nothing changes nothing. Returns the target's reaction groups. Reactions notify nobody.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "commentId": {
+            "description": "comment id (a comment of an issue or of a document)",
+            "type": "string"
+          },
+          "emoji": {
+            "description": "one emoji, for example 👍",
+            "type": "string"
+          },
+          "issue": {
+            "description": "same as issueId",
+            "type": "string"
+          },
+          "issueId": {
+            "description": "issue identifier or id",
+            "type": "string"
+          },
+          "project": {
+            "description": "project name or id (with projectUpdateId)",
+            "type": "string"
+          },
+          "projectUpdateId": {
+            "description": "project update id, from list_project_updates (with project)",
+            "type": "string"
+          },
+          "remove": {
+            "description": "remove your reaction instead of adding it (default false)",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "emoji"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_customers",
+      "description": "List customers by name with their visible request count (LAUN-287). With `customer`, list that customer's requests instead (newest first; each names its issue and the issue's state). With `issue`, list the requests attached to that issue; with `project`, those of that project. Name at most one of customer, issue and project. Requests on issues or projects you cannot see are left out.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "customer": {
+            "description": "customer id or exact name: list its requests",
+            "type": "string"
+          },
+          "issue": {
+            "description": "issue identifier or id: list the requests attached to it",
+            "type": "string"
+          },
+          "owner": {
+            "description": "owner username or `me`",
+            "type": "string"
+          },
+          "project": {
+            "description": "project name or id: list the requests attached to it",
+            "type": "string"
+          },
+          "query": {
+            "description": "text in the customer name or a domain",
+            "type": "string"
+          },
+          "status": {
+            "description": "customer status",
+            "enum": [
+              "prospect",
+              "active",
+              "churned"
+            ],
+            "type": "string"
+          },
+          "tier": {
+            "description": "exact tier, ignoring case",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    {
+      "name": "save_customer_request",
+      "description": "Record a customer request, or change one (pass `id`). A new request needs `customer` (id or exact name) and `body`; attach it to one `issue` or one `project`, or to neither. With `id`, `issue` or `project` moves it (an empty string detaches). Customers are made in the web app. Requester names and addresses are personal data: record only what the customer gave you.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "description": "the request text, at most 10000 characters",
+            "type": "string"
+          },
+          "customer": {
+            "description": "customer id or exact name (create only)",
+            "type": "string"
+          },
+          "id": {
+            "description": "request id to change; omit to create",
+            "type": "string"
+          },
+          "important": {
+            "description": "mark the request important",
+            "type": "boolean"
+          },
+          "issue": {
+            "description": "issue identifier or id to attach to",
+            "type": "string"
+          },
+          "project": {
+            "description": "project name or id to attach to",
+            "type": "string"
+          },
+          "requesterEmail": {
+            "description": "who asked, email address",
+            "type": "string"
+          },
+          "requesterName": {
+            "description": "who asked",
+            "type": "string"
+          },
+          "sourceUrl": {
+            "description": "link to the source (an http or https URL); never fetched",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "create_issues",
+      "description": "Create 1 to 50 issues of ONE team in one transaction (all or none), with shared properties. For sub-issues from a checklist, give parentId: every issue is a sub-issue of it. An item's parentIndex (0-based, an EARLIER item) nests it under that item. One issue.created event per issue. Returns {items: [the new issues]} in request order. A bad item refuses the whole request.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "assignee": {
+            "description": "username, email, name or me",
+            "type": "string"
+          },
+          "dueDate": {
+            "description": "YYYY-MM-DD",
+            "type": "string"
+          },
+          "issues": {
+            "description": "the issues to create (1 to 50)",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "description": {
+                  "description": "markdown",
+                  "type": "string"
+                },
+                "parentIndex": {
+                  "description": "0-based index of an earlier item that is this issue's parent",
+                  "type": "integer"
+                },
+                "title": {
+                  "description": "1 to 500 characters",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "title"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "labels": {
+            "description": "label names or ids",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parentId": {
+            "description": "identifier or id of the parent of every issue without a parentIndex",
+            "type": "string"
+          },
+          "priority": {
+            "description": "0 none, 1 urgent, 2 high, 3 medium, 4 low",
+            "type": "integer"
+          },
+          "project": {
+            "description": "project name or id",
+            "type": "string"
+          },
+          "state": {
+            "description": "state name or id for every issue (default: the team's default state)",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id (default LAUNCHPAD_TEAM)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "issues"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "triage_issue",
+      "description": "Decide a Triage issue (a state of type triage): accept (moves to the team's default state), decline (to the team's Canceled state) or duplicate (links it to duplicateOf and moves it to the team's Duplicate state; comments, attachments and relations stay on it unless carryOver copies them to the original); undo reverses YOUR last decision while the state is unchanged (refused when it carried things over). An optional comment is posted before the move. An issue that is not in Triage, or is archived, is a conflict. There is no snooze tool: a triage snooze is a person's private row.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "the decision",
+            "enum": [
+              "accept",
+              "decline",
+              "duplicate",
+              "undo"
+            ],
+            "type": "string"
+          },
+          "carryOver": {
+            "description": "duplicate only: copy these to the original (nothing is moved or deleted): comments, attachments, relations, followers",
+            "items": {
+              "enum": [
+                "comments",
+                "attachments",
+                "relations",
+                "followers"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "comment": {
+            "description": "optional: why; posted as a comment by you (markdown)",
+            "type": "string"
+          },
+          "duplicateOf": {
+            "description": "the original issue identifier or id; required for duplicate, refused otherwise",
+            "type": "string"
+          },
+          "issueId": {
+            "description": "issue identifier or id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "issueId",
+          "action"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "move_issue",
+      "description": "Move an issue to another team (LAUN-256). It gets the new team's key and a new number; the old identifier keeps opening it. The state is mapped by name and type, team labels by name, and the cycle is dropped (an unmatched label, the cycle and subscribers who cannot see the new team are listed in dropped). The assignee, project, comments and relations stay. A team you cannot see, or that does not exist, is a validation error; an archived issue is a conflict. The same team is a no-op (moved: false). Returns {issue, moved, fromIdentifier, dropped, previous}; to undo, call move_issue again with previous.teamId.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cycleId": {
+            "description": "optional: a cycle id of the target team (for an undo)",
+            "type": "string"
+          },
+          "issueId": {
+            "description": "issue identifier (old identifiers work) or id",
+            "type": "string"
+          },
+          "labels": {
+            "description": "optional: label names or ids of the target team; REPLACES the mapped set",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "optional: state name or id in the target team (else mapped by name and type)",
+            "type": "string"
+          },
+          "team": {
+            "description": "the target team key, name or id",
+            "type": "string"
+          },
+          "version": {
+            "description": "optional compare-and-swap on the issue version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "issueId",
+          "team"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "resolve_comment",
+      "description": "Resolve a comment thread on an issue or a document, or reopen it (resolved: false). commentId is the first comment of the thread (a reply is refused). Resolving a resolved thread changes nothing. Notifies nobody.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "commentId": {
+            "description": "id of the first comment of the thread (on an issue or a document)",
+            "type": "string"
+          },
+          "resolved": {
+            "description": "true (default) resolves, false reopens",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "commentId"
         ],
         "type": "object"
       },
@@ -1078,6 +2623,152 @@
       },
       "annotations": {
         "readOnlyHint": false
+      }
+    },
+    {
+      "name": "save_milestone",
+      "description": "Create a milestone in a project (no id) or update one (id). On update, absent fields are left alone and null clears description and targetDate.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "description": "markdown",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "milestone id to update; omit to create",
+            "type": "string"
+          },
+          "name": {
+            "description": "required to create",
+            "type": "string"
+          },
+          "project": {
+            "description": "project name or id; required to create, not allowed on an update (a milestone cannot move)",
+            "type": "string"
+          },
+          "sortOrder": {
+            "description": "position among the project's milestones",
+            "type": "number"
+          },
+          "targetDate": {
+            "description": "YYYY-MM-DD",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "save_cycle",
+      "description": "Update a cycle's name, description or dates. It cannot create a cycle (the cycle job does) and cannot complete or delete one (admin only). startsAt only before the cycle starts; endsAt only before it ends.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "description": "markdown",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endsAt": {
+            "description": "RFC 3339 time or YYYY-MM-DD team day",
+            "type": "string"
+          },
+          "id": {
+            "description": "cycle id, cycle number, or `active`; a number or `active` is read in the team",
+            "type": "string"
+          },
+          "name": {
+            "description": "null resets the default name",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "startsAt": {
+            "description": "RFC 3339 time or YYYY-MM-DD team day",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id for a number or `active` (default LAUNCHPAD_TEAM); an error with a cycle id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "save_issue_label",
+      "description": "Create an issue label: org-wide, or a team label with team. A label cannot be edited or deleted here. Use list_issue_labels first: a name already used in the same scope is a conflict.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "description": "#rrggbb (default #95a2b3)",
+            "type": "string"
+          },
+          "description": {
+            "description": "what the label means",
+            "type": "string"
+          },
+          "name": {
+            "description": "1-100 characters, no commas",
+            "type": "string"
+          },
+          "team": {
+            "description": "team key, name or id: makes a team label; omit for an org-wide label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false
+      }
+    },
+    {
+      "name": "list_project_labels",
+      "description": "List the org's project labels (name, color, optional group parentId). The label set is managed by org admins in Settings; use the names in save_project labels.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page",
+            "type": "string"
+          },
+          "limit": {
+            "description": "page size, 1-250 (default 50; larger values are cut to 250)",
+            "type": "integer"
+          },
+          "name": {
+            "description": "substring of the label name",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
       }
     }
   ]

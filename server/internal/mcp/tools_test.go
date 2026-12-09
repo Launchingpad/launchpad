@@ -117,6 +117,7 @@ func TestToolsList_Golden(t *testing.T) {
 	}{
 		{ProfileFull, "tools_full.golden.json"},
 		{ProfileReviewer, "tools_reviewer.golden.json"},
+		{ProfileReadOnly, "tools_readonly.golden.json"},
 	} {
 		t.Run(string(tt.profile), func(t *testing.T) {
 			s := newSession(t, tt.profile, newFakeAPI(t, nil))

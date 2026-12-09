@@ -136,3 +136,64 @@ func TestDueAtOrBefore_BiweeklyParityIsPinned(t *testing.T) {
 		}
 	}
 }
+
+// LAUN-280: the overdue rule is "no update since the PREVIOUS due time".
+func TestOverdueAt(t *testing.T) {
+	ptr := func(x time.Time) *time.Time { return &x }
+	fri := UpdateSchedule{Frequency: FreqWeekly, Weekday: 5, Hour: 9}
+	now := tm(2026, 10, 31, 12, 0) // Saturday; due Oct 30 09:00, previous due Oct 23 09:00
+	for _, c := range []struct {
+		name string
+		s    UpdateSchedule
+		loc  *time.Location
+		now  time.Time
+		last *time.Time
+		want bool
+	}{
+		{"no update ever", fri, time.UTC, now, nil, true},
+		{"just before the previous due time", fri, time.UTC, now, ptr(tm(2026, 10, 23, 8, 59)), true},
+		{"at the previous due time", fri, time.UTC, now, ptr(tm(2026, 10, 23, 9, 0)), false},
+		{"just after the previous due time", fri, time.UTC, now, ptr(tm(2026, 10, 23, 9, 1)), false},
+		{"an update after the due time", fri, time.UTC, now, ptr(tm(2026, 10, 30, 10, 0)), false},
+		{"no schedule", UpdateSchedule{Frequency: FreqNone, Weekday: 5, Hour: 9}, time.UTC, now, nil, false},
+		// DST ends Sun 2026-11-01 in New York: due Nov 1 09:00 EST, previous Oct 25 09:00 EDT = 13:00Z.
+		{"DST: before the previous due instant", UpdateSchedule{Frequency: FreqWeekly, Weekday: 0, Hour: 9},
+			mustLoc(t, "America/New_York"), tm(2026, 11, 2, 17, 0), ptr(tm(2026, 10, 25, 12, 59)), true},
+		{"DST: at the previous due instant", UpdateSchedule{Frequency: FreqWeekly, Weekday: 0, Hour: 9},
+			mustLoc(t, "America/New_York"), tm(2026, 11, 2, 17, 0), ptr(tm(2026, 10, 25, 13, 0)), false},
+		// Biweekly: due weeks are Oct 23 and Nov 6 (T30 pins it).
+		{"biweekly: update since Oct 23", UpdateSchedule{Frequency: FreqBiweekly, Weekday: 5, Hour: 9}, time.UTC,
+			tm(2026, 11, 7, 12, 0), ptr(tm(2026, 10, 23, 9, 0)), false},
+		{"biweekly: nothing since Oct 23", UpdateSchedule{Frequency: FreqBiweekly, Weekday: 5, Hour: 9}, time.UTC,
+			tm(2026, 11, 7, 12, 0), ptr(tm(2026, 10, 22, 9, 0)), true},
+		// Monthly: first Friday; Nov 6 is due, the previous is Oct 2.
+		{"monthly: update since Oct 2", UpdateSchedule{Frequency: FreqMonthly, Weekday: 5, Hour: 9}, time.UTC,
+			tm(2026, 11, 7, 12, 0), ptr(tm(2026, 10, 2, 9, 0)), false},
+		{"monthly: nothing since Oct 2", UpdateSchedule{Frequency: FreqMonthly, Weekday: 5, Hour: 9}, time.UTC,
+			tm(2026, 11, 7, 12, 0), ptr(tm(2026, 10, 2, 8, 0)), true},
+	} {
+		if got := c.s.overdueAt(c.loc, c.now, c.last); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestOverdueCandidate(t *testing.T) {
+	arch := tm(2026, 10, 1, 0, 0)
+	sched := UpdateSchedule{Frequency: FreqWeekly, Weekday: 5, Hour: 9}
+	for _, c := range []struct {
+		name string
+		p    Project
+		want bool
+	}{
+		{"open", Project{State: "started", UpdateSchedule: sched}, true},
+		{"archived", Project{State: "started", ArchivedAt: &arch, UpdateSchedule: sched}, false},
+		{"completed", Project{State: "completed", UpdateSchedule: sched}, false},
+		{"canceled", Project{State: "canceled", UpdateSchedule: sched}, false},
+		{"no schedule", Project{State: "started", UpdateSchedule: UpdateSchedule{Frequency: FreqNone}}, false},
+	} {
+		if got := overdueCandidate(c.p); got != c.want {
+			t.Errorf("%s: got %v", c.name, got)
+		}
+	}
+}

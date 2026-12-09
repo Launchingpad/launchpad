@@ -222,9 +222,19 @@ func (c *Client) Patch(ctx context.Context, path string, body, out any) error {
 	return c.do(ctx, http.MethodPatch, c.base, path, nil, body, out)
 }
 
+// Put calls PUT {org}/{path} with body as JSON.
+func (c *Client) Put(ctx context.Context, path string, body, out any) error {
+	return c.do(ctx, http.MethodPut, c.base, path, nil, body, out)
+}
+
 // Delete calls DELETE {org}/{path}.
 func (c *Client) Delete(ctx context.Context, path string) error {
 	return c.do(ctx, http.MethodDelete, c.base, path, nil, nil, nil)
+}
+
+// DeleteWith calls DELETE {org}/{path}?{q} and decodes the body into out.
+func (c *Client) DeleteWith(ctx context.Context, path string, q url.Values, out any) error {
+	return c.do(ctx, http.MethodDelete, c.base, path, q, nil, out)
 }
 
 // transport returns the client's transport, for tests.
@@ -324,7 +334,7 @@ func CheckCredential(ctx context.Context, c *Client, profile Profile, log *slog.
 		return
 	}
 	log.Info("credential ok", "user", me.Username, "scopes", strings.Join(me.Scopes, ","))
-	if profile == ProfileReviewer && slices.ContainsFunc(me.Scopes, func(s string) bool { return s != "read" }) {
-		log.Warn("reviewer profile is running with a token that can write; mint a read-scoped token for reviewers")
+	if (profile == ProfileReviewer || profile == ProfileReadOnly) && slices.ContainsFunc(me.Scopes, func(s string) bool { return s != "read" }) {
+		log.Warn("the " + string(profile) + " profile is running with a token that can write; mint a read-scoped token for it")
 	}
 }

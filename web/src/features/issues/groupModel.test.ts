@@ -152,3 +152,32 @@ describe('the stored group-by', () => {
     expect(reconcile(K, []).push).toContainEqual(expect.objectContaining({ place: 'b', groupBy: 'label' }));
   });
 });
+
+describe('group by milestone (LAUN-279)', () => {
+  it('makes a column for each milestone in list order, then the no-milestone column', () => {
+    const issues = [
+      makeIssue(1, { milestoneId: 'm2' }),
+      makeIssue(2, { milestoneId: null }),
+      makeIssue(3, { milestoneId: 'gone' }),
+    ];
+    const cols = boardGroups(
+      'milestone',
+      issues,
+      {
+        states,
+        members: [],
+        labels: [],
+        projects: [],
+        milestones: [
+          { id: 'm2', name: 'Zed', type: 'started', color: '#f2c94c' },
+          { id: 'm1', name: 'Alpha', type: 'unstarted', color: '#e2e2e2' },
+        ],
+      },
+      'manual',
+    );
+    expect(cols.map((c) => c.name)).toEqual(['Zed', 'Alpha', 'Other milestone', 'No milestone']);
+    expect(cols.map((c) => c.issues.length)).toEqual([1, 0, 1, 1]);
+    expect(cols[0]!.type).toBe('started');
+    expect(groupKeyOf('milestone', issues[1]!)).toBe(NONE_KEY);
+  });
+});

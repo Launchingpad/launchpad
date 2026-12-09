@@ -21,6 +21,23 @@ func (s *Server) listMyGitAccounts(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, out)
 }
 
+// listMyReviews is the Reviews page (LAUN-309, decisions-T57): a filter over
+// the change requests of the caller's visible teams. Human only.
+func (s *Server) listMyReviews(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	f, err := tracker.ParseReviewFilter(r.URL.Query())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out, err := s.svc.ListMyReviews(r.Context(), o, p.UserID, f)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) putMyGitAccount(w http.ResponseWriter, r *http.Request) {
 	o, p := ctxOrgPrincipal(r)
 	id, err := pathUUID(r, "integration")

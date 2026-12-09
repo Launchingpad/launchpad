@@ -74,7 +74,7 @@ describe('OrgEvents (SSE)', () => {
     events.start();
     for (let i = 1; i <= 20; i++) FakeEventSource.last!.emit('issue.updated', ev(i, 'issue.updated'));
     vi.advanceTimersByTime(100);
-    expect(spy).toHaveBeenCalledTimes(6); // lists + details + subscription + project lists, team lists and details (LAUN-170), once
+    expect(spy).toHaveBeenCalledTimes(9); // lists + details + subscription + cycle capacity (LAUN-270) + project lists, team lists and details (LAUN-170) + milestones (LAUN-279) + initiatives (LAUN-271), once
     events.stop();
   });
 
@@ -188,6 +188,19 @@ describe('OrgEvents (SSE)', () => {
     }
   });
 
+  it('label.updated and label.deleted refresh the label list and the issues that carry labels (LAUN-406)', () => {
+    for (const type of ['label.updated', 'label.deleted'] as const) {
+      const qc = new QueryClient();
+      const ks = [keys.labels('orbit'), keys.issues('orbit'), keys.issueDetails('orbit')];
+      const other = keys.labels('other');
+      for (const k of [...ks, other]) qc.setQueryData(k, {});
+      invalidateForEvent(qc, 'orbit', { type });
+      for (const k of ks) expect(qc.getQueryState(k)?.isInvalidated, `${type} ${k.join('/')}`).toBe(true);
+      expect(qc.getQueryState(other)?.isInvalidated).toBe(false);
+      expect(EVENT_TYPES).toContain(type);
+    }
+  });
+
   it('project.deleted refreshes the project lists and details and the issue lists (LAUN-191)', () => {
     const qc = new QueryClient();
     const ks = [
@@ -212,6 +225,14 @@ describe('OrgEvents (SSE)', () => {
     invalidateForEvent(qc, 'orbit', { type: 'attachment.created' });
     expect(qc.getQueryState(keys.issue('orbit', 'ORB-1'))?.isInvalidated).toBe(true);
     expect(EVENT_TYPES).toContain('attachment.created');
+  });
+
+  it('refreshes an open issue when an attachment is deleted (LAUN-331)', () => {
+    const qc = new QueryClient();
+    qc.setQueryData(keys.issue('orbit', 'ORB-1'), { identifier: 'ORB-1' });
+    invalidateForEvent(qc, 'orbit', { type: 'attachment.deleted' });
+    expect(qc.getQueryState(keys.issue('orbit', 'ORB-1'))?.isInvalidated).toBe(true);
+    expect(EVENT_TYPES).toContain('attachment.deleted');
   });
 
   it('team.updated and every product event refetch the teams list; product events also the product list (LAUN-64)', () => {

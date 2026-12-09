@@ -19,9 +19,11 @@ export function SettingsLayout() {
   if (
     path.endsWith('/settings/notifications') ||
     path.endsWith('/settings/sessions') ||
+    path.endsWith('/settings/profile') || // LAUN-298
     path.endsWith('/settings/connected-accounts') ||
     path.endsWith('/settings/mobile-devices') ||
     path.endsWith('/settings/personal-webhooks') ||
+    path.endsWith('/settings/calendar') ||
     path.endsWith('/settings')
   )
     return (

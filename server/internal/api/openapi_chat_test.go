@@ -58,9 +58,9 @@ func TestOpenAPIChatSchemasMatchModels(t *testing.T) {
 			t.Errorf("%s.webhookUrl is not writeOnly", n)
 		}
 	}
-	// The event list of the schemas is the notify event list.
+	// The event list of the schemas is the chat event list (not project_follow, decisions-T73 #11).
 	var want []string
-	for _, e := range notify.Events {
+	for _, e := range notify.ChatEvents {
 		want = append(want, string(e))
 	}
 	for _, n := range []string{"ChatService", "ChatServiceCreate", "ChatServicePatch"} {

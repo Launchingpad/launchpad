@@ -149,7 +149,7 @@ describe('cycle list page', () => {
       'href',
       '/orbit/team/ORB/cycle/3',
     );
-    expect(await within(current).findByText('50% (2/4)')).toBeInTheDocument();
+    expect(await within(current).findByText('50% (2/4 issues)')).toBeInTheDocument();
     const order = screen.getAllByRole('region').map((r) => r.getAttribute('aria-label'));
     expect(order.indexOf('Current')).toBeLessThan(order.indexOf('Next'));
     expect(order.indexOf('Next')).toBeLessThan(order.indexOf('Past'));
@@ -163,7 +163,7 @@ describe('cycle list page', () => {
     renderApp('/orbit/team/ORB/cycles');
     expect(await screen.findByRole('link', { name: 'Cycle 3 Current' })).toBeInTheDocument();
     expect(callsTo(api, 'GET', '/cycles')[0]!.url.searchParams.get('team')).toBe('ORB');
-    await screen.findByText('50% (2/4)');
+    await screen.findByText('50% (2/4 issues)');
     const asked = callsTo(api, 'GET', '/snapshots').map((c) => c.params.cycle);
     expect(asked).not.toContain('cy4');
     expect(asked).toContain('cy3');
@@ -752,7 +752,7 @@ describe('cycle page filters and view (LAUN-18)', () => {
       'GET /api/v1/orgs/:org/issues': () => ({ json: page([makeIssue(1)]) }),
     });
     renderApp('/orbit/team/ORB/cycle/3?state=Done&priority=1');
-    expect(await screen.findByText(/50% done \(2\/4\)/)).toBeInTheDocument();
+    expect(await screen.findByText(/50% done \(2\/4 issues\)/)).toBeInTheDocument();
     await screen.findByRole('region', { name: 'Backlog' });
     // one filtered row, none done: a head built from the rows would say 0% (0/1)
     expect(screen.queryByText(/\(0\/1\)/)).not.toBeInTheDocument();

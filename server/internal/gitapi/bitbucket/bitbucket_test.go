@@ -779,7 +779,9 @@ func TestChangesCarryTheReview(t *testing.T) {
 			return false
 		}
 		js(w, 200, rv{"values": []any{
-			cloudPR(1, []any{rv{"approved": true, "state": "approved"}, rv{"approved": false, "state": nil}}),
+			cloudPR(1, []any{rv{"approved": true, "state": "approved", "role": "REVIEWER", "user": rv{"nickname": "Review-Er", "account_id": "5:a"}},
+				rv{"approved": false, "state": nil, "role": "PARTICIPANT", "user": rv{"nickname": "just-a-commenter"}},
+				rv{"approved": false, "state": nil, "role": "REVIEWER", "user": rv{"account_id": "5:b"}}}),
 			cloudPR(2, []any{rv{"approved": true, "state": "approved"}, rv{"approved": false, "state": "changes_requested"}}),
 			cloudPR(3, []any{}),
 			cloudPR(4, nil),
@@ -798,6 +800,12 @@ func TestChangesCarryTheReview(t *testing.T) {
 			t.Errorf("cloud %d: known %v review %q, want %v %q", i+1, it.ReviewKnown, it.Review, w.known, w.review)
 		}
 	}
+	if it := pg.Items[0]; !it.ReviewersKnown || strings.Join(it.Reviewers, ",") != "5:b" {
+		t.Errorf("cloud reviewers = %v (known %v)", it.Reviewers, it.ReviewersKnown)
+	}
+	if it := pg.Items[3]; it.ReviewersKnown {
+		t.Errorf("cloud without participants: known")
+	}
 
 	const repoP = "/rest/api/1.0/projects/PRJ/repos/app"
 	withReviewers := func(id int, reviewers any) rv {
@@ -812,7 +820,7 @@ func TestChangesCarryTheReview(t *testing.T) {
 			return false
 		}
 		js(w, 200, rv{"isLastPage": true, "values": []any{
-			withReviewers(1, []any{rv{"approved": true, "status": "APPROVED"}, rv{"approved": false, "status": "UNAPPROVED"}}),
+			withReviewers(1, []any{rv{"approved": true, "status": "APPROVED", "user": rv{"slug": "Review-Er", "name": "review-er"}}, rv{"approved": false, "status": "UNAPPROVED", "user": rv{"name": "second"}}}),
 			withReviewers(2, []any{rv{"approved": true, "status": "APPROVED"}, rv{"approved": false, "status": "NEEDS_WORK"}}),
 			withReviewers(3, []any{rv{"approved": false, "status": "UNAPPROVED"}}),
 			withReviewers(4, nil),
@@ -830,5 +838,8 @@ func TestChangesCarryTheReview(t *testing.T) {
 		if it := pg.Items[i]; it.ReviewKnown != w.known || it.Review != w.review {
 			t.Errorf("dc %d: known %v review %q, want %v %q", i+1, it.ReviewKnown, it.Review, w.known, w.review)
 		}
+	}
+	if it := pg.Items[0]; !it.ReviewersKnown || strings.Join(it.Reviewers, ",") != "second" {
+		t.Errorf("dc reviewers = %v (known %v)", it.Reviewers, it.ReviewersKnown)
 	}
 }

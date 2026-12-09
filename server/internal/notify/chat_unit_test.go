@@ -350,6 +350,9 @@ func TestChatText_StateNameEscaping(t *testing.T) {
 	}
 	for _, c := range cases {
 		for _, kind := range notify.ChatKinds {
+			if kind == notify.ChatTeams {
+				continue // its own markdown rules: TestChatText_TeamsEscaping
+			}
 			want := c.plain
 			switch kind {
 			case notify.ChatSlack:
@@ -366,6 +369,9 @@ func TestChatText_StateNameEscaping(t *testing.T) {
 	}
 	long := strings.Repeat("é", 500)
 	for _, kind := range notify.ChatKinds {
+		if kind == notify.ChatTeams {
+			continue
+		}
 		got := notify.ChatText(kind, notify.ChatMessage{Event: notify.EventStateChange, Identifier: "A-1", Link: link, FromState: long, ToState: "Done"})
 		if want := wrap(kind, strings.Repeat("é", notify.MaxStateNameRunes-1)+"…"); got != want {
 			t.Errorf("%s: long name: got %q want %q", kind, got, want)

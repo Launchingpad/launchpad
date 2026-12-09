@@ -20,10 +20,47 @@ const (
 	// EventProjectUpdateDue (LAUN-196): the lead of a project is reminded to
 	// post an update. It is about a project, not an issue, and has no team level.
 	EventProjectUpdateDue Event = "project_update_due"
+	// EventChangeRequest (LAUN-311, decisions-T68): a change request linked to
+	// the issue was approved, got changes requested, was merged or was closed.
+	// The recipient is the issue's assignee, never a member picked by a git
+	// handle claim. The data holds one outcome word. Chat services do not
+	// offer it (ChatEvents).
+	EventChangeRequest Event = "change_request"
+	// EventProjectFollow (LAUN-277, decisions-T73): something happened in a
+	// project the person follows (a new issue, a completed or canceled issue,
+	// a new project update, a changed description). One setting for the four
+	// choices; the choices are per follow. A project has no single team, so it
+	// has no team level.
+	EventProjectFollow Event = "project_follow"
+	// EventPulseSummary (LAUN-296, decisions-T87): the daily or weekly Pulse
+	// summary. It is about no issue and no project, and has no team level.
+	EventPulseSummary Event = "pulse_summary"
 )
 
-// Events lists every event.
-var Events = []Event{EventAssigned, EventMention, EventComment, EventStateChange, EventNewIssue, EventProjectUpdateDue}
+// Events lists every notification event: the ones a person sets.
+var Events = []Event{EventAssigned, EventMention, EventComment, EventStateChange, EventNewIssue, EventProjectUpdateDue, EventChangeRequest, EventProjectFollow, EventPulseSummary}
+
+// ChatEvents lists the events a chat service may choose (decisions-T37). It
+// lacks change_request and project_follow: both are a person's own notification
+// (decisions-T68, decisions-T73 #11): a shared channel never gets them.
+var ChatEvents = []Event{EventAssigned, EventMention, EventComment, EventStateChange, EventNewIssue, EventProjectUpdateDue}
+
+// Outcomes are the fixed words of a change_request notification.
+const (
+	OutcomeApproved         = "approved"
+	OutcomeChangesRequested = "changes_requested"
+	OutcomeMerged           = "merged"
+	OutcomeClosed           = "closed"
+)
+
+// ValidOutcome reports whether s is a change_request outcome word.
+func ValidOutcome(s string) bool {
+	switch s {
+	case OutcomeApproved, OutcomeChangesRequested, OutcomeMerged, OutcomeClosed:
+		return true
+	}
+	return false
+}
 
 // ParseEvent returns the event named s.
 func ParseEvent(s string) (Event, bool) {
@@ -59,7 +96,7 @@ type Defaults struct{ Email, Inbox, Push bool }
 // team follow; that is the consumer's rule, not a setting.
 func DefaultFor(e Event) Defaults {
 	switch e {
-	case EventStateChange, EventNewIssue:
+	case EventStateChange, EventNewIssue, EventChangeRequest, EventProjectFollow, EventPulseSummary:
 		return Defaults{Email: false, Inbox: true}
 	default: // assigned, mention, comment, project_update_due
 		return Defaults{Email: true, Inbox: true}

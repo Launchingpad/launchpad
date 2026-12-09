@@ -409,7 +409,8 @@ route or query forgets it.
     smoke agent keeps `all`.
 32. **A PAT never exceeds its owner.** The visible set comes from the token's
     user at request time (#13). `api_tokens` gets no team column. A narrowing
-    "this token sees only team X" is a different feature (open point I).
+    "this token sees only team X" is a different feature (open point I;
+    made in `decisions-T67-token-teams.md`, which only narrows).
     `server mint-token` mints for any active member: the token sees what the
     member sees. A web session is the user's own, so the same.
 33. **`GET /users` shows access to admins only.** The `Member` object gets
@@ -3437,7 +3438,7 @@ Both reviewers asked for these; each has a test.
   answer for that identifier (and only when its identifier matches), so a
   reset never shows it again. The cycle, project and team pages hold no copy
   after a reset (they read the reset queries; the team and cycle pages test
-  the fresh team list). The web has no document page.
+  the fresh team list). The web had no document page then (T122 added one).
 - **An access change while the stream is down (B-M2).** The server
   compares access with what it read when a connection opened, so a change
   made in the gap sends no `access`. `OrgEvents` now marks a reconnect after

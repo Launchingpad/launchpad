@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 
 	"devops/internal/auth"
 	"devops/internal/dbq"
+	"devops/internal/httpx"
 	"devops/internal/netguard"
 	"devops/internal/netguard/netguardtest"
 	"devops/internal/notify"
@@ -900,6 +902,7 @@ func TestChat_CreatePatchRules(t *testing.T) {
 		"slack as discord": {Name: "x", TeamID: tm, Kind: "discord", WebhookURL: hookURL},
 		"private custom":   {Name: "x", TeamID: tm, Kind: "custom", WebhookURL: "https://10.0.0.5/hook"},
 		"bad event":        {Name: "x", TeamID: tm, Kind: "slack", WebhookURL: hookURL, Events: []string{"bogus"}},
+		"change request":   {Name: "x", TeamID: tm, Kind: "slack", WebhookURL: hookURL, Events: []string{"change_request"}}, // LAUN-311: not a chat event
 	} {
 		if _, err := create(in); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -1367,5 +1370,147 @@ func TestChat_RateLimitedServiceIsSkippedForThePass(t *testing.T) {
 		if r.State == "pending" && r.LastErr == "" && r.Attempts != 0 {
 			t.Fatalf("a released row used an attempt: %+v", r)
 		}
+	}
+}
+
+// capWorld puts N rows into the outbox as sent in the last hour, for a service.
+func (w *swo) markSent(svc uuid.UUID, issue uuid.UUID, n int) {
+	w.t.Helper()
+	w.exec(`INSERT INTO chat_outbox (org_id, service_id, kind, issue_id, dedupe_key, state, sent_at)
+		SELECT $1, $5::uuid, 'assigned', $2, 'old:' || $5::uuid::text || ':' || g, 'sent', $3 FROM generate_series(1, $4) g`,
+		w.org.ID, issue, w.clk.now().Add(-time.Minute), n, svc)
+}
+
+func (w *swo) rateCapped() int {
+	w.t.Helper()
+	var n int
+	if err := w.pool.QueryRow(context.Background(), `SELECT count(*) FROM chat_outbox WHERE skip_reason = 'rate_cap'`).Scan(&n); err != nil {
+		w.t.Fatal(err)
+	}
+	return n
+}
+
+// LAUN-210 (decisions-T50): NULL is no cap, a cap of N sends N then skips,
+// and the cap is per service, not per org.
+func TestChat_HourlyCapNullMeansNoCap(t *testing.T) {
+	w := newChatWorld(t)
+	ctx := context.Background()
+	v := w.putService(w.org.ID, notify.ChatSlack, "Open", hookURL, "assigned")
+	if v.HourlyCap == nil || *v.HourlyCap != notify.ChatDefaultHourlyCap {
+		t.Fatalf("a new service has cap %v, want 60", v.HourlyCap)
+	}
+	if _, err := w.svc2.Patch(ctx, w.org.ID, v.ID, w.user["chen"], notify.ChatPatchInput{HourlyCap: httpx.Opt[int64]{Set: true, Null: true}}); err != nil {
+		t.Fatal(err)
+	}
+	is := w.createIssue("chen", tracker.CreateIssueInput{Assignee: "alice"})
+	w.consume()
+	w.exec(`DELETE FROM chat_outbox`)
+	w.markSent(v.ID, is.ID, notify.ChatRateCap+40) // far over the old fixed cap
+	w.createIssue("chen", tracker.CreateIssueInput{Assignee: "bob"})
+	w.consume()
+	if res := w.pass(); res.Sent != 1 || res.Skipped != 0 {
+		t.Fatalf("no cap: %+v", res)
+	}
+	if n := w.rateCapped(); n != 0 {
+		t.Errorf("rate_cap rows with no cap: %d", n)
+	}
+}
+
+func TestChat_HourlyCapOfNSendsNThenSkips(t *testing.T) {
+	w := newChatWorld(t)
+	ctx := context.Background()
+	v := w.putService(w.org.ID, notify.ChatSlack, "Capped", hookURL, "assigned")
+	if _, err := w.svc2.Patch(ctx, w.org.ID, v.ID, w.user["chen"], notify.ChatPatchInput{HourlyCap: httpx.Opt[int64]{Set: true, V: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		w.createIssue("chen", tracker.CreateIssueInput{Assignee: "alice"})
+	}
+	w.consume()
+	res := w.pass()
+	if res.Sent != 3 || res.Skipped != 2 {
+		t.Fatalf("cap 3: %+v", res)
+	}
+	if n := w.rateCapped(); n != 2 {
+		t.Errorf("rate_cap rows = %d, want 2", n)
+	}
+	if n := len(w.slack.got()); n != 3 {
+		t.Errorf("posted %d, want 3", n)
+	}
+	// Raising the cap to 4 (the hour has 3 sent) lets one more post go.
+	if _, err := w.svc2.Patch(ctx, w.org.ID, v.ID, w.user["chen"], notify.ChatPatchInput{HourlyCap: httpx.Opt[int64]{Set: true, V: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	w.createIssue("chen", tracker.CreateIssueInput{Assignee: "alice"})
+	w.createIssue("chen", tracker.CreateIssueInput{Assignee: "alice"})
+	w.consume()
+	if res := w.pass(); res.Sent != 1 || res.Skipped != 1 {
+		t.Fatalf("cap 4: %+v", res)
+	}
+	// The status counts the drops.
+	got, err := w.svc2.Get(ctx, w.org.ID, v.ID)
+	if err != nil || got.RateCappedCount != 3 || got.HourlyCap == nil || *got.HourlyCap != 4 {
+		t.Fatalf("view %+v %v", got, err)
+	}
+}
+
+// The cap is per service: a second service of the same org (same team) keeps
+// its own count, and the per-pass fairness rule still holds with caps set.
+func TestChat_HourlyCapIsPerService(t *testing.T) {
+	w := newChatWorld(t)
+	ctx := context.Background()
+	a := w.putService(w.org.ID, notify.ChatSlack, "A", hookURL, "assigned")
+	b := w.putService(w.org.ID, notify.ChatSlack, "B", "https://hooks.slack.com/services/T0001/B0002/OTHERTOKEN", "assigned")
+	for _, id := range []uuid.UUID{a.ID, b.ID} {
+		if _, err := w.svc2.Patch(ctx, w.org.ID, id, w.user["chen"], notify.ChatPatchInput{HourlyCap: httpx.Opt[int64]{Set: true, V: 2}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	is := w.createIssue("chen", tracker.CreateIssueInput{Assignee: "alice"})
+	w.consume()
+	w.exec(`DELETE FROM chat_outbox`)
+	w.markSent(a.ID, is.ID, 2) // A is full; B has sent none
+	w.createIssue("chen", tracker.CreateIssueInput{Assignee: "bob"})
+	w.consume()
+	res := w.pass()
+	if res.Sent != 1 || res.Skipped != 1 {
+		t.Fatalf("per service: %+v", res)
+	}
+	// And the per-org per-pass limit holds when the caps are high.
+	for _, id := range []uuid.UUID{a.ID, b.ID} {
+		if _, err := w.svc2.Patch(ctx, w.org.ID, id, w.user["chen"], notify.ChatPatchInput{HourlyCap: httpx.Opt[int64]{Set: true, Null: true}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.exec(`DELETE FROM chat_outbox`)
+	for i := 0; i < notify.ChatPerOrgPerPass+2; i++ {
+		w.createIssue("chen", tracker.CreateIssueInput{Assignee: "alice"})
+	}
+	w.consume()
+	if res := w.pass(); res.Sent != notify.ChatPerOrgPerPass {
+		t.Fatalf("fairness with no cap: %+v", res)
+	}
+}
+
+func TestChat_HourlyCapValidationAndSecret(t *testing.T) {
+	w := newChatWorld(t)
+	ctx := context.Background()
+	tm := w.teamOf(w.org.ID)
+	for _, bad := range []int64{0, -5, 10001} {
+		_, err := w.svc2.Create(ctx, w.org.ID, w.user["chen"], notify.ChatCreateInput{Name: "x", TeamID: tm, Kind: "slack", WebhookURL: hookURL,
+			HourlyCap: httpx.Opt[int64]{Set: true, V: bad}})
+		var he *httpx.Error
+		if !errors.As(err, &he) || he.Status != 400 {
+			t.Errorf("cap %d: %v", bad, err)
+		}
+	}
+	w.putChannel(w.org.ID, hookURL, "assigned")
+	l, _ := w.svc2.List(ctx, w.org.ID)
+	b, _ := json.Marshal(l)
+	if strings.Contains(string(b), secretToken) || !strings.Contains(string(b), `"hourlyCap":60`) {
+		t.Errorf("list: %s", b)
+	}
+	if strings.Contains(w.slogs.String(), secretToken) {
+		t.Error("log holds the URL")
 	}
 }

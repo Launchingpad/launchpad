@@ -157,6 +157,9 @@ type UpdateOrgInput struct {
 	Name        httpx.Opt[string] `json:"name"`
 	TimeZone    httpx.Opt[string] `json:"timeZone"`
 	DefaultTeam httpx.Opt[string] `json:"defaultTeam"` // team key or id; null clears
+	// InitiativesEnabled shows the Initiatives entry in the web sidebar (LAUN-271,
+	// decisions-T99 #26). It gates nothing in the API.
+	InitiativesEnabled httpx.Opt[bool] `json:"initiativesEnabled"`
 }
 
 // GetOrg is GET /orgs/{org}: the org with its settings, for the caller's role.
@@ -168,7 +171,7 @@ func (s *Service) GetOrg(ctx context.Context, org *auth.Org) (Org, error) {
 		return Org{}, notFound(err, "org")
 	}
 	return Org{ID: r.ID, Slug: r.Slug, Name: r.Name, Role: org.Role, CreatedAt: r.CreatedAt,
-		TimeZone: r.TimeZone, DefaultTeam: r.DefaultTeamKey,
+		TimeZone: r.TimeZone, DefaultTeam: r.DefaultTeamKey, InitiativesEnabled: r.InitiativesEnabled,
 		AvatarURL: s.avatarURL(r.Slug, "", r.HasAvatar, r.AvatarVersion)}, nil
 }
 
@@ -187,8 +190,8 @@ func validateTimeZone(v string) (string, error) {
 // transaction under the org row lock; events.Emit is the last statement. A
 // request that changes nothing writes and emits nothing.
 func (s *Service) UpdateOrg(ctx context.Context, org *auth.Org, p *auth.Principal, in UpdateOrgInput) (Org, error) {
-	if !in.Name.Set && !in.TimeZone.Set && !in.DefaultTeam.Set {
-		return Org{}, httpx.Invalid("send at least one of name, timeZone, defaultTeam")
+	if !in.Name.Set && !in.TimeZone.Set && !in.DefaultTeam.Set && !in.InitiativesEnabled.Set {
+		return Org{}, httpx.Invalid("send at least one of name, timeZone, defaultTeam, initiativesEnabled")
 	}
 	err := database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.q.WithTx(tx)
@@ -196,7 +199,7 @@ func (s *Service) UpdateOrg(ctx context.Context, org *auth.Org, p *auth.Principa
 		if err != nil {
 			return notFound(err, "org")
 		}
-		next := dbq.UpdateOrgParams{ID: org.ID, Name: cur.Name, TimeZone: cur.TimeZone, DefaultTeamID: cur.DefaultTeamID}
+		next := dbq.UpdateOrgParams{ID: org.ID, Name: cur.Name, TimeZone: cur.TimeZone, DefaultTeamID: cur.DefaultTeamID, InitiativesEnabled: cur.InitiativesEnabled}
 		var changes []string
 		if in.Name.Set {
 			if in.Name.Null {
@@ -235,6 +238,14 @@ func (s *Service) UpdateOrg(ctx context.Context, org *auth.Org, p *auth.Principa
 				next.DefaultTeamID, changes = id, append(changes, "defaultTeam")
 			}
 		}
+		if in.InitiativesEnabled.Set {
+			if in.InitiativesEnabled.Null {
+				return httpx.Invalid("initiativesEnabled cannot be null")
+			}
+			if in.InitiativesEnabled.V != cur.InitiativesEnabled {
+				next.InitiativesEnabled, changes = in.InitiativesEnabled.V, append(changes, "initiativesEnabled")
+			}
+		}
 		if len(changes) == 0 {
 			return nil
 		}
@@ -256,3 +267,6 @@ func (s *Service) AttachmentsEnabled() bool { return s.store != nil }
 
 // PublicBaseURLSet reports whether PUBLIC_BASE_URL is set.
 func (s *Service) PublicBaseURLSet() bool { return s.publicBaseURL != "" }
+
+// PublicBaseURL is PUBLIC_BASE_URL without a final slash ("" when unset).
+func (s *Service) PublicBaseURL() string { return s.publicBaseURL }

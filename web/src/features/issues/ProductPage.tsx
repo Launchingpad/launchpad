@@ -142,6 +142,8 @@ function ProductBody({ p }: { p: NonNullable<ReturnType<typeof useProduct>['data
         onResetView={remembered.customised ? remembered.resetView : undefined}
         columns={remembered.columns}
         onColumnsChange={remembered.setColumns}
+        display={remembered.display}
+        onDisplayChange={remembered.setDisplay}
         extra={extra}
         lockProduct
         scopeTeams={keys}

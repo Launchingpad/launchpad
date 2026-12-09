@@ -1,9 +1,20 @@
 import { productTeamsTitle, teamKeysShort } from '../../ui/teamKeys';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useMatch, useNavigate } from 'react-router-dom';
+import { keys } from '../../api/keys';
+import { ApiError } from '../../api/errors';
+import type { Issue } from '../../api/types';
+import { prefillPath } from '../../lib/prefill';
+import { useToast } from '../../ui/Toast';
 import { useOrgSlug } from '../../api/org';
-import { useIssueSearch, useProducts, useTeams } from '../../api/queries';
+import { useFavorites } from '../../api/favorites';
+import { favoritePath } from '../shell/FavoritesSection';
+import { useProducts, useTeams } from '../../api/queries';
+import { useClearRecents, useRecents, useRecordRecent, useSearch } from '../../api/search';
+import type { SearchSegment, StateType } from '../../api/types';
 import { useAuthedSession, useLogout } from '../auth/session';
+import { openBulkCreate } from '../issues/bulkCreateStore';
 import { useUi } from '../shell/ui-context';
 import { LOOKS, useTheme } from '../../lib/theme';
 import { useChooseTheme } from '../settings/useChooseTheme';
@@ -20,8 +31,30 @@ interface Item {
   title?: string;
   group: string;
   icon?: React.ReactNode;
+  /** A second line (a search snippet): plain text nodes, the matched runs in <mark>. */
+  detail?: ReactNode;
   run: () => void;
 }
+
+/** LAUN-371: a snippet is a list of plain-text segments (decisions-T91 #14): text nodes, never markup. */
+function Snippet({ segments }: { segments: SearchSegment[] }) {
+  return (
+    <>
+      {segments.map((s, i) =>
+        s.match ? (
+          <mark key={i} className={styles.mark}>
+            {s.text}
+          </mark>
+        ) : (
+          <span key={i}>{s.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+/** How many recent issues and recent searches show above the commands. */
+const RECENT_SHOWN = 5;
 
 const IDENT = /^[a-z][a-z0-9]*-\d+$/i;
 /** A bare ticket number (`113`) or an identifier (`ORB-113`). */
@@ -51,7 +84,14 @@ function Palette() {
   const logout = useLogout();
   const teams = useTeams();
   const products = useProducts();
+  const favorites = useFavorites();
   const { setPaletteOpen, openCreate, setHelpOpen } = useUi();
+  const toast = useToast();
+  const qc = useQueryClient();
+  // LAUN-264: on an issue page, "Copy pre-filled link" makes a /new link for a similar issue (title, team, state,
+  // priority, assignee, labels, project, cycle; ids where the issue holds ids). Read from the cache: no new request.
+  const onIssue = useMatch('/:org/issue/:issue');
+  const pageIssue = onIssue ? qc.getQueryData<Issue>(keys.issue(org, onIssue.params.issue ?? '')) : undefined;
   const { setPref } = useTheme();
   const chooseTheme = useChooseTheme();
   const [q, setQ] = useState('');
@@ -69,7 +109,11 @@ function Palette() {
   // A ticket number finds the ticket in ANY team, so the scope does not apply to it.
   const ticketQuery = TICKET.test(debounced.trim());
   const scoped = teamKey !== undefined && !allTeams && !ticketQuery;
-  const found = useIssueSearch(debounced, true, scoped ? teamKey : '');
+  const found = useSearch(debounced, scoped ? teamKey : '');
+  // LAUN-371: the caller's own recent searches and issues. Choosing a result remembers it (fire and forget).
+  const recents = useRecents();
+  const record = useRecordRecent().mutate;
+  const clearRecents = useClearRecents().mutate;
   const close = () => setPaletteOpen(false);
   const go = (path: string) => () => {
     close();
@@ -89,9 +133,62 @@ function Palette() {
           openCreate();
         },
       },
+      {
+        id: 'create-template',
+        group: 'Actions',
+        label: 'New issue from template',
+        hint: 'Shift C',
+        run: () => {
+          close();
+          openCreate({ pickTemplate: true });
+        },
+      },
+      {
+        id: 'create-several',
+        group: 'Actions',
+        label: 'Create several issues',
+        run: () => {
+          close();
+          openBulkCreate({ team: teamKey });
+        },
+      },
+      ...(pageIssue
+        ? [
+            {
+              id: 'copy-prefill',
+              group: 'Actions',
+              label: 'Copy pre-filled link',
+              run: () => {
+                close();
+                const path = prefillPath(org, {
+                  title: pageIssue.title,
+                  team: pageIssue.team.key,
+                  status: pageIssue.state.name,
+                  priority: pageIssue.priority,
+                  assignee: pageIssue.assignee?.username,
+                  labels: pageIssue.labels.map((l) => l.name),
+                  project: pageIssue.projectId ?? undefined,
+                  cycle: pageIssue.cycleId ?? undefined,
+                });
+                const link = new URL(path, window.location.origin).toString();
+                navigator.clipboard.writeText(link).then(
+                  () => toast.show('Link copied'),
+                  () => toast.show('Could not copy the link', { kind: 'error' }),
+                );
+              },
+            },
+          ]
+        : []),
       { id: 'mine', group: 'Go to', label: 'My issues', run: go(`/${org}/my-issues`) },
       { id: 'all', group: 'Go to', label: 'All issues', run: go(`/${org}/issues`) },
       { id: 'projects', group: 'Go to', label: 'Projects', run: go(`/${org}/projects`) },
+      // LAUN-252: open a favorite.
+      ...(favorites.data ?? []).map((f) => ({
+        id: `favorite-${f.id}`,
+        group: 'Open favorite',
+        label: f.kind === 'team' ? `${f.name} (${f.key})` : f.name,
+        run: go(favoritePath(org, f)),
+      })),
       ...(teams.data ?? []).map((t) => ({
         id: `team-${t.id}`,
         group: 'Switch team',
@@ -178,19 +275,93 @@ function Palette() {
       const id = q.trim().toUpperCase();
       out.push({ id: `open-${id}`, group: 'Issues', label: `Open ${id}`, run: go(`/${org}/issue/${id}`) });
     }
-    for (const i of text ? (found.data ?? []) : []) {
-      if (out.some((o) => o.id === `open-${i.identifier}`)) continue;
-      out.push({
-        id: `issue-${i.id}`,
-        group: 'Issues',
-        label: `${i.identifier}  ${i.title}`,
-        icon: <StatusIcon type={i.state.type} color={i.state.color} name={i.state.name} />,
-        run: go(`/${org}/issue/${i.identifier}`),
-      });
+    // The text of a search is remembered only when a result of it is chosen (LAUN-371).
+    const remember = () => {
+      if (debounced.trim().length >= 2) record({ kind: 'query', query: debounced.trim() });
+    };
+    // The answer of an older text must not show under a newer one.
+    const hits = text ? (found.data ?? []) : [];
+    for (const h of hits) {
+      if (h.type === 'issue' && h.identifier) {
+        const ident = h.identifier;
+        if (out.some((o) => o.id === `open-${ident}`)) continue;
+        out.push({
+          id: `issue-${h.id}`,
+          group: 'Issues',
+          label: `${ident}  ${h.title}`,
+          icon: h.stateType ? (
+            <StatusIcon type={h.stateType as StateType} color="currentColor" name={h.state ?? ''} />
+          ) : undefined,
+          detail: h.snippet.length ? <Snippet segments={h.snippet} /> : undefined,
+          run: () => {
+            remember();
+            record({ kind: 'issue', issueId: h.id });
+            go(`/${org}/issue/${ident}`)();
+          },
+        });
+      } else if (h.type === 'project') {
+        out.push({
+          id: `project-${h.id}`,
+          group: 'Projects',
+          label: h.title,
+          hint: h.archived ? 'Archived' : undefined,
+          detail: h.snippet.length ? <Snippet segments={h.snippet} /> : undefined,
+          run: () => {
+            remember();
+            go(`/${org}/projects/${h.id}`)();
+          },
+        });
+      }
     }
-    return [...out, ...filtered];
+    // Nothing typed: the person's recent issues and searches come first.
+    const recent: Item[] = [];
+    if (!text && recents.data) {
+      for (const i of recents.data.issues.slice(0, RECENT_SHOWN)) {
+        recent.push({
+          id: `recent-issue-${i.id}`,
+          group: 'Recent issues',
+          label: `${i.identifier}  ${i.title}`,
+          icon: <StatusIcon type={i.stateType as StateType} color={i.stateColor} name={i.state} />,
+          run: () => {
+            record({ kind: 'issue', issueId: i.id });
+            go(`/${org}/issue/${i.identifier}`)();
+          },
+        });
+      }
+      for (const r of recents.data.queries.slice(0, RECENT_SHOWN)) {
+        recent.push({
+          id: `recent-query-${r.query}`,
+          group: 'Recent searches',
+          label: r.query,
+          run: () => {
+            setQ(r.query);
+            setActive(0);
+            inputRef.current?.focus();
+          },
+        });
+      }
+      if (recent.length)
+        recent.push({
+          id: 'recent-clear',
+          group: 'Clear recents',
+          label: 'Clear recent searches and issues',
+          run: () => clearRecents(),
+        });
+    }
+    return [...recent, ...out, ...filtered];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, found.data, teams.data, products.data, orgs, org]);
+  }, [
+    q,
+    debounced,
+    found.data,
+    recents.data,
+    teams.data,
+    products.data,
+    favorites.data,
+    orgs,
+    org,
+    pageIssue,
+  ]);
 
   const idx = Math.min(active, Math.max(0, items.length - 1));
   useEffect(() => {
@@ -210,7 +381,7 @@ function Palette() {
           aria-controls={listId}
           aria-activedescendant={items.length ? `${listId}-${idx}` : undefined}
           aria-label="Search issues and commands"
-          placeholder="Search issues, or type a command…"
+          placeholder="Search issues and projects, or type a command…"
           autoComplete="off"
           value={q}
           onChange={(e) => {
@@ -250,6 +421,13 @@ function Palette() {
             </button>
           </div>
         )}
+        {q.trim() && (
+          <div role="status" className="sr-only">
+            {!found.isFetching && q.trim() === debounced.trim() && !found.isError
+              ? `${items.length} results`
+              : ''}
+          </div>
+        )}
         <ul id={listId} role="listbox" aria-label="Results" className={styles.list}>
           {items.map((it, i) => {
             const head = it.group !== lastGroup;
@@ -268,7 +446,10 @@ function Palette() {
                   aria-label={it.title}
                 >
                   {it.icon}
-                  <span className={ui.optionText}>{it.label}</span>
+                  <span className={ui.optionText}>
+                    {it.label}
+                    {it.detail && <span className={styles.detail}>{it.detail}</span>}
+                  </span>
                   {it.hint && <kbd>{it.hint}</kbd>}
                 </div>
               </li>
@@ -276,7 +457,13 @@ function Palette() {
           })}
           {items.length === 0 && (
             <li role="presentation" className={ui.hint} style={{ padding: 12 }}>
-              {found.isFetching ? 'Searching…' : 'No results'}
+              {found.isFetching || q.trim() !== debounced.trim()
+                ? 'Searching…'
+                : found.isError
+                  ? found.error instanceof ApiError && found.error.status === 429
+                    ? `Too many searches at once. Wait ${found.error.retryAfter ?? 2} seconds and try again.`
+                    : 'Search failed. Try again.'
+                  : 'No results'}
               {!found.isFetching && scoped && debounced.trim() && (
                 <>
                   {' '}

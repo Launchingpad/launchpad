@@ -6,11 +6,16 @@ import { useOrgSlug } from '../../api/org';
 import type { UpdateCycleInput } from '../../api/types';
 
 export type CycleSnapshot = components['schemas']['CycleSnapshot'];
+export type CycleCapacity = components['schemas']['CycleCapacity'];
 
 export interface CycleProgress {
   scope: number;
   done: number;
   started: number;
+  /** The newest row: the points and the issue counts (LAUN-307). */
+  row: CycleSnapshot;
+  /** All rows, oldest day first: the list builds the same model as the chart. */
+  rows: CycleSnapshot[];
 }
 
 function useSnapshotQuery<T>(
@@ -38,7 +43,9 @@ function useSnapshotQuery<T>(
 
 const lastProgress = (rows: CycleSnapshot[]): CycleProgress | null => {
   const last = rows[rows.length - 1];
-  return last ? { scope: last.scopeCount, done: last.completedCount, started: last.startedCount } : null;
+  return last
+    ? { scope: last.scopeCount, done: last.completedCount, started: last.startedCount, row: last, rows }
+    : null;
 };
 const allRows = (rows: CycleSnapshot[]) => rows;
 
@@ -65,6 +72,7 @@ function useRefreshCycles() {
   return () => {
     void qc.invalidateQueries({ queryKey: ['org', org, 'cycles'] });
     void qc.invalidateQueries({ queryKey: ['org', org, 'cycle-progress'] });
+    void qc.invalidateQueries({ queryKey: ['org', org, 'cycle-capacity'] });
     void qc.invalidateQueries({ queryKey: keys.issues(org) });
     void qc.invalidateQueries({ queryKey: keys.issueDetails(org) });
   };
@@ -111,5 +119,26 @@ export function useDeleteCycle(cycleId: string) {
         client.DELETE('/api/v1/orgs/{org}/cycles/{cycle}', { params: { path: { org, cycle: cycleId } } }),
       ),
     onSettled: refresh,
+  });
+}
+
+/**
+ * LAUN-270: does the cycle's planned load fit the team's recent velocity. Computed on the server on read, with
+ * no write, so it may be refetched often. Its key is NOT under cycle-progress (that call writes today's
+ * snapshot row, so an issue event must not refetch it); `invalidateForEvent` refetches this one on every
+ * issue and cycle event, so the bar follows a planning change. It also goes stale after 30 seconds.
+ */
+export function useCycleCapacity(cycleId: string, enabled = true) {
+  const org = useOrgSlug();
+  return useQuery({
+    queryKey: ['org', org, 'cycle-capacity', cycleId] as const,
+    enabled,
+    staleTime: 30_000,
+    queryFn: () =>
+      unwrap(
+        client.GET('/api/v1/orgs/{org}/cycles/{cycle}/capacity', {
+          params: { path: { org, cycle: cycleId } },
+        }),
+      ),
   });
 }

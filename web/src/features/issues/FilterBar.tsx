@@ -1,16 +1,20 @@
 import { productTeamsTitle, teamKeysShort } from '../../ui/teamKeys';
+import { personHint, personName } from '../../lib/prefs';
 import { useEffect, useId, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { useAllProjects } from '../projects/queries';
+import { useAllProjects, useMilestones } from '../projects/queries';
+import { sortMilestones } from '../projects/milestones';
 import { Logo } from '../../ui/Logo';
 import { LabelDot } from '../../ui/LabelPill';
 import { GROUP_KEYS, GROUP_NAMES, type GroupKey, type IssueFilters, type SortKey } from './filters';
-import { activeFilterCount, emptyFilters } from './filters';
-import { useAllStates, useLabels, useMembers, useProducts } from '../../api/queries';
+import { activeFilterCount, advancedRuleCount, emptyFilters } from './filters';
+import { PRIORITY_OPTIONS, STATE_TYPE_OPTIONS, summarize } from './advancedFilter';
+import { AdvancedFilterDialog } from './AdvancedFilterDialog';
+import { useAllStates, useLabels, useMembers, useMyPrefs, useProducts } from '../../api/queries';
 import { PRIORITIES } from '../../lib/priority';
 import { PickerPopover, type PickerOption } from '../../ui/Picker';
 import { IconBoard, IconList, IconSearch } from '../../ui/Icons';
 import { PriorityIcon, StatusIcon } from '../../ui/Icons';
-import { Avatar } from '../../ui/Avatar';
+import { PersonAvatar } from '../../ui/PersonName';
 import ui from '../../styles/ui.module.css';
 import styles from './issues.module.css';
 
@@ -37,35 +41,48 @@ export function FilterBar({
   filters,
   onChange,
   onResetView,
+  onSaveAsView,
   lockAssignee,
   lockTeam,
   lockProduct,
   lockProject,
+  milestoneProject,
   scopeTeams,
   selectMode,
   onSelectMode,
   columnsControl,
+  displayControl,
+  groupLocked,
 }: {
   filters: IssueFilters;
   onChange: (f: IssueFilters) => void;
   /** LAUN-109: forget this place's remembered layout and sort. Absent while the view is the default. */
   onResetView?: () => void;
+  /** LAUN-253: save the current filters as a view (also Option+V). Absent where a view could not hold the page's filters. */
+  onSaveAsView?: () => void;
   lockAssignee?: boolean;
   lockTeam?: string;
   /** The product page fixes the product (it is in `extra`, not in the filters), so no Product chip. */
   lockProduct?: boolean;
   /** The project page fixes the project (LAUN-179), so no Project chip. */
   lockProject?: boolean;
+  /** LAUN-279: the project whose milestones the Milestone chip and the milestone group offer (the project page). */
+  milestoneProject?: string;
   /** Team keys whose states the Status chip offers (the product page, LAUN-65). */
   scopeTeams?: string[];
   selectMode?: boolean;
   onSelectMode?: (on: boolean) => void;
   /** LAUN-163: the board's Columns control; the browser passes it only while the board shows. */
   columnsControl?: ReactNode;
+  /** LAUN-289: the Display control (order, group, show or hide, properties). */
+  displayControl?: ReactNode;
+  /** LAUN-289: Display > Group by is set to an extra kind (team, parent, none): this older select has no effect. */
+  groupLocked?: boolean;
 }) {
   // Narrow screens fold the chips, Clear and Sort behind one Filter button (LAUN-16).
   // On a wide screen both folds are display: contents, so the bar is as it was.
   const [open, setOpen] = useState(false);
+  const [advOpen, setAdvOpen] = useState(false);
   // The DOM order is the focus order: on a phone the chips come after the Filter button.
   const narrow = useNarrow();
   const uid = useId();
@@ -73,8 +90,10 @@ export function FilterBar({
   const moreId = `${uid}-more`;
   const { states, teams } = useAllStates();
   const members = useMembers();
+  const nameDisplay = useMyPrefs().nameDisplay;
   const products = useProducts();
   const projects = useAllProjects(!lockProject);
+  const milestones = useMilestones(milestoneProject ?? '', !!milestoneProject);
   const [q, setQ] = useState(filters.q);
   useEffect(() => setQ(filters.q), [filters.q]);
   useEffect(() => {
@@ -111,11 +130,25 @@ export function FilterBar({
     { id: 'none', label: 'Unassigned' },
     ...(members.data ?? []).map((m) => ({
       id: m.username,
-      label: m.name,
-      hint: m.username,
-      icon: <Avatar name={m.name} username={m.username} />,
+      label: personName(m, nameDisplay),
+      hint: personHint(m, nameDisplay),
+      icon: <PersonAvatar person={m} />,
     })),
   ];
+  // LAUN-265: the agents of the org, and None. (The server also takes `me`; the web offers no Me, as agents do not use it.)
+  const agents = (members.data ?? []).filter((m) => m.isAgent);
+  const delegateOptions: PickerOption[] = [
+    { id: 'none', label: 'No delegate' },
+    ...agents.map((m) => ({
+      id: m.username,
+      label: personName(m, nameDisplay),
+      hint: personHint(m, nameDisplay),
+      icon: <PersonAvatar person={m} />,
+    })),
+  ];
+  const delegateLabel = filters.delegate
+    ? (delegateOptions.find((o) => o.id === filters.delegate)?.label ?? filters.delegate)
+    : '';
   // The filter matches by NAME (decisions-T21 #4), so a name shows once even when an org label and a team
   // label share it.
   const seen = new Set<string>();
@@ -143,6 +176,14 @@ export function FilterBar({
   // An id the list does not hold (loading, deleted, archived) shows as the raw value, like the assignee chip.
   const projectLabel = filters.project
     ? (projectOptions.find((o) => o.id === filters.project)?.label ?? filters.project)
+    : '';
+  // LAUN-279: one milestone of the project, or none.
+  const milestoneOptions: PickerOption[] = [
+    { id: 'none', label: 'No milestone' },
+    ...sortMilestones(milestones.data ?? []).map((m) => ({ id: m.id, label: m.name })),
+  ];
+  const milestoneLabel = filters.milestone
+    ? (milestoneOptions.find((o) => o.id === filters.milestone)?.label ?? filters.milestone)
     : '';
   const assigneeLabel = filters.assignee
     ? (assigneeOptions.find((o) => o.id === filters.assignee)?.label ?? filters.assignee)
@@ -198,6 +239,15 @@ export function FilterBar({
           onSelect={(o) => onChange({ ...filters, assignee: filters.assignee === o.id ? undefined : o.id })}
         />
       )}
+      {(agents.length > 0 || !!filters.delegate) && (
+        <PickerPopover
+          ariaLabel="Filter by delegate"
+          display={delegateLabel ? `Delegate: ${delegateLabel}` : 'Delegate'}
+          options={delegateOptions}
+          selected={filters.delegate ? [filters.delegate] : []}
+          onSelect={(o) => onChange({ ...filters, delegate: filters.delegate === o.id ? undefined : o.id })}
+        />
+      )}
       {!lockProject && (
         <PickerPopover
           ariaLabel="Filter by project"
@@ -205,6 +255,15 @@ export function FilterBar({
           options={projectOptions}
           selected={filters.project ? [filters.project] : []}
           onSelect={(o) => onChange({ ...filters, project: filters.project === o.id ? undefined : o.id })}
+        />
+      )}
+      {milestoneProject && (
+        <PickerPopover
+          ariaLabel="Filter by milestone"
+          display={milestoneLabel ? `Milestone: ${milestoneLabel}` : 'Milestone'}
+          options={milestoneOptions}
+          selected={filters.milestone ? [filters.milestone] : []}
+          onSelect={(o) => onChange({ ...filters, milestone: filters.milestone === o.id ? undefined : o.id })}
         />
       )}
       <PickerPopover
@@ -232,6 +291,20 @@ export function FilterBar({
           onChange({ ...filters, priority: filters.priority === Number(o.id) ? undefined : Number(o.id) })
         }
       />
+      <button
+        type="button"
+        className={ui.btn}
+        aria-haspopup="dialog"
+        title="Groups, is not, either of, dates, relations"
+        onClick={() => setAdvOpen(true)}
+      >
+        {advancedRuleCount(filters) > 0 ? `Advanced (${advancedRuleCount(filters)})` : 'Advanced'}
+      </button>
+      {filters.adv && (
+        <span className={styles.advSummary} title={summarize(filters.adv)}>
+          {summarize(filters.adv)}
+        </span>
+      )}
     </div>
   );
   const moreFold = (
@@ -264,16 +337,30 @@ export function FilterBar({
         </button>
       )}
       <span className={styles.spacer} />
-      {filters.view === 'board' && (
+      {(filters.view === 'board' || milestoneProject) && (
         <label className={styles.sort}>
           <span className="sr-only">Group by</span>
           <select
             className={ui.select}
-            value={filters.group}
-            title="Group the board's columns by"
+            value={
+              filters.view === 'board' ? filters.group : filters.group === 'milestone' ? 'milestone' : 'state'
+            }
+            disabled={groupLocked}
+            title={
+              groupLocked
+                ? 'Display > Group by is set: choose Default there to use this'
+                : filters.view === 'board'
+                  ? "Group the board's columns by"
+                  : 'Group the list by'
+            }
             onChange={(e) => onChange({ ...filters, group: e.target.value as GroupKey })}
           >
-            {GROUP_KEYS.map((g) => (
+            {GROUP_KEYS.filter((g) =>
+              filters.view === 'board'
+                ? (g !== 'milestone' || !!milestoneProject) &&
+                  (g !== 'delegate' || agents.length > 0 || filters.group === 'delegate')
+                : g === 'state' || g === 'milestone',
+            ).map((g) => (
               <option key={g} value={g}>
                 {g === 'state' ? 'Group: Status' : `Group: ${GROUP_NAMES[g]}`}
               </option>
@@ -282,6 +369,7 @@ export function FilterBar({
         </label>
       )}
       {columnsControl}
+      {displayControl}
       <label className={styles.sort}>
         <span className="sr-only">Sort by</span>
         <select
@@ -299,8 +387,19 @@ export function FilterBar({
         </select>
       </label>
       {onResetView && (
-        <button type="button" className={`${ui.btn} ${ui.ghost}`} onClick={onResetView}>
+        <button type="button" className={`${ui.btn} ${ui.ghost} ${ui.lower}`} onClick={onResetView}>
           Reset view
+        </button>
+      )}
+      {onSaveAsView && (
+        <button
+          type="button"
+          className={`${ui.btn} ${ui.ghost}`}
+          onClick={onSaveAsView}
+          title="Save as view (Option+V)"
+          aria-keyshortcuts="Alt+V"
+        >
+          Save as view
         </button>
       )}
     </div>
@@ -341,7 +440,15 @@ export function FilterBar({
       <label className={styles.search}>
         <IconSearch />
         <span className="sr-only">Search issues</span>
-        <input type="search" placeholder="Search" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input
+          type="search"
+          placeholder="Search"
+          title="Filter this list (Ctrl or Cmd+F)"
+          aria-keyshortcuts="Control+F Meta+F"
+          data-quick-filter
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+        />
       </label>
       <button
         type="button"
@@ -352,6 +459,25 @@ export function FilterBar({
       >
         Filter{n > 0 ? ` (${n})` : ''}
       </button>
+      {advOpen && (
+        <AdvancedFilterDialog
+          value={filters.adv}
+          options={{
+            assignee: assigneeOptions,
+            createdBy: assigneeOptions.filter((o) => o.id !== 'none'),
+            subscriber: [{ id: 'me', label: 'Me' }],
+            state: stateOptions,
+            stateType: STATE_TYPE_OPTIONS,
+            team: teams.map((t) => ({ id: t.key, label: `${t.name} (${t.key})` })),
+            product: productOptions,
+            project: projectOptions,
+            label: labelOptions,
+            priority: PRIORITY_OPTIONS,
+          }}
+          onApply={(adv) => onChange({ ...filters, adv })}
+          onClose={() => setAdvOpen(false)}
+        />
+      )}
       {narrow ? (
         <>
           {viewToggle}

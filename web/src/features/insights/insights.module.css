@@ -1,0 +1,190 @@
+/* LAUN-304: the Insights page. Tokens only, so all three themes keep their contrast. */
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px 32px;
+  overflow: auto;
+  height: 100%;
+}
+.full {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  height: auto;
+  background: var(--bg);
+}
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.head h1 {
+  margin: 0;
+  font-size: 18px;
+  font-family: var(--font-heading);
+}
+.actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 14px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.field select,
+.field input {
+  min-height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  max-width: 220px;
+}
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  font-size: 13px;
+}
+.types {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.types legend {
+  padding: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.total {
+  margin: 4px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.cap {
+  margin: 2px 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 12px;
+}
+.empty {
+  margin: 12px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.chartBox {
+  position: relative;
+  width: 100%;
+  margin-bottom: 8px;
+}
+.svg {
+  display: block;
+  max-width: 100%;
+}
+.svg a {
+  cursor: pointer;
+}
+.grid {
+  stroke: var(--border);
+  stroke-width: 1;
+}
+.axis {
+  fill: var(--muted);
+  font-size: 11px;
+}
+.pct {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+.pctMedian {
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  border-radius: 2px;
+  vertical-align: middle;
+}
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.caption {
+  padding: 6px 0;
+  text-align: left;
+  color: var(--muted);
+  font-size: 12px;
+}
+.table th,
+.table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: right;
+  white-space: nowrap;
+}
+.table th:first-child,
+.table td:first-child,
+.table th[scope='row'] {
+  text-align: left;
+  font-weight: 500;
+}
+.table thead th {
+  color: var(--muted);
+  font-weight: 500;
+}
+.totalRow th,
+.totalRow td {
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .page {
+    padding: 12px;
+  }
+  .table {
+    display: block;
+    overflow-x: auto;
+  }
+}
+.hint {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}

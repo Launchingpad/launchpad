@@ -41,6 +41,9 @@ func logPath(r *http.Request) string {
 	if p := r.URL.Path; strings.HasPrefix(p, unsubscribePrefix) {
 		return unsubscribePrefix + "{token}"
 	}
+	if p := r.URL.Path; strings.HasPrefix(p, calendarPrefix) {
+		return calendarPrefix + "{token}" // LAUN-269: the calendar feed token
+	}
 	if p := r.URL.Path; strings.HasPrefix(p, moveapi.DownloadPrefix) {
 		return moveapi.DownloadPrefix + "{ticket}" // LAUN-249: the export ticket
 	}

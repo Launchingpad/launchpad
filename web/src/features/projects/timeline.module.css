@@ -1,0 +1,342 @@
+/* LAUN-301 (decisions-T92): the projects timeline. Tokens only; no new token (T92 #19). */
+.wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  position: relative;
+}
+.canvas {
+  position: relative;
+}
+.head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+.headLeft {
+  position: sticky;
+  left: 0;
+  z-index: 5;
+  flex: none;
+  box-sizing: border-box;
+  padding: 6px 12px;
+  background: var(--bg);
+  border-right: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
+.axis {
+  position: relative;
+  flex: none;
+}
+.tick {
+  position: absolute;
+  padding: 6px 0 0 4px;
+  border-left: 1px solid var(--border);
+  height: 100%;
+  box-sizing: border-box;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.tickMajor {
+  border-left-color: var(--muted);
+}
+.cycleTag {
+  position: absolute;
+  top: 0;
+  height: 20px;
+  box-sizing: border-box;
+  padding: 2px 4px;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.body {
+  position: relative;
+}
+.layer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+.band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+}
+.bandOdd {
+  background: var(--surface-hover);
+}
+.today {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--focus);
+  opacity: 0.8;
+}
+.lines {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+}
+.lineOk {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+.lineBad {
+  stroke: var(--danger);
+  stroke-width: 2;
+  stroke-dasharray: 5 3;
+}
+.rows {
+  position: relative;
+  z-index: 1;
+}
+.row {
+  display: flex;
+  border-bottom: 1px solid var(--border);
+  box-sizing: border-box;
+}
+.left {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  flex: none;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 0 12px;
+  overflow: hidden;
+  background: var(--bg);
+  border-right: 1px solid var(--border);
+}
+.name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+}
+.nameText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.facts {
+  display: flex;
+  gap: 8px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.track {
+  position: relative;
+  flex: none;
+}
+.noDates {
+  position: absolute;
+  left: 8px;
+  top: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bar {
+  position: absolute;
+  top: 8px;
+  height: 24px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  border-radius: 6px;
+  background: var(--accent-solid);
+  color: var(--on-accent);
+  font-size: 12px;
+  cursor: grab;
+  user-select: none;
+  touch-action: pan-x pan-y;
+}
+.barOpen {
+  border: 2px dashed var(--on-accent);
+}
+.barDone {
+  opacity: 0.55;
+}
+/* Overdue: a hatch, so it does not rest on colour only (T92 #18). */
+.barOver {
+  background-image: repeating-linear-gradient(45deg, var(--danger) 0 4px, transparent 4px 8px);
+  background-blend-mode: normal;
+}
+.barDrag {
+  cursor: grabbing;
+  box-shadow: var(--shadow-card);
+}
+.barRo {
+  cursor: default;
+}
+.barText {
+  flex: 1;
+  min-width: 0;
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.handleL {
+  left: 0;
+}
+.handleR {
+  right: 0;
+}
+.milestone {
+  position: absolute;
+  top: 14px;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  transform: rotate(45deg);
+  background: var(--bg);
+  border: 2px solid var(--text);
+  pointer-events: auto;
+}
+.milestoneMove {
+  cursor: grab;
+  touch-action: none;
+}
+.groupHead {
+  position: absolute;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  box-sizing: border-box;
+}
+.groupName {
+  position: sticky;
+  left: 0;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.groupCount {
+  color: var(--muted);
+  font-weight: 400;
+}
+.undo {
+  margin-left: 8px;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.segBtn {
+  padding: 4px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 0;
+  border-right: 1px solid var(--border);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.segBtn:last-child {
+  border-right: 0;
+}
+.segBtn[aria-pressed='true'] {
+  background: var(--selected);
+  font-weight: 600;
+}
+.select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 6px;
+  font: inherit;
+  font-size: 12px;
+}
+.show {
+  position: relative;
+}
+.showSummary {
+  cursor: pointer;
+  font-size: 12px;
+}
+.showList {
+  position: absolute;
+  z-index: 10;
+  margin-top: 4px;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+}
+.hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+@media (max-width: 640px) {
+  .facts {
+    display: none;
+  }
+}

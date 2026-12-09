@@ -32,6 +32,14 @@ type planningFixture struct {
 	openDoc uuid.UUID
 	// hiddenDocSlug is the slug of the hidden project's document.
 	hiddenDocSlug string
+	// hiddenIssueID is the id of the hidden issue; teamDocSlug, issueDocSlug
+	// and cycleDocSlug are the slugs of documents attached to the hidden team,
+	// issue and cycle (decisions-T100).
+	hiddenIssueID                           uuid.UUID
+	teamDocSlug, issueDocSlug, cycleDocSlug string
+	// LAUN-382: the initiative led by the hidden team and the slug of a document on it.
+	initDocSlug  string
+	hiddenInitID uuid.UUID
 	// hiddenDocComment is a comment on the hidden document.
 	hiddenDocComment uuid.UUID
 	// mixed is a product of ORB and HID; hiddenProductSlug is the slug of
@@ -68,6 +76,36 @@ func (f *teamFixture) addPlanningFixture(t *testing.T) {
 	pf.hiddenDocComment = dc.ID
 	e.must(http.StatusCreated, e.do("POST", f.orgPath("/projects/"+f.hidden["project"]+"/updates"), e.chen,
 		map[string]any{"health": "at_risk", "body": "hidden update body"})).json(t, &update)
+
+	// Documents attached to the hidden team, issue and cycle (decisions-T100 #5).
+	var hissue struct {
+		ID uuid.UUID `json:"id"`
+	}
+	e.must(http.StatusOK, e.do("GET", f.orgPath("/issues/"+f.hidden["issue"]), e.chen, nil)).json(t, &hissue)
+	pf.hiddenIssueID = hissue.ID
+	mkDoc := func(title string, parent map[string]any) string {
+		var d struct {
+			ID   uuid.UUID `json:"id"`
+			Slug string    `json:"slug"`
+		}
+		body := map[string]any{"title": title, "content": title + " body"}
+		for k, v := range parent {
+			body[k] = v
+		}
+		e.must(http.StatusCreated, e.do("POST", f.orgPath("/documents"), e.chen, body)).json(t, &d)
+		f.marks = append(f.marks, title, d.ID.String(), d.Slug, title+" body")
+		return d.Slug
+	}
+	pf.teamDocSlug = mkDoc("Hidden team doc", map[string]any{"teamId": f.hidID.String()})
+	pf.issueDocSlug = mkDoc("Hidden issue doc", map[string]any{"issueId": hissue.ID.String()})
+	pf.cycleDocSlug = mkDoc("Hidden cycle doc", map[string]any{"cycleId": f.hidden["cycle"]})
+	// LAUN-382: an initiative led by the hidden team, and a document on it.
+	if err := e.pool.QueryRow(context.Background(), `INSERT INTO initiatives (org_id, name, team_id) VALUES ($1, 'Hidden goal', $2) RETURNING id`,
+		e.orgID, f.hidID).Scan(&pf.hiddenInitID); err != nil {
+		t.Fatal(err)
+	}
+	f.marks = append(f.marks, pf.hiddenInitID.String(), "Hidden goal")
+	pf.initDocSlug = mkDoc("Hidden initiative doc", map[string]any{"initiativeId": pf.hiddenInitID.String()})
 
 	var hp, mixed struct {
 		ID   uuid.UUID `json:"id"`
@@ -151,6 +189,12 @@ func (f *teamFixture) newIssue(field string, hidden, made any, hiddenRef, madeRe
 	return f.body("POST", "/issues", map[string]any{"team": testdb.TeamKey, "title": "probe"}, field, hidden, made, hiddenRef, madeRef, f.issueCount)
 }
 
+// bulkNew is a POST /issues/bulk-create sample whose body field names a hidden object.
+func (f *teamFixture) bulkNew(field string, hidden, made any, hiddenRef, madeRef string) teamSample {
+	return f.body("POST", "/issues/bulk-create", map[string]any{"team": testdb.TeamKey, "issues": []map[string]any{{"title": "probe"}, {"title": "probe 2"}}},
+		field, hidden, made, hiddenRef, madeRef, f.issueCount)
+}
+
 // listCheck judges a list body with ok.
 func listCheck[T any](ok func([]T) string) func([]byte) string {
 	return func(body []byte) string {
@@ -226,6 +270,9 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 	"GET /issues product": func(f *teamFixture) teamSample {
 		return f.filter("/issues?product=", f.plan.hiddenProductSlug, "made-product")
 	},
+	"GET /insights product": func(f *teamFixture) teamSample {
+		return f.filter("/insights?product=", f.plan.hiddenProductSlug, "made-product")
+	},
 
 	// --- products (#69) ---
 	"GET /teams/{team}/products": func(f *teamFixture) teamSample {
@@ -257,9 +304,31 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 		return s
 	},
 	"GET /projects label": func(f *teamFixture) teamSample { return f.filter("/projects?label=", "secret-pl", "made-pl") },
+	// LAUN-252: a favourite of a hidden project or team is the 400 of a made-up
+	// one (a body reference), no row appears; the list holds no mark.
+	"GET /me/favorites": func(f *teamFixture) teamSample {
+		return teamSample{Method: "GET", Path: f.orgPath("/me/favorites")}
+	},
+	"POST /me/favorites": func(f *teamFixture) teamSample {
+		snap := f.countOf(`SELECT count(*) FROM favorites WHERE org_id = $1`, f.e.orgID)
+		s := f.body("POST", "/me/favorites", map[string]any{"kind": "project"}, "targetId", f.hidden["project"], uuid.NewString(),
+			f.hidden["project"], "", snap)
+		s.Made = s.MissingBody.(map[string]any)["targetId"].(string)
+		t := f.body("POST", "/me/favorites", map[string]any{"kind": "team"}, "targetId", f.hidID.String(), uuid.NewString(),
+			f.hidID.String(), "", snap)
+		t.Made = t.MissingBody.(map[string]any)["targetId"].(string)
+		s.Also = []teamSample{t}
+		return s
+	},
 	"POST /projects": func(f *teamFixture) teamSample {
 		return f.body("POST", "/projects", map[string]any{"name": "probe"}, "teams", []string{"HID"}, []string{"ZZZ"}, "HID", "ZZZ",
 			f.countOf(`SELECT count(*) FROM projects WHERE org_id = $1`, f.e.orgID))
+	},
+	// LAUN-278: a project from a template of a hidden team (or one that names it).
+	"POST /projects templateId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("POST", "/projects", map[string]any{"name": "probe", "teams": []string{testdb.TeamKey}}, "templateId",
+			f.hidden["ptemplate"], made, f.hidden["ptemplate"], made, f.countOf(`SELECT count(*) FROM projects WHERE org_id = $1`, f.e.orgID))
 	},
 	"GET /projects/{project}": func(f *teamFixture) teamSample {
 		made := uuid.NewString()
@@ -302,6 +371,30 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 		return f.path("DELETE", "/projects/"+f.hidden["project"]+"/avatar", "/projects/"+made+"/avatar", f.hidden["project"], made,
 			nil, f.rowJSON("projects", f.hidden["project"]))
 	},
+	// LAUN-357: members of a hidden project are the 404 of a missing project; ?member= names a person, not a team.
+	"GET /projects member": func(f *teamFixture) teamSample { return f.filter("/projects?member=", "hank", "made-user") },
+	// LAUN-387: ?initiative= with a hidden initiative is the empty list of a made-up id.
+	"GET /projects initiative": func(f *teamFixture) teamSample {
+		return f.filter("/projects?initiative=", f.hidden["initiative"], uuid.NewString())
+	},
+	"GET /projects/{project}/members": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("GET", "/projects/"+f.hidden["project"]+"/members", "/projects/"+made+"/members", f.hidden["project"], made, nil, nil)
+	},
+	"POST /projects/{project}/members": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("POST", "/projects/"+f.hidden["project"]+"/members", "/projects/"+made+"/members", f.hidden["project"], made,
+			map[string]any{"user": "me"}, f.countOf(`SELECT count(*) FROM project_members WHERE org_id = $1`, f.e.orgID))
+	},
+	"DELETE /projects/{project}/members/{user}": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("DELETE", "/projects/"+f.hidden["project"]+"/members/me", "/projects/"+made+"/members/me", f.hidden["project"], made,
+			nil, f.countOf(`SELECT count(*) FROM project_members WHERE org_id = $1`, f.e.orgID))
+	},
+	"GET /projects/{project}/graph": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("GET", "/projects/"+f.hidden["project"]+"/graph", "/projects/"+made+"/graph", f.hidden["project"], made, nil, nil)
+	},
 	"GET /projects/{project}/updates": func(f *teamFixture) teamSample {
 		made := uuid.NewString()
 		return f.path("GET", "/projects/"+f.hidden["project"]+"/updates", "/projects/"+made+"/updates", f.hidden["project"], made, nil, nil)
@@ -315,6 +408,81 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 		made, madeU := uuid.NewString(), uuid.NewString()
 		return f.path("GET", "/projects/"+f.hidden["project"]+"/updates/"+f.hidden["update"], "/projects/"+made+"/updates/"+madeU,
 			f.hidden["project"], made, nil, nil)
+	},
+
+	// LAUN-274: dependencies follow the project in the path; a hidden project is the 404 of a missing one.
+	"GET /projects/{project}/dependencies": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("GET", "/projects/"+f.hidden["project"]+"/dependencies", "/projects/"+made+"/dependencies", f.hidden["project"], made, nil, nil)
+	},
+	"POST /projects/{project}/dependencies": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("POST", "/projects/"+f.hidden["project"]+"/dependencies", "/projects/"+made+"/dependencies", f.hidden["project"], made,
+			map[string]any{"type": "blocks", "projectId": f.plan.shared}, f.countOf(`SELECT count(*) FROM project_dependencies WHERE org_id = $1`, f.e.orgID))
+	},
+	"POST /projects/{project}/dependencies projectId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("POST", "/projects/"+f.plan.shared.String()+"/dependencies", map[string]any{"type": "blocks"}, "projectId", f.hidden["project"], made,
+			f.hidden["project"], made, f.countOf(`SELECT count(*) FROM project_dependencies WHERE org_id = $1`, f.e.orgID))
+	},
+	"DELETE /projects/{project}/dependencies/{dependency}": func(f *teamFixture) teamSample {
+		made, madeD := uuid.NewString(), uuid.NewString()
+		return f.path("DELETE", "/projects/"+f.hidden["project"]+"/dependencies/"+madeD, "/projects/"+made+"/dependencies/"+madeD, f.hidden["project"], made,
+			nil, f.countOf(`SELECT count(*) FROM project_dependencies WHERE org_id = $1`, f.e.orgID))
+	},
+	// LAUN-280: edit and delete of a hidden project's update are the 404 of a missing project.
+	"PATCH /projects/{project}/updates/{update}": func(f *teamFixture) teamSample {
+		made, madeU := uuid.NewString(), uuid.NewString()
+		return f.path("PATCH", "/projects/"+f.hidden["project"]+"/updates/"+f.hidden["update"], "/projects/"+made+"/updates/"+madeU,
+			f.hidden["project"], made, map[string]any{"body": "probe"}, f.rows("project_updates"))
+	},
+	"DELETE /projects/{project}/updates/{update}": func(f *teamFixture) teamSample {
+		made, madeU := uuid.NewString(), uuid.NewString()
+		return f.path("DELETE", "/projects/"+f.hidden["project"]+"/updates/"+f.hidden["update"], "/projects/"+made+"/updates/"+madeU,
+			f.hidden["project"], made, nil, f.rows("project_updates"))
+	},
+
+	// LAUN-260: a reaction on a hidden project's update is the 404 of a missing project.
+	"POST /projects/{project}/updates/{update}/reactions": func(f *teamFixture) teamSample {
+		made, madeU := uuid.NewString(), uuid.NewString()
+		return f.path("POST", "/projects/"+f.hidden["project"]+"/updates/"+f.hidden["update"]+"/reactions",
+			"/projects/"+made+"/updates/"+madeU+"/reactions", f.hidden["project"], made,
+			map[string]any{"emoji": "\U0001F44D"}, f.rows("reactions"))
+	},
+	"DELETE /projects/{project}/updates/{update}/reactions": func(f *teamFixture) teamSample {
+		made, madeU := uuid.NewString(), uuid.NewString()
+		return f.path("DELETE", "/projects/"+f.hidden["project"]+"/updates/"+f.hidden["update"]+"/reactions?emoji=%F0%9F%91%8D",
+			"/projects/"+made+"/updates/"+madeU+"/reactions?emoji=%F0%9F%91%8D", f.hidden["project"], made, nil, f.rows("reactions"))
+	},
+
+	// LAUN-276: a resource follows its project; a hidden project is the 404 of a missing one, no row appears.
+	"GET /projects/{project}/resources": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("GET", "/projects/"+f.hidden["project"]+"/resources", "/projects/"+made+"/resources",
+			f.hidden["project"], made, nil, nil)
+	},
+	"POST /projects/{project}/resources": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		body := map[string]any{"label": "Design", "url": "https://example.com/d"}
+		return f.path("POST", "/projects/"+f.hidden["project"]+"/resources", "/projects/"+made+"/resources",
+			f.hidden["project"], made, body, f.rows("project_resources"))
+	},
+	"PUT /projects/{project}/resources/order": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		body := map[string]any{"ids": []string{}}
+		return f.path("PUT", "/projects/"+f.hidden["project"]+"/resources/order", "/projects/"+made+"/resources/order",
+			f.hidden["project"], made, body, f.rows("project_resources"))
+	},
+	"PATCH /projects/{project}/resources/{resource}": func(f *teamFixture) teamSample {
+		made, madeR := uuid.NewString(), uuid.NewString()
+		body := map[string]any{"label": "x"}
+		return f.path("PATCH", "/projects/"+f.hidden["project"]+"/resources/"+madeR, "/projects/"+made+"/resources/"+madeR,
+			f.hidden["project"], made, body, f.rows("project_resources"))
+	},
+	"DELETE /projects/{project}/resources/{resource}": func(f *teamFixture) teamSample {
+		made, madeR := uuid.NewString(), uuid.NewString()
+		return f.path("DELETE", "/projects/"+f.hidden["project"]+"/resources/"+madeR, "/projects/"+made+"/resources/"+madeR,
+			f.hidden["project"], made, nil, f.rows("project_resources"))
 	},
 
 	// --- milestones (#38) ---
@@ -339,9 +507,25 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 			map[string]any{"name": "changed"}, f.rowJSON("milestones", f.hidden["milestone"]))
 	},
 
+	// LAUN-279 (decisions-T66): delete and convert follow the milestone's project.
+	"DELETE /milestones/{milestone}": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("DELETE", "/milestones/"+f.hidden["milestone"], "/milestones/"+made, f.hidden["milestone"], made,
+			nil, f.rowJSON("milestones", f.hidden["milestone"]))
+	},
+	"POST /milestones/{milestone}/convert": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("POST", "/milestones/"+f.hidden["milestone"]+"/convert", "/milestones/"+made+"/convert", f.hidden["milestone"], made,
+			nil, f.rowJSON("milestones", f.hidden["milestone"]))
+	},
+
 	// --- cycles ---
 	"GET /cycles": func(f *teamFixture) teamSample {
 		return teamSample{Method: "GET", Path: f.orgPath("/cycles?limit=200")}
+	},
+	// LAUN-269: the one-off .ics download names the hidden team by key.
+	"GET /cycles.ics": func(f *teamFixture) teamSample {
+		return teamSample{Method: "GET", Path: f.orgPath("/cycles.ics")}
 	},
 	"GET /cycles team": func(f *teamFixture) teamSample {
 		s := f.filter("/cycles?team=", "HID", "ZZZ")
@@ -372,6 +556,12 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 		return f.path("GET", "/cycles/"+f.hidden["cycle"]+"/snapshots", "/cycles/"+made+"/snapshots", f.hidden["cycle"], made, nil,
 			f.countOf(`SELECT count(*) FROM cycle_snapshots WHERE cycle_id = $1`, f.hidden["cycle"]))
 	},
+	// LAUN-270: a read of a computed answer; it changes nothing.
+	"GET /cycles/{cycle}/capacity": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("GET", "/cycles/"+f.hidden["cycle"]+"/capacity", "/cycles/"+made+"/capacity", f.hidden["cycle"], made, nil,
+			f.countOf(`SELECT count(*) FROM cycle_snapshots WHERE cycle_id = $1`, f.hidden["cycle"]))
+	},
 
 	// --- documents and their comments (#38) ---
 	"GET /documents": func(f *teamFixture) teamSample {
@@ -396,8 +586,70 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 		made := uuid.NewString()
 		s := f.path("GET", "/documents/"+f.hidden["document"], "/documents/"+made, f.hidden["document"], made, nil, nil)
 		s.Also = []teamSample{f.path("GET", "/documents/"+f.plan.hiddenDocSlug, "/documents/made-doc-0123456789ab", f.plan.hiddenDocSlug, "made-doc-0123456789ab", nil, nil),
+			f.path("GET", "/documents/"+f.plan.teamDocSlug, "/documents/made-doc-0123456789ab", f.plan.teamDocSlug, "made-doc-0123456789ab", nil, nil),
+			f.path("GET", "/documents/"+f.plan.issueDocSlug, "/documents/made-doc-0123456789ab", f.plan.issueDocSlug, "made-doc-0123456789ab", nil, nil),
+			f.path("GET", "/documents/"+f.plan.cycleDocSlug, "/documents/made-doc-0123456789ab", f.plan.cycleDocSlug, "made-doc-0123456789ab", nil, nil),
+			f.path("GET", "/documents/"+f.plan.initDocSlug, "/documents/made-doc-0123456789ab", f.plan.initDocSlug, "made-doc-0123456789ab", nil, nil),
 			{Kind: ruleList, Method: "GET", Path: f.orgPath("/documents/" + f.plan.openDoc.String())}}
 		return s
+	},
+	"GET /documents team": func(f *teamFixture) teamSample {
+		return f.filter("/documents?team=", f.hidID.String(), uuid.NewString())
+	},
+	"GET /documents issue": func(f *teamFixture) teamSample {
+		return f.filter("/documents?issue=", f.plan.hiddenIssueID.String(), uuid.NewString())
+	},
+	"GET /documents cycle": func(f *teamFixture) teamSample {
+		return f.filter("/documents?cycle=", f.hidden["cycle"], uuid.NewString())
+	},
+	"GET /documents initiative": func(f *teamFixture) teamSample {
+		return f.filter("/documents?initiative=", f.plan.hiddenInitID.String(), uuid.NewString())
+	},
+	"POST /documents initiativeId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("POST", "/documents", map[string]any{"title": "probe"}, "initiativeId", f.plan.hiddenInitID.String(), made, f.plan.hiddenInitID.String(), made,
+			f.countOf(`SELECT count(*) FROM documents WHERE org_id = $1`, f.e.orgID))
+	},
+	"PATCH /documents/{document} initiativeId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("PATCH", "/documents/"+f.plan.openDoc.String(), nil, "initiativeId", f.plan.hiddenInitID.String(), made, f.plan.hiddenInitID.String(), made,
+			f.rowJSON("documents", f.plan.openDoc.String()))
+	},
+	"POST /documents teamId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("POST", "/documents", map[string]any{"title": "probe"}, "teamId", f.hidID.String(), made, f.hidID.String(), made,
+			f.countOf(`SELECT count(*) FROM documents WHERE org_id = $1`, f.e.orgID))
+	},
+	"POST /documents issueId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("POST", "/documents", map[string]any{"title": "probe"}, "issueId", f.plan.hiddenIssueID.String(), made, f.plan.hiddenIssueID.String(), made,
+			f.countOf(`SELECT count(*) FROM documents WHERE org_id = $1`, f.e.orgID))
+	},
+	// LAUN-383: a hidden team's document template is the 400 of a made-up one.
+	"POST /documents templateId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("POST", "/documents", map[string]any{"title": "probe"}, "templateId", f.hidden["dtemplate"], made, f.hidden["dtemplate"], made,
+			f.countOf(`SELECT count(*) FROM documents WHERE org_id = $1`, f.e.orgID))
+	},
+	"POST /documents cycleId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("POST", "/documents", map[string]any{"title": "probe"}, "cycleId", f.hidden["cycle"], made, f.hidden["cycle"], made,
+			f.countOf(`SELECT count(*) FROM documents WHERE org_id = $1`, f.e.orgID))
+	},
+	"PATCH /documents/{document} teamId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("PATCH", "/documents/"+f.plan.openDoc.String(), nil, "teamId", f.hidID.String(), made, f.hidID.String(), made,
+			f.rowJSON("documents", f.plan.openDoc.String()))
+	},
+	"PATCH /documents/{document} issueId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("PATCH", "/documents/"+f.plan.openDoc.String(), nil, "issueId", f.plan.hiddenIssueID.String(), made, f.plan.hiddenIssueID.String(), made,
+			f.rowJSON("documents", f.plan.openDoc.String()))
+	},
+	"PATCH /documents/{document} cycleId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.body("PATCH", "/documents/"+f.plan.openDoc.String(), nil, "cycleId", f.hidden["cycle"], made, f.hidden["cycle"], made,
+			f.rowJSON("documents", f.plan.openDoc.String()))
 	},
 	"PATCH /documents/{document}": func(f *teamFixture) teamSample {
 		made := uuid.NewString()
@@ -417,6 +669,20 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 		made := uuid.NewString()
 		return f.path("POST", "/documents/"+f.hidden["document"]+"/comments", "/documents/"+made+"/comments", f.hidden["document"], made,
 			map[string]any{"body": "probe"}, f.countOf(`SELECT count(*) FROM comments WHERE org_id = $1`, f.e.orgID))
+	},
+	// LAUN-303: the history of a hidden document is the 404 of a missing one.
+	"GET /documents/{document}/versions": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.path("GET", "/documents/"+f.hidden["document"]+"/versions", "/documents/"+made+"/versions", f.hidden["document"], made, nil, nil)
+	},
+	"GET /documents/{document}/versions/{version}": func(f *teamFixture) teamSample {
+		made, v := uuid.NewString(), uuid.NewString()
+		return f.path("GET", "/documents/"+f.hidden["document"]+"/versions/"+v, "/documents/"+made+"/versions/"+v, f.hidden["document"], made, nil, nil)
+	},
+	"POST /documents/{document}/versions/{version}/restore": func(f *teamFixture) teamSample {
+		made, v := uuid.NewString(), uuid.NewString()
+		return f.path("POST", "/documents/"+f.hidden["document"]+"/versions/"+v+"/restore", "/documents/"+made+"/versions/"+v+"/restore",
+			f.hidden["document"], made, nil, f.rowJSON("documents", f.hidden["document"]))
 	},
 	// A reply to a comment the caller cannot see (on a hidden issue, and on a
 	// hidden document) answers as a made-up parent.
@@ -456,9 +722,41 @@ var planningSamples = map[string]func(f *teamFixture) teamSample{
 		made := uuid.NewString()
 		return f.newIssue("state", f.hiddenState, made, f.hiddenState, made)
 	},
+	"POST /issues templateId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.newIssue("templateId", f.hidden["template"], made, f.hidden["template"], made)
+	},
 	"POST /issues labels": func(f *teamFixture) teamSample {
 		made := uuid.NewString()
 		return f.newIssue("labels", []string{f.hiddenLabel}, []string{made}, f.hiddenLabel, made)
+	},
+	// LAUN-267: the bulk create has the fields of POST /issues; a hidden or made-up
+	// reference refuses the whole request with 400 and writes no issue.
+	"POST /issues/bulk-create": func(f *teamFixture) teamSample {
+		return f.bulkNew("team", "HID", "ZZZ", "HID", "ZZZ")
+	},
+	"POST /issues/bulk-create parent": func(f *teamFixture) teamSample {
+		return f.bulkNew("parent", f.hidden["issue"], "HID-999", f.hidden["issue"], "HID-999")
+	},
+	"POST /issues/bulk-create projectId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.bulkNew("projectId", f.hidden["project"], made, f.hidden["project"], made)
+	},
+	"POST /issues/bulk-create milestoneId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.bulkNew("milestoneId", f.hidden["milestone"], made, f.hidden["milestone"], made)
+	},
+	"POST /issues/bulk-create cycleId": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.bulkNew("cycleId", f.hidden["cycle"], made, f.hidden["cycle"], made)
+	},
+	"POST /issues/bulk-create state": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.bulkNew("state", f.hiddenState, made, f.hiddenState, made)
+	},
+	"POST /issues/bulk-create labels": func(f *teamFixture) teamSample {
+		made := uuid.NewString()
+		return f.bulkNew("labels", []string{f.hiddenLabel}, []string{made}, f.hiddenLabel, made)
 	},
 }
 

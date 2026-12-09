@@ -201,9 +201,9 @@ func (s *PersonalWebhooks) Create(ctx context.Context, org, user uuid.UUID, in P
 		return PersonalView{}, err
 	}
 	switch in.Kind {
-	case ChatSlack, ChatDiscord, ChatFluxer, ChatCustom:
+	case ChatSlack, ChatDiscord, ChatFluxer, ChatTeams, ChatCustom:
 	default:
-		return PersonalView{}, httpx.Invalid("kind must be slack, discord, fluxer or custom")
+		return PersonalView{}, httpx.Invalid("kind must be slack, discord, fluxer, teams or custom")
 	}
 	evs := []string{PersonalAssigned, PersonalMyIssues}
 	if in.Events != nil {

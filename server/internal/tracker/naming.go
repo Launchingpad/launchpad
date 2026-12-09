@@ -143,6 +143,8 @@ type cursor struct {
 	// Match is set when the last item of a ticket-number search page was the
 	// ticket the query names (LAUN-133): those rows sort before the rest.
 	Match bool `json:"m,omitempty"`
+	// Key is the sort key of the last item of a customer sort page (LAUN-394).
+	Key *int64 `json:"k,omitempty"`
 }
 
 func encodeCursor(c cursor) string {
@@ -156,7 +158,7 @@ func decodeCursor(s string) (cursor, error) {
 		return cursor{}, fmt.Errorf("malformed cursor")
 	}
 	var c cursor
-	if err := json.Unmarshal(b, &c); err != nil || c.ID == uuid.Nil || (c.At.IsZero() && !(c.OrderBy == "manual" && c.Rank != nil)) {
+	if err := json.Unmarshal(b, &c); err != nil || c.ID == uuid.Nil || (c.At.IsZero() && !(c.OrderBy == "manual" && c.Rank != nil) && !(c.Key != nil && (c.OrderBy == "customerRequests" || c.OrderBy == "customerRevenue"))) {
 		return cursor{}, fmt.Errorf("malformed cursor")
 	}
 	return c, nil

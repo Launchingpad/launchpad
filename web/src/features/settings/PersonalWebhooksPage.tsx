@@ -22,13 +22,14 @@ import { PERSONAL_EVENTS, PERSONAL_LIMIT_FALLBACK, personalErrorText } from './p
 import org from './organisation.module.css';
 import styles from './chatServices.module.css';
 import ui from '../../styles/ui.module.css';
+import { mediumDate, useDisplayFormats } from '../../lib/time';
 
 function when(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return mediumDate(iso);
 }
 
 /**
- * Settings, Personal webhooks (LAUN-229, decisions-T40): up to three Slack, Discord, Fluxer or custom webhooks
+ * Settings, Personal webhooks (LAUN-229, decisions-T40): up to three Slack, Discord, Fluxer, Teams or custom webhooks
  * of the signed-in member. They post when an issue is assigned to the member, or when an issue the member
  * owns changes. Only the member sees them. A webhook URL is a secret and is write-only: the page shows the
  * host name, never the URL.
@@ -39,7 +40,7 @@ export function PersonalWebhooksPage() {
   return (
     <SettingsPage
       title="Personal webhooks"
-      description="Get a post in your own Slack, Discord, Fluxer or other webhook when an issue is assigned to you, or when an issue you own changes. Only you see these webhooks. A post says what happened and links to Launchpad. It never holds a title, a comment or a person's name."
+      description="Get a post in your own Slack, Discord, Fluxer, Teams or other webhook when an issue is assigned to you, or when an issue you own changes. Only you see these webhooks. A post says what happened and links to Launchpad. It never holds a title, a comment or a person's name."
     >
       <div className={org.touch}>
         {list.isPending ? (
@@ -68,7 +69,8 @@ function statusOf(s: PersonalWebhook): { text: string; tone: 'ok' | 'fail' | 'wa
   if (!s.enabled) return { text: 'Off', tone: 'off' };
   if (s.secretUnreadable) return { text: 'Webhook unreadable', tone: 'warn' };
   if (s.lastError) return { text: 'Last post failed', tone: 'fail' };
-  if (s.lastOkAt) return { text: 'Working', tone: 'ok' };
+  // Workflows answers 202 before Teams shows the post, so a Teams service cannot say "Working" (decisions-T63 #7).
+  if (s.lastOkAt) return { text: s.kind === 'teams' ? 'Accepted by Workflows' : 'Working', tone: 'ok' };
   return { text: 'Not used yet', tone: 'plain' };
 }
 
@@ -273,6 +275,7 @@ function Row({
   onTest: () => void;
   onRemove: () => void;
 }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const st = statusOf(s);
   const chip =
     st.tone === 'fail'

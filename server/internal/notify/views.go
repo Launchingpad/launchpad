@@ -1,7 +1,9 @@
 package notify
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -14,6 +16,7 @@ import (
 	"devops/internal/database"
 	"devops/internal/dbq"
 	"devops/internal/httpx"
+	"devops/internal/viewdisplay"
 )
 
 // Remembered issue-page views (LAUN-141, docs/internal/decisions-T23-view-preferences.md).
@@ -41,7 +44,10 @@ type ViewPreference struct {
 	HiddenColumns []string `json:"hiddenColumns"`
 	// GroupBy is the board's column source (LAUN-171): state, assignee, priority, label or project.
 	GroupBy string `json:"groupBy"`
-	At      int64  `json:"at"`
+	// Display is the display options (LAUN-365): order, grouping, show or hide, row and card properties.
+	// nil (JSON null): no device ever wrote them for this place ("never synced"); the web then keeps its own.
+	Display *viewdisplay.Options `json:"display"`
+	At      int64                `json:"at"`
 }
 
 // ViewPreferenceInput is the body of a PUT.
@@ -53,7 +59,9 @@ type ViewPreferenceInput struct {
 	HiddenColumns []string `json:"hiddenColumns"`
 	// LAUN-171: optional. Absent means "state" (a PUT replaces the whole row).
 	GroupBy string `json:"groupBy"`
-	At      *int64 `json:"at"`
+	// LAUN-365: optional. Absent or null keeps the stored display; {} is the defaults. Read strictly in PutView.
+	Display json.RawMessage `json:"display"`
+	At      *int64          `json:"at"`
 }
 
 // Limits of the hidden column list (decisions-T23 "LAUN-163"): the migration's CHECK is the backstop.
@@ -85,6 +93,18 @@ func cleanColumns(in []string) ([]string, error) {
 	return out, nil
 }
 
+// displayOf reads a stored blob: nil is "never synced". The column is checked on write; a blob that does not parse reads as the defaults.
+func displayOf(b []byte) *viewdisplay.Options {
+	if b == nil {
+		return nil
+	}
+	o, err := viewdisplay.Parse(b)
+	if err != nil {
+		o = viewdisplay.Options{}
+	}
+	return &o
+}
+
 func nonNil(a []string) []string {
 	if a == nil {
 		return []string{}
@@ -105,7 +125,7 @@ func (s *Service) ListViews(ctx context.Context, orgID, userID uuid.UUID) (ViewP
 	}
 	out := ViewPreferenceList{Items: make([]ViewPreference, 0, len(rows))}
 	for _, r := range rows {
-		out.Items = append(out.Items, ViewPreference{Place: r.Place, View: r.View, Sort: r.Sort, HideEmpty: r.HideEmpty, HiddenColumns: nonNil(r.HiddenColumns), GroupBy: r.GroupBy, At: r.ChangedAt})
+		out.Items = append(out.Items, ViewPreference{Place: r.Place, View: r.View, Sort: r.Sort, HideEmpty: r.HideEmpty, HiddenColumns: nonNil(r.HiddenColumns), GroupBy: r.GroupBy, Display: displayOf(r.Display), At: r.ChangedAt})
 	}
 	return out, nil
 }
@@ -135,6 +155,16 @@ func (s *Service) PutView(ctx context.Context, orgID, userID uuid.UUID, place st
 	if err != nil {
 		return ViewPreference{}, err
 	}
+	var displayJSON []byte // nil: keep what is stored
+	if t := bytes.TrimSpace(in.Display); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
+		disp, err := viewdisplay.Parse(t)
+		if err != nil {
+			return ViewPreference{}, err
+		}
+		if displayJSON, err = disp.Marshal(); err != nil {
+			return ViewPreference{}, fmt.Errorf("encode display: %w", err)
+		}
+	}
 	// A clock that runs ahead must not freeze the place against later writes.
 	at := min(*in.At, s.now().UnixMilli())
 	var out ViewPreference
@@ -145,20 +175,20 @@ func (s *Service) PutView(ctx context.Context, orgID, userID uuid.UUID, place st
 		}
 		q := s.q.WithTx(tx)
 		row, err := q.UpsertViewPreference(ctx, dbq.UpsertViewPreferenceParams{
-			OrgID: orgID, UserID: userID, Place: place, View: in.View, Sort: in.Sort, HideEmpty: in.HideEmpty, HiddenColumns: hidden, GroupBy: in.GroupBy, ChangedAt: at,
+			OrgID: orgID, UserID: userID, Place: place, View: in.View, Sort: in.Sort, HideEmpty: in.HideEmpty, HiddenColumns: hidden, GroupBy: in.GroupBy, Display: displayJSON, ChangedAt: at,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			cur, gerr := q.GetViewPreference(ctx, dbq.GetViewPreferenceParams{OrgID: orgID, UserID: userID, Place: place})
 			if gerr != nil {
 				return fmt.Errorf("get view preference: %w", gerr)
 			}
-			out = ViewPreference{Place: cur.Place, View: cur.View, Sort: cur.Sort, HideEmpty: cur.HideEmpty, HiddenColumns: nonNil(cur.HiddenColumns), GroupBy: cur.GroupBy, At: cur.ChangedAt}
+			out = ViewPreference{Place: cur.Place, View: cur.View, Sort: cur.Sort, HideEmpty: cur.HideEmpty, HiddenColumns: nonNil(cur.HiddenColumns), GroupBy: cur.GroupBy, Display: displayOf(cur.Display), At: cur.ChangedAt}
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("upsert view preference: %w", err)
 		}
-		out = ViewPreference{Place: row.Place, View: row.View, Sort: row.Sort, HideEmpty: row.HideEmpty, HiddenColumns: nonNil(row.HiddenColumns), GroupBy: row.GroupBy, At: row.ChangedAt}
+		out = ViewPreference{Place: row.Place, View: row.View, Sort: row.Sort, HideEmpty: row.HideEmpty, HiddenColumns: nonNil(row.HiddenColumns), GroupBy: row.GroupBy, Display: displayOf(row.Display), At: row.ChangedAt}
 		if err := q.TrimViewPreferences(ctx, dbq.TrimViewPreferencesParams{OrgID: orgID, UserID: userID, Offset: MaxViewPlaces}); err != nil {
 			return fmt.Errorf("trim view preferences: %w", err)
 		}

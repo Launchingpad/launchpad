@@ -14,20 +14,29 @@ export const EVENT_TYPES: ApiEvent['type'][] = [
   'issue.created',
   'issue.updated',
   'issue.deleted',
+  'issue.moved', // LAUN-256: two events per move, one per team
   'comment.created',
   'comment.updated',
   'comment.deleted',
   'relation.created',
   'relation.deleted',
   'attachment.created',
+  'attachment.deleted',
   'label.created',
+  'label.updated',
+  'label.deleted',
   // Every other type the server emits (decisions-T27; events.test.ts keeps this list equal to the server's).
   'project.created',
   'project.updated',
   'project_update.created',
+  'project_update.updated',
+  'project_update.deleted',
   'project.update_due',
+  'pulse.due', // LAUN-296
   'milestone.created',
   'milestone.updated',
+  'milestone.deleted', // LAUN-279
+  'milestone.converted',
   'document.created',
   'document.updated',
   'cycle.created',
@@ -45,6 +54,12 @@ export const EVENT_TYPES: ApiEvent['type'][] = [
   'project_label.created',
   'project_label.updated',
   'project_label.deleted',
+  'initiative.created',
+  'initiative.updated',
+  'initiative.deleted',
+  'initiative_update.created', // LAUN-272
+  'initiative_update.updated',
+  'initiative_update.deleted',
   'product.created',
   'product.updated',
   'product.deleted',
@@ -56,7 +71,42 @@ export const EVENT_TYPES: ApiEvent['type'][] = [
   'slack.updated',
   'chat_service.updated',
   'push.updated',
+  'webhook.updated', // LAUN-312: admins only
   'member.access_changed',
+  'reaction.added', // LAUN-260
+  'reaction.removed',
+  'project.member_added', // LAUN-357
+  'project.member_removed',
+  'customer.created', // LAUN-287
+  'customer.updated',
+  'customer.deleted',
+  'customer_request.created',
+  'customer_request.updated',
+  'customer_request.deleted',
+  'view.created', // LAUN-253: a workspace view
+  'view.updated',
+  'view.deleted',
+  'dashboard.created', // LAUN-305: an org or team dashboard
+  'dashboard.updated',
+  'dashboard.deleted',
+  'project_template.created', // LAUN-278
+  'project_template.updated',
+  'project_template.deleted',
+  'document_template.created', // LAUN-383
+  'document_template.updated',
+  'document_template.deleted',
+  'issue_template.created', // LAUN-255
+  'issue_template.updated',
+  'issue_template.deleted',
+  'project_dependency.created', // LAUN-274
+  'project_dependency.deleted',
+  'project_resource.created', // LAUN-276
+  'project_resource.updated',
+  'project_resource.deleted',
+  'project_resource.reordered',
+  'release.created', // LAUN-308
+  'release.updated',
+  'release.deleted',
 ];
 
 /** The slice of EventSource the stream needs. Tests pass a fake. */
@@ -73,9 +123,11 @@ const defaultFactory: EventSourceFactory = (url, init) =>
 
 /** A project answer carries live issue counts (LAUN-170): an issue change refreshes the lists and the details. */
 export function refreshProjectCounts(qc: QueryClient, org: string): void {
+  void qc.invalidateQueries({ queryKey: keys.initiatives(org) }); // a rollup holds project and issue counts (LAUN-271)
   void qc.invalidateQueries({ queryKey: keys.projectsAll(org) });
   void qc.invalidateQueries({ queryKey: ['org', org, 'projects'] });
   void qc.invalidateQueries({ queryKey: keys.projectDetails(org) });
+  void qc.invalidateQueries({ queryKey: ['org', org, 'milestones'] }); // LAUN-279: milestone progress counts issues too
 }
 
 /**
@@ -90,6 +142,15 @@ export function invalidateForEvent(qc: QueryClient, org: string, ev: Pick<ApiEve
       inv(keys.issues(org));
       inv(keys.issueDetails(org));
       inv(keys.issueSubscriptions(org)); // the assignee is a reason (LAUN-38); a second tab or a colleague may change it
+      inv(['org', org, 'cycle-capacity']); // LAUN-270: planned load changes with an estimate, a state or a cycle
+      refreshProjectCounts(qc, org);
+      break;
+    case 'issue.moved': // LAUN-256 (decisions-T93 #28): left or arrived in a team; identifier, state, labels and cycle changed
+      inv(keys.issues(org));
+      inv(keys.issueDetails(org));
+      inv(keys.issueSubscriptions(org));
+      inv(keys.commentsAll(org));
+      inv(['org', org, 'cycle-progress']);
       refreshProjectCounts(qc, org);
       break;
     case 'issue.deleted': // LAUN-201: the row, its comments, relations and attachments are gone; sub-issues lose the parent
@@ -97,27 +158,111 @@ export function invalidateForEvent(qc: QueryClient, org: string, ev: Pick<ApiEve
       inv(keys.issueDetails(org)); // an open page of it answers 404 once and shows "This issue was deleted"
       inv(keys.issueSubscriptions(org));
       inv(keys.commentsAll(org));
+      inv(keys.documentsAll(org)); // its documents cascade away (T100 #2)
       inv(keys.inboxAll(org)); // its notifications cascade away
       inv(keys.unread(org));
       inv(['org', org, 'cycle-progress']);
+      inv(['org', org, 'cycle-capacity']);
       refreshProjectCounts(qc, org);
       break;
     case 'comment.created':
     case 'comment.updated':
     case 'comment.deleted':
       inv(keys.commentsAll(org));
+      inv(keys.documentCommentsAll(org)); // LAUN-381: a comment on a document
       // A commenter is a reason (LAUN-38). An edit changes none, but the extra read is cheap.
       if (ev.type !== 'comment.updated') inv(keys.issueSubscriptions(org));
       break;
+    case 'reaction.added': // LAUN-260: the groups sit on the issue, its comments and the project updates
+    case 'reaction.removed':
+      inv(keys.issueDetails(org));
+      inv(keys.commentsAll(org));
+      inv(['org', org, 'project-updates']);
+      inv(keys.initiatives(org)); // the project health rollup of an initiative (LAUN-272)
+      inv(['org', org, 'pulse']);
+      break;
+    case 'project_template.created': // LAUN-278
+    case 'project_template.updated':
+    case 'project_template.deleted':
+      inv(keys.projectTemplates(org));
+      break;
+    case 'document_template.created': // LAUN-383
+    case 'document_template.updated':
+    case 'document_template.deleted':
+      inv(keys.documentTemplates(org));
+      break;
+    case 'issue_template.created': // LAUN-255
+    case 'issue_template.updated':
+    case 'issue_template.deleted':
+      inv(keys.issueTemplates(org));
+      break;
+    case 'project_dependency.created': // LAUN-274: the list on the project page and the counts in the project lists
+    case 'project_dependency.deleted':
+      inv(['org', org, 'project-dependencies']);
+      refreshProjectCounts(qc, org);
+      break;
+    case 'customer.created': // LAUN-287: a customer is org-wide; a merge or delete also moves its requests
+    case 'customer.updated':
+    case 'customer.deleted':
+      inv(keys.customers(org));
+      inv(keys.customerRequests(org));
+      break;
+    case 'customer_request.created':
+    case 'customer_request.updated':
+    case 'customer_request.deleted':
+      inv(keys.customers(org)); // the request count
+      inv(keys.customerRequests(org));
+      break;
+    case 'project.member_added': // LAUN-357: the member list, "my projects" and the follow list
+    case 'project.member_removed':
+      inv(['org', org, 'project-members']);
+      refreshProjectCounts(qc, org);
+      inv(keys.projectFollows(org));
+      inv(keys.myProjects(org));
+      break;
+    case 'view.created': // LAUN-253
+    case 'view.updated':
+    case 'view.deleted':
+      inv(keys.savedViews(org));
+      break;
+    case 'dashboard.created': // LAUN-305
+    case 'dashboard.updated':
+    case 'dashboard.deleted':
+      inv(keys.dashboards(org));
+      break;
+    case 'project_resource.created': // LAUN-276: the links sit on the project page
+    case 'project_resource.updated':
+    case 'project_resource.deleted':
+    case 'project_resource.reordered':
+      inv(['org', org, 'project-resources']);
+      break;
+    case 'release.created': // LAUN-308, LAUN-398: the releases page
+    case 'release.updated':
+    case 'release.deleted':
+      inv(keys.releases(org));
+      break;
     case 'relation.created':
     case 'relation.deleted':
-    case 'attachment.created': // a link or file shows in the Activity timeline (LAUN-48); the server emits no attachment.deleted
+    case 'attachment.created': // a link or file shows in the Activity timeline (LAUN-48)
+    case 'attachment.deleted': // LAUN-331: the row is gone from the list
       inv(keys.issueDetails(org));
+      break;
+    case 'document.created': // LAUN-381: lists and details of documents
+    case 'document.updated':
+      inv(keys.documentsAll(org));
       break;
     case 'label.created':
       inv(keys.labels(org));
       break;
+    // LAUN-406: a rename or recolour shows on every issue that carries the label; a delete removes it from them.
+    case 'label.updated':
+    case 'label.deleted':
+      inv(keys.labels(org));
+      inv(keys.issues(org));
+      inv(keys.issueDetails(org));
+      break;
     case 'team.deleted':
+      // Documents need no refresh here: the server refuses a team or cycle delete while a document hangs on it (T100 #2).
       // Its labels, cycles and project links go with it (cascade, LAUN-191).
       refreshProjectCounts(qc, org);
       inv(keys.labels(org));
@@ -134,6 +279,10 @@ export function invalidateForEvent(qc: QueryClient, org: string, ev: Pick<ApiEve
       inv(keys.issueDetails(org));
       // LAUN-244: a change of a team's git workflow rules is a team.updated too.
       inv(['org', org, 'git-workflow']);
+      // LAUN-318: so is a change of a team's inbound hooks.
+      inv(['org', org, 'inbound-hooks']);
+      // LAUN-263: a change of a team's recurring issues is a team.updated too.
+      inv(['org', org, 'recurring-issues']);
       break;
     // LAUN-172: a cycle's name, dates, completion or delete (its dates and its neighbour's move together;
     // a completion or a job run also moves issues, but those send issue.updated).
@@ -143,15 +292,32 @@ export function invalidateForEvent(qc: QueryClient, org: string, ev: Pick<ApiEve
     case 'cycle.deleted':
       inv(['org', org, 'cycles']);
       inv(['org', org, 'cycle-progress']);
+      inv(['org', org, 'cycle-capacity']);
       break;
     case 'project.deleted': // the project's issues lose it (LAUN-191)
       refreshProjectCounts(qc, org);
       inv(keys.issues(org));
       inv(keys.issueDetails(org));
-      inv(['org', org, 'milestones']); // its milestones go with it (no documents cache exists)
+      inv(['org', org, 'milestones']); // its milestones go with it
+      inv(keys.documentsAll(org)); // its documents are detached (T26)
+      break;
+    // LAUN-279: a milestone's name, date or order changed; a delete or convert also moves its issues.
+    case 'milestone.created':
+    case 'milestone.updated':
+      inv(['org', org, 'milestones']);
+      break;
+    case 'milestone.deleted':
+    case 'milestone.converted':
+      inv(['org', org, 'milestones']);
+      refreshProjectCounts(qc, org);
+      inv(keys.issues(org));
+      inv(keys.issueDetails(org));
       break;
     case 'project_update.created': // another person posted an update (LAUN-196)
+    case 'project_update.updated': // LAUN-280: edited or deleted
+    case 'project_update.deleted':
       inv(['org', org, 'project-updates']);
+      inv(['org', org, 'pulse']); // the feed and the sidebar badge (LAUN-296)
       break;
     case 'project_status.created': // LAUN-195: a status's name and colour show on every project
     case 'project_status.updated':
@@ -166,7 +332,16 @@ export function invalidateForEvent(qc: QueryClient, org: string, ev: Pick<ApiEve
     case 'project_label.updated':
     case 'project_label.deleted':
       inv(keys.projectLabels(org));
+      inv(keys.initiatives(org)); // an initiative carries labels too (LAUN-271)
       refreshProjectCounts(qc, org);
+      break;
+    case 'initiative.created': // LAUN-271
+    case 'initiative.updated': // also the project links and the resources
+    case 'initiative.deleted':
+    case 'initiative_update.created': // LAUN-272: the updates list and the health on the initiative
+    case 'initiative_update.updated':
+    case 'initiative_update.deleted':
+      inv(keys.initiatives(org));
       break;
     case 'product.created':
     case 'product.updated': // also archive and restore
@@ -178,6 +353,7 @@ export function invalidateForEvent(qc: QueryClient, org: string, ev: Pick<ApiEve
       break;
     case 'org.updated': // the name, time zone or default team (LAUN-98); the sidebar reads the name from the session
       inv(keys.orgDetail(org));
+      inv(keys.pulseSettings(org)); // the org default cadence (LAUN-296)
       inv(keys.onboarding(org));
       inv(keys.session);
       break;
@@ -192,6 +368,9 @@ export function invalidateForEvent(qc: QueryClient, org: string, ev: Pick<ApiEve
     case 'slack.updated': // legacy (LAUN-198): old feed rows; nothing emits it since LAUN-204
     case 'chat_service.updated': // another admin added, changed or removed a chat service (LAUN-204)
       inv(keys.chat(org));
+      break;
+    case 'webhook.updated': // another admin added, changed, rotated or removed a webhook (LAUN-312)
+      inv(keys.webhooks(org));
       break;
     case 'push.updated': // another admin set, changed or removed the push relay (LAUN-197)
       inv(keys.push(org));
@@ -238,10 +417,14 @@ const MIXED = new Set([
   'projects-all',
   'project', // a project's detail: it may be a project of the lost team only
   'project-updates',
+  'project-dependencies', // LAUN-274: an edge may join a project of a lost team
   'milestones',
   'cycle-progress',
+  'documents', // a document of a lost team is hidden (T100 #5)
+  'cycle-capacity',
   'labels', // team labels
   'products',
+  'initiatives', // a lead team that is lost hides the initiative (LAUN-271)
 ]);
 
 // ---- the last team set this module saw, per query client and org (not the teams query itself) ----

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { Issue } from '../../api/types';
+import type { Issue, IssueDraft } from '../../api/types';
+import type { Prefill } from '../../lib/prefill';
 
 export interface CreateDefaults {
   team?: string;
@@ -8,6 +9,12 @@ export interface CreateDefaults {
   parent?: string;
   state?: string;
   assignee?: string;
+  /** LAUN-264: values from a pre-filled link (`/new?title=...`). Data only; the form checks each one. */
+  prefill?: Prefill;
+  /** LAUN-360: open with the Template picker open and no default template applied (Shift C). */
+  pickTemplate?: boolean;
+  /** LAUN-266: a saved draft opened from the Drafts page. It wins over the local draft; a link's prefill wins over it. */
+  draft?: IssueDraft;
 }
 interface UiState {
   create: CreateDefaults | null;

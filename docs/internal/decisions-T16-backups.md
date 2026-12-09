@@ -3154,3 +3154,26 @@ on a fast host and tests less on a slow one. Replaced with signals:
 - Found by the stress run: the LAUN-175 `TestStall` (s3 and webdav) "download stops" subtest read the package variable
   `stallAfter` in a goroutine that outlives the subtest, while the parent test restores it (a data race under `-race`, seen at
   `-count=20 --cpus 1`). The goroutine now uses a local copy taken before it starts. Test-only.
+
+## LAUN-337: CapRover makes no dumps (documented, not built)
+
+The CapRover template (`deploy/caprover/one-click-app.yml.in`) has no `backup` service and no `offsite` worker, and CapRover
+has no scheduler. So `backup_dumps` stays empty, the "no dump in 36 hours" banner (#41) always shows, and off-site backup
+cannot run there.
+
+1. **Choice: document, reword the banner.** The smaller of the two options in the ticket. An in-app dump would need `pg_dump`
+   in the API image (the API image has none; the `offsite` worker has none on purpose, #10 to #15), and a sidecar loop would
+   need a second image and the `offsite` database role and networks the template cannot express. Both change the security
+   shape of this record, so they are left for their own ticket.
+2. **The banner** (`no_recent_dump` in `backupText.ts`) now says where dumps come from and points to the "Backups" section of
+   `docs/caprover.md`. The server does not know the install kind, so the text is the same on every install; the API field
+   `noRecentDump` and its 36-hour rule are unchanged.
+3. **The doc says** that CapRover has no dump job and no off-site backup, and gives a volume backup and a `pg_dump | age` cron
+   recipe. The 0600 mode is `umask 077`; the recipe writes no `backup_dumps` row.
+4. **Not done:** a scheduled dump or off-site worker on CapRover.
+
+5. **Manual download (LAUN-350).** The Backups page has a "Download a backup now" card, always shown, and the
+   `no_recent_dump` banner links to it. It reuses the T46 move export (decisions-T46-move-server.md): the same component
+   (`MoveExport`), routes, passphrase rules and file. No second dump format, no `pg_dump`, no API change. It writes no
+   `backup_runs` or `backup_dumps` row and does not clear `no_recent_dump`. The page does not detect CapRover. The file is a
+   snapshot at one moment (T46 has no write freeze). `docs/caprover.md` names it the supported manual backup.

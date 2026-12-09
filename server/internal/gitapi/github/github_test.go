@@ -593,3 +593,27 @@ func TestReadReviewTooManyPagesIsAnError(t *testing.T) {
 		t.Error("endless pages must be an error")
 	}
 }
+
+// LAUN-309: the list answer carries requested_reviewers; teams are not read.
+func TestListOpenChanges_Reviewers(t *testing.T) {
+	with := prJSON(1, false, 7, 7)
+	with["requested_reviewers"] = []any{map[string]any{"login": "Review-Er"}}
+	with["requested_teams"] = []any{map[string]any{"slug": "core"}}
+	f := newFake(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/repositories/7/pulls" {
+			return false
+		}
+		js(w, 200, []any{with, prJSON(2, false, 7, 7)})
+		return true
+	})
+	pg, err := f.client().ListOpenChanges(context.Background(), scm.RepoRef{ID: "7"}, "")
+	if err != nil || len(pg.Items) != 2 {
+		t.Fatalf("%+v %v", pg, err)
+	}
+	if a := pg.Items[0]; !a.ReviewersKnown || len(a.Reviewers) != 1 || a.Reviewers[0] != "Review-Er" {
+		t.Errorf("with reviewers: %+v", a)
+	}
+	if b := pg.Items[1]; b.ReviewersKnown {
+		t.Errorf("without the field: %+v", b)
+	}
+}

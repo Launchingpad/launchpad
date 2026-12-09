@@ -1,0 +1,4 @@
+/* LAUN-293: the menu wrapper takes no inline width, so a small icon button stays small. */
+.wrap {
+  display: inline-block;
+}

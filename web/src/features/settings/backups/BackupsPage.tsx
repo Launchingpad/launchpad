@@ -4,6 +4,7 @@ import { Spinner } from '../../../ui/States';
 import { useIsPlatformAdmin } from '../access';
 import { NoAccess, SettingsPage } from '../SettingsParts';
 import { BackupChanges, BackupRuns } from './BackupHistory';
+import { BackupDownload } from './BackupDownload';
 import { BackupDestinations } from './BackupDestinations';
 import { BackupNotices } from './BackupNotices';
 import { BackupRecipients } from './BackupRecipients';
@@ -56,6 +57,7 @@ function BackupsView() {
         <>
           <BackupBanners status={status.data} />
           <BackupStatusSection status={status.data} keysSaved={keysSaved} onKeysSaved={setKeysSaved} />
+          <BackupDownload />
           <BackupRecipients />
           <BackupDestinations
             supportedTypes={status.data.supportedTypes}

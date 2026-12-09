@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strconv"
 
 	"github.com/go-chi/chi/v5"
 
@@ -58,12 +59,89 @@ func (s *Server) putGitWorkflow(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, wf)
 }
 
-func (s *Server) deleteTeam(w http.ResponseWriter, r *http.Request) {
-	o, p := ctxOrgPrincipal(r)
-	if err := s.svc.DeleteTeam(r.Context(), o, p, chi.URLParam(r, "team")); err != nil {
+// getTriageSettings and putTriageSettings: a team's Triage settings (LAUN-283, decisions-T106).
+// Any token that sees the team reads; org admin scope writes. An agent token
+// never carries admin scope (T10 #3): agents read only, and an on-call tool uses
+// a human admin's token.
+func (s *Server) getTriageSettings(w http.ResponseWriter, r *http.Request) {
+	o, _ := ctxOrgPrincipal(r)
+	t, err := s.svc.GetTriageSettings(r.Context(), o, chi.URLParam(r, "team"))
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
+	httpx.WriteJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) putTriageSettings(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	var in tracker.TriageSettingsInput
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	t, err := s.svc.SetTriageSettings(r.Context(), o, p, chi.URLParam(r, "team"), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, t)
+}
+
+// refuseTriageRulesAgents: agents get no triage rule route (decisions-T105).
+var refuseTriageRulesAgents = refuseAgentsWith("triage rules are not available to agent users")
+
+// getTriageRules, putTriageRules and previewTriageRules: a team's triage rules
+// (LAUN-282, decisions-T105). Members read and preview, org admins write.
+func (s *Server) getTriageRules(w http.ResponseWriter, r *http.Request) {
+	o, _ := ctxOrgPrincipal(r)
+	out, err := s.svc.GetTriageRules(r.Context(), o, chi.URLParam(r, "team"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) putTriageRules(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	var in tracker.TriageRulesInput
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out, err := s.svc.SetTriageRules(r.Context(), o, p, chi.URLParam(r, "team"), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) previewTriageRules(w http.ResponseWriter, r *http.Request) {
+	o, _ := ctxOrgPrincipal(r)
+	var in tracker.TriagePreviewInput
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out, err := s.svc.PreviewTriageRules(r.Context(), o, chi.URLParam(r, "team"), in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) deleteTeam(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	ended, err := s.svc.DeleteTeam(r.Context(), o, p, chi.URLParam(r, "team"))
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	// LAUN-256 (decisions-T93 #37): the old identifiers that stopped resolving.
+	w.Header().Set("Launchpad-Old-Identifiers-Ended", strconv.Itoa(ended))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -149,6 +227,35 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- milestones ------------------------------------------------------------
+
+func (s *Server) deleteMilestone(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	id, err := pathUUID(r, "milestone")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if err := s.svc.DeleteMilestone(r.Context(), o, p, id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) convertMilestone(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	id, err := pathUUID(r, "milestone")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	pr, err := s.svc.ConvertMilestone(r.Context(), o, p, id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, pr)
+}
 
 func (s *Server) listMilestones(w http.ResponseWriter, r *http.Request) {
 	o, _ := ctxOrgPrincipal(r)
@@ -311,6 +418,21 @@ func (s *Server) listCycleSnapshots(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, httpx.Page[tracker.CycleSnapshot]{Items: snaps})
 }
 
+func (s *Server) getCycleCapacity(w http.ResponseWriter, r *http.Request) {
+	o, _ := ctxOrgPrincipal(r)
+	id, err := pathUUID(r, "cycle")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	c, err := s.svc.CycleCapacity(r.Context(), o, id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, c)
+}
+
 // --- documents -------------------------------------------------------------
 
 func (s *Server) listDocuments(w http.ResponseWriter, r *http.Request) {
@@ -456,6 +578,22 @@ func (s *Server) deleteProjectLabel(w http.ResponseWriter, r *http.Request) {
 
 // --- project updates (LAUN-196) ---------------------------------------------
 
+// getProjectGraph is GET /projects/{project}/graph (LAUN-306).
+func (s *Server) getProjectGraph(w http.ResponseWriter, r *http.Request) {
+	o, _ := ctxOrgPrincipal(r)
+	id, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	g, err := s.svc.ProjectGraph(r.Context(), o, id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, g)
+}
+
 func (s *Server) listProjectUpdates(w http.ResponseWriter, r *http.Request) {
 	o, _ := ctxOrgPrincipal(r)
 	pid, err := pathUUID(r, "project")
@@ -514,4 +652,159 @@ func (s *Server) getProjectUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, u)
+}
+
+func (s *Server) editProjectUpdate(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	id, err := pathUUID(r, "update")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var in tracker.EditProjectUpdateInput
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	u, err := s.svc.EditProjectUpdate(r.Context(), o, p, pid, id, in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, u)
+}
+
+func (s *Server) deleteProjectUpdate(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	id, err := pathUUID(r, "update")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if err := s.svc.DeleteProjectUpdate(r.Context(), o, p, pid, id); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Project dependencies (LAUN-274, decisions-T76-project-dependencies.md).
+
+func (s *Server) listProjectDependencies(w http.ResponseWriter, r *http.Request) {
+	o, _ := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out, err := s.svc.ListProjectDependencies(r.Context(), o, pid)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) createProjectDependency(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var in tracker.CreateProjectDependencyInput
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	d, err := s.svc.CreateProjectDependency(r.Context(), o, p, pid, in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusCreated, d)
+}
+
+func (s *Server) deleteProjectDependency(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	did, err := pathUUID(r, "dependency")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if err := s.svc.DeleteProjectDependency(r.Context(), o, p, pid, did); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- project members (LAUN-357, decisions-T114) ------------------------------
+
+func (s *Server) listProjectMembers(w http.ResponseWriter, r *http.Request) {
+	o, _ := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	out, err := s.svc.ListProjectMembers(r.Context(), o, pid)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) addProjectMember(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var in tracker.AddProjectMemberInput
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	m, created, err := s.svc.AddProjectMember(r.Context(), o, p, pid, in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	status := http.StatusOK // a repeat
+	if created {
+		status = http.StatusCreated
+	}
+	httpx.WriteJSON(w, status, m)
+}
+
+func (s *Server) removeProjectMember(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	pid, err := pathUUID(r, "project")
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if err := s.svc.RemoveProjectMember(r.Context(), o, p, pid, chi.URLParam(r, "user")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

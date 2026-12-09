@@ -327,6 +327,29 @@ func (s *Service) SetTeamAccess(ctx context.Context, org *auth.Org, p *auth.Prin
 			changed = changed || len(rows) > 0
 		}
 
+		// A delegate always sees its issue's team (LAUN-265, T104 #6): an agent
+		// that loses a team stops being the delegate of that team's issues.
+		if m.IsAgent && len(lost) > 0 {
+			rows, err := q.ClearDelegateInTeams(ctx, dbq.ClearDelegateInTeamsParams{OrgID: org.ID, UserID: m.UserID, LostTeamIds: lost})
+			if err != nil {
+				return fmt.Errorf("clear delegate: %w", err)
+			}
+			from, err := snapUser(ctx, q, &m.UserID)
+			if err != nil {
+				return err
+			}
+			for _, r := range rows {
+				if err := insertActivity(ctx, q, org.ID, r.ID, &p.UserID, "system", activityRow{ActDelegate, from, nil}); err != nil {
+					return err
+				}
+				evs = append(evs, events.Event{Type: events.IssueUpdated, EntityType: "issue", EntityID: r.ID, ActorID: &p.UserID,
+					Payload: map[string]any{"id": r.ID, "identifier": Identifier(keys[r.TeamID], r.Number),
+						"changes": []string{"delegate"}, "version": r.Version, "teamId": r.TeamID,
+						"delegateId": nil, "fromDelegateId": m.UserID, "reason": "access_removed"}}.In(events.ScopeTeams(r.TeamID)))
+			}
+			changed = changed || len(rows) > 0
+		}
+
 		// Subscriptions, follows and team settings of the lost teams (#50).
 		rm, err := RemoveLostTeamNotifyRows(ctx, q, org.ID, m.UserID, lost)
 		if err != nil {

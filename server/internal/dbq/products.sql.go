@@ -285,7 +285,7 @@ func (q *Queries) ListProductTeamLinks(ctx context.Context, arg ListProductTeamL
 }
 
 const listProductTeams = `-- name: ListProductTeams :many
-SELECT t.id, t.org_id, t.key, t.name, t.description, t.default_state_id, t.review_state_id, t.testing_state_id, t.cycles_enabled, t.cycle_length_days, t.cycle_start_weekday, t.cycle_start_time, t.cycle_timezone, t.cycle_rollover, t.created_at, t.updated_at, t.archived_at FROM teams t
+SELECT t.id, t.org_id, t.key, t.name, t.description, t.default_state_id, t.review_state_id, t.testing_state_id, t.cycles_enabled, t.cycle_length_days, t.cycle_start_weekday, t.cycle_start_time, t.cycle_timezone, t.cycle_rollover, t.created_at, t.updated_at, t.archived_at, t.auto_close_days, t.auto_archive_months, t.cycle_cooldown_days, t.cycle_upcoming_count, t.cycle_auto_add, t.auto_close_parent, t.auto_close_children, t.cycle_measure, t.default_estimate, t.cycle_late_hours, t.cycle_weekend_days, t.triage_enabled, t.triage_require_priority, t.triage_mode, t.triage_rotation, t.triage_rules_mode FROM teams t
 JOIN product_teams pt ON pt.org_id = t.org_id AND pt.team_id = t.id
 WHERE pt.org_id = $1 AND pt.product_id = $2 AND t.archived_at IS NULL
   AND ($3::bool OR t.id = ANY($4::uuid[]))
@@ -334,6 +334,22 @@ func (q *Queries) ListProductTeams(ctx context.Context, arg ListProductTeamsPara
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ArchivedAt,
+			&i.AutoCloseDays,
+			&i.AutoArchiveMonths,
+			&i.CycleCooldownDays,
+			&i.CycleUpcomingCount,
+			&i.CycleAutoAdd,
+			&i.AutoCloseParent,
+			&i.AutoCloseChildren,
+			&i.CycleMeasure,
+			&i.DefaultEstimate,
+			&i.CycleLateHours,
+			&i.CycleWeekendDays,
+			&i.TriageEnabled,
+			&i.TriageRequirePriority,
+			&i.TriageMode,
+			&i.TriageRotation,
+			&i.TriageRulesMode,
 		); err != nil {
 			return nil, err
 		}

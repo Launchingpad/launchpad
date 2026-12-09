@@ -1,5 +1,5 @@
 import type { Issue, WorkflowState } from '../api/types';
-import { baseRoutes, labels, makeIssue, members, mockApi, states, team } from './mockApi';
+import { baseRoutes, labels, makeIssue, members, mockApi, states, team, type Handler } from './mockApi';
 
 // LAUN-236, LAUN-237: the fake server of the undo tests (board and list). It keeps versions (409 on a stale
 // one), manual ranks and the fields the board and the list write (state, rank, priority, assignee, labels).
@@ -37,6 +37,8 @@ export function undoServer(
     comments?: Record<string, unknown[]>;
     /** Runs before the reads of the undo of a create (comments, sub-issues): a reply here wins. */
     precheck?: (what: 'comments' | 'parent') => Reply;
+    /** Extra or replacing routes (a preference, a member list). */
+    routes?: Record<string, Handler>;
   } = {},
 ) {
   const rows = initial.map((i) => ({ ...i }));
@@ -124,6 +126,7 @@ export function undoServer(
       i.version += 1;
       return { json: { ...i } };
     },
+    ...opts.routes,
   });
   const patches = () => api.calls.filter((c) => c.method === 'PATCH').map((c) => c.body);
   return { api, rows, patches };

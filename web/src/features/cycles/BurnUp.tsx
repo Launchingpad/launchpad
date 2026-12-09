@@ -1,6 +1,14 @@
 import { useEffect, useId, useState } from 'react';
 import type { Cycle } from '../../api/types';
 import { burnModel, burnSummary, dayLabel, yTicks, type BurnDay } from './burnModel';
+import {
+  SUCCESS_FORMULA,
+  successScore,
+  unitWord,
+  verdictText,
+  verdictTitle,
+  type Measure,
+} from './cycleGraph';
 import type { CycleSnapshot } from './queries';
 import styles from './cycles.module.css';
 
@@ -29,12 +37,21 @@ export function BurnUp({
   zone,
   now,
   upcoming = false,
+  past = false,
+  measure = 'issues',
+  weekend,
 }: {
   cycle: Pick<Cycle, 'startsAt' | 'endsAt'>;
   rows: CycleSnapshot[] | undefined;
   zone: string | undefined;
   now: number;
   upcoming?: boolean;
+  /** The cycle is over: its success score shows (LAUN-307). */
+  past?: boolean;
+  /** The team's `cycleMeasure`. */
+  measure?: Measure;
+  /** The team's `cycleWeekendDays` (LAUN-363). */
+  weekend?: readonly number[];
 }) {
   // A state-held element (callback ref): the box exists only once there is data, so the observer must follow it.
   const [box, setBox] = useState<HTMLDivElement | null>(null);
@@ -61,7 +78,7 @@ export function BurnUp({
     return () => ro.disconnect();
   }, [box]);
 
-  const m = rows ? burnModel(cycle, rows, zone, now) : null;
+  const m = rows ? burnModel(cycle, rows, zone, now, measure, past, weekend) : null;
   if (!m) {
     return (
       <section className={styles.burn} aria-labelledby="burn-h">
@@ -89,6 +106,9 @@ export function BurnUp({
   );
   const scopePts = have.map((d) => ({ x: x(d.index), y: y(d.scope) }));
   const donePts = have.map((d) => ({ x: x(d.index), y: y(d.done) }));
+  const topPts = have.map((d) => ({ x: x(d.index), y: y(d.top ?? d.done) }));
+  const targetPts = m.days.map((d) => ({ x: x(d.index), y: y(d.target) }));
+  const score = past ? successScore(m.last) : null;
   const every = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(iw / 64))));
   const hv = hover !== null ? m.days[hover] : undefined;
 
@@ -104,6 +124,11 @@ export function BurnUp({
         <h2 id="burn-h" className={styles.burnH}>
           Burn-up
         </h2>
+        <span className={styles.unit} data-testid="burn-unit">
+          {measure === 'points' && m.unit === 'issues'
+            ? 'in issues (no estimates in this cycle)'
+            : `in ${unitWord(m.unit)}`}
+        </span>
         {shown && (
           <ul className={styles.legend} aria-hidden="true">
             <li>
@@ -112,7 +137,29 @@ export function BurnUp({
             <li>
               <i className={styles.keyDone} /> Done
             </li>
+            <li>
+              <i className={styles.keyStarted} /> Started
+            </li>
+            {m.hasTarget && (
+              <li>
+                <i className={styles.keyTarget} /> Target
+              </li>
+            )}
           </ul>
+        )}
+        {m.verdict && (
+          <span
+            className={styles.verdict}
+            data-verdict={m.verdict}
+            title={verdictTitle(m.last.done, m.verdictTarget ?? 0, m.unit)}
+          >
+            {verdictText(m.verdict)}
+          </span>
+        )}
+        {score !== null && (
+          <span className={styles.verdict} data-testid="cycle-success" title={SUCCESS_FORMULA}>
+            Success {score}%
+          </span>
         )}
         <button
           type="button"
@@ -168,7 +215,9 @@ export function BurnUp({
                     </text>
                   </g>
                 )}
+                {m.hasTarget && <path d={path(targetPts)} className={styles.targetLine} fill="none" />}
                 <path d={path(scopePts)} className={styles.scopeLine} fill="none" />
+                <path d={path(topPts)} className={styles.startedLine} fill="none" />
                 <path d={path(donePts)} className={styles.doneLine} fill="none" />
                 {have.length === 1 && (
                   <>
@@ -198,18 +247,21 @@ export function BurnUp({
                 >
                   <strong>{dayLabel(hv.time)}</strong>
                   <span>
-                    Scope {hv.scope}, done {hv.done}
+                    Scope {hv.scope}, done {hv.done}, started {(hv.top ?? 0) - (hv.done ?? 0)}
+                    {m.hasTarget ? `, target ${Math.round(hv.target * 10) / 10}` : ''}
                   </span>
                 </div>
               )}
             </div>
             <table className={styles.srOnly}>
-              <caption>Burn-up by day, in issues</caption>
+              <caption>Burn-up by day, in {unitWord(m.unit)}</caption>
               <thead>
                 <tr>
                   <th scope="col">Day</th>
                   <th scope="col">Scope</th>
                   <th scope="col">Done</th>
+                  <th scope="col">Started</th>
+                  <th scope="col">Target</th>
                 </tr>
               </thead>
               <tbody>
@@ -218,6 +270,8 @@ export function BurnUp({
                     <th scope="row">{dayLabel(d.time)}</th>
                     <td>{d.scope}</td>
                     <td>{d.done}</td>
+                    <td>{(d.top ?? d.done) - d.done}</td>
+                    <td>{Math.round(d.target * 10) / 10}</td>
                   </tr>
                 ))}
               </tbody>

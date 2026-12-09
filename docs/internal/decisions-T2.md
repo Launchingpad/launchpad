@@ -69,7 +69,7 @@ purpose.
 
 ## Profiles
 
-9. **`--profile full`** (the default) exposes the 24 tools below.
+9. **`--profile full`** (the default) exposes the tools below: 29 tools in full, 17 in `readonly` (decisions-T64) and 3 in `reviewer`.
    **`--profile reviewer`** exposes ONLY `get_issue`, `list_comments` and
    `get_document`. Three layers keep a reviewer from writing:
    - The other tools are not registered in that profile at all, so
@@ -118,6 +118,7 @@ working. Every list tool returns `{items, nextCursor}`; `limit` defaults to
 | `save_document` | `POST /documents`, `PATCH /documents/{id}` | `project` is a name or an id; `version` for compare-and-swap. |
 | `list_projects` | `GET /projects` | `query`, `state`, `team`, `lead`. |
 | `get_project` | `GET /projects/{id}` | `query` is an id or an exact name (ignoring case), as in Linear. |
+| `delete_project` | `DELETE /projects/{id}` | Admin scope (a human admin's PAT; agent tokens never hold it, T10). Returns `{deleted, id}`. Detaches issues and documents; deletes milestones, project updates and their reactions. LAUN-348, T26 #9. |
 | `save_project` | `POST /projects`, `PATCH /projects/{id}` | `teams` replaces; `addTeams` appends. A create with no team uses `LAUNCHPAD_TEAM`. |
 | `prepare_attachment_upload` | `GET /issues/{issue}`, `POST /attachments/prepare` | Linear's args `issue`, `filename`, `contentType`, `size`, `title`. Returns the REST fields plus `uploadRequest` and `assetUrl` (#29). |
 | `create_attachment_from_upload` | `POST /issues/{issue}/attachments` (`kind: file`) | Linear's args `issue`, `assetUrl`, `title` (+ `subtitle`). |

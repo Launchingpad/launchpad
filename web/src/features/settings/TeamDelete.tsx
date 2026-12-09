@@ -37,6 +37,14 @@ export function DeleteTeamDialog({ team, onClose }: { team: Team; onClose: () =>
         team that has issues cannot be deleted, and neither can the only team or the default team of the
         organisation. Products and projects stay.
       </p>
+      {team.oldIdentifierCount > 0 && (
+        <p role="note" data-testid="old-identifiers-note">
+          {team.oldIdentifierCount === 1
+            ? '1 old identifier of an issue that moved out of this team will stop working.'
+            : `${team.oldIdentifierCount} old identifiers of issues that moved out of this team will stop working.`}{' '}
+          Links that use them will show “not found”.
+        </p>
+      )}
       {error && (
         <p role="alert" className={`${ui.banner} ${ui.errorBanner}`}>
           {error}

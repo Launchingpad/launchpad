@@ -15,7 +15,7 @@ builder (the project owner was not asked) and follow T26 (`decisions-T26-delete.
 4. **Hard delete, one transaction** (`database.InTx`). No soft delete or trash:
    there is no restore feature, and a hidden row would keep a number, a title and
    a body the person wanted gone. The dialog says it cannot be undone.
-   **What is guaranteed:** the issue row, its own comments, activity, relations,
+   **What is guaranteed:** the issue row, its documents (LAUN-302, decisions-T100 #2) and their comments (no per-document event), its own comments, activity, relations,
    attachments and notifications are gone, and its title no longer appears in
    OTHER issues' activity. Those rows hold a snapshot `{id, identifier, title}`
    of it (kind `parent` in `from`/`to`, kind `relationRemoved` in `from.issue`);
@@ -73,8 +73,9 @@ builder (the project owner was not asked) and follow T26 (`decisions-T26-delete.
     A 404 on a page that never loaded stays "Issue not found". If a team key
     changes while the page is open the old identifier also answers 404, and the
     page then says "deleted"; the person reloads. That is accepted.
-11. **MCP.** No `delete_issue` tool, as T26 #9: the agent surface stays
-    read/write; deletion is an admin action for a person.
+11. **MCP.** No `delete_issue` tool. T32 keeps its own rule: a delete loses the
+    issue, its comments and its history, so deletion stays an admin action for
+    a person. T26 #9 now allows `delete_project` only (LAUN-348).
 11a. **Honest limits.** The cycle rollover job and a manual cycle write take the
     team cycle lock; `DeleteIssue` takes the rank lock and the issue row. The
     rollover moves issues of a cycle (rows it locks) while a delete holds one of

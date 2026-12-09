@@ -119,3 +119,28 @@
   outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
+
+/* LAUN-238 start (decisions-T42-themes.md #25). Paper: the pill is outlined with the strong control border.
+   Terminal: a label reads "#name" as plain text (no outline, no dot). The "#" is decoration: the alt text after
+   "/" is empty, so a screen reader reads the label name only. The Linear theme sets no data-look. */
+:global(:root[data-look='paper']) .pill {
+  border-color: var(--border-strong);
+}
+:global(:root[data-look='terminal']) .pill {
+  gap: 0;
+  padding: 0;
+  border-color: transparent;
+}
+:global(:root[data-look='terminal']) .pill > .dot {
+  display: none;
+}
+:global(:root[data-look='terminal']) .pill::before {
+  content: '#';
+  content: '#' / '';
+  flex: none;
+  color: var(--muted);
+}
+:global(:root[data-look='terminal']) .removable {
+  padding-right: 22px;
+}
+/* LAUN-238 end */

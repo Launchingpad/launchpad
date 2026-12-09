@@ -21,6 +21,15 @@
   --accent: #4040b8;
   --accent-solid: #4a4acf;
   --on-accent: #ffffff;
+  /* LAUN-304: categorical series colours of the Insights charts; 3:1 on every background token (themeContrast.test.ts, contrast.test.ts). */
+  --chart-1: #2b6cb0;
+  --chart-2: #c2410c;
+  --chart-3: #0f766e;
+  --chart-4: #a21caf;
+  --chart-5: #4d7c0f;
+  --chart-6: #b91c1c;
+  --chart-7: #6d28d9;
+  --chart-8: #854d0e;
   --danger: #b3261e;
   --danger-bg: #fdecea;
   --warn-bg: #fff4d6;
@@ -55,6 +64,14 @@
     --accent: #a5a5ff;
     --accent-solid: #5555d6;
     --on-accent: #ffffff;
+    --chart-1: #6fa8ff;
+    --chart-2: #fb923c;
+    --chart-3: #2dd4bf;
+    --chart-4: #e879f9;
+    --chart-5: #a3e635;
+    --chart-6: #f87171;
+    --chart-7: #a78bfa;
+    --chart-8: #fbbf24;
     --danger: #ff8a80;
     --danger-bg: #3a1614;
     --warn-bg: #3a2e0a;
@@ -83,6 +100,14 @@
   --accent: #a5a5ff;
   --accent-solid: #5555d6;
   --on-accent: #ffffff;
+  --chart-1: #6fa8ff;
+  --chart-2: #fb923c;
+  --chart-3: #2dd4bf;
+  --chart-4: #e879f9;
+  --chart-5: #a3e635;
+  --chart-6: #f87171;
+  --chart-7: #a78bfa;
+  --chart-8: #fbbf24;
   --danger: #ff8a80;
   --danger-bg: #3a1614;
   --warn-bg: #3a2e0a;

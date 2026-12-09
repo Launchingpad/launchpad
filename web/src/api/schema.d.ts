@@ -179,9 +179,11 @@ export interface paths {
          *     the SAME migration version. Public; the setup link is the credential.
          *
          *     The request body IS the bundle: send it raw
-         *     (`Content-Type: application/octet-stream`), or as `multipart/form-data`
-         *     whose parts are, in this order, an optional `passphrase` and then
-         *     `file`. It is streamed to the importer with no buffering and no temp
+         *     (`Content-Type: application/octet-stream`). The server also accepts
+         *     `multipart/form-data` whose parts are, in this order, an optional
+         *     `passphrase` and then `file`; that form is NOT described as a second
+         *     request body here, because two bodies break the apps' client generator
+         *     (LAUN-346). It is streamed to the importer with no buffering and no temp
          *     file; there is no size limit. The setup link token goes in the
          *     `X-Launchpad-Setup-Token` header (the fragment of the setup link) and
          *     the passphrase in the `X-Launchpad-Passphrase` header or the first form
@@ -302,6 +304,137 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/me/email-change": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The caller's pending change of login email
+         * @description LAUN-298 (docs/internal/decisions-T88-profile-email-leave.md). `pending` is
+         *     false when there is no open change. Otherwise the typed new address (the
+         *     caller's own input), the expiry (1 hour from the request) and two booleans:
+         *     whether the code from the NEW address was entered and whether the OLD address
+         *     approved. No secret. `Cache-Control: private, no-store`. Needs a login session
+         *     or a native token: an agent token and a PAT get `403 forbidden`.
+         */
+        get: operations["getMyEmailChange"];
+        put?: never;
+        /**
+         * Start a change of login email
+         * @description LAUN-298 (decisions-T88). Mails a one-time code to the NEW address and a notice
+         *     with an approve or cancel link to the OLD address. The change takes effect only
+         *     when BOTH steps are done: the code is entered with `POST
+         *     /me/email-change/confirm`, and the link is approved (`POST
+         *     /email-change/old-address`). A new request replaces an open one.
+         *
+         *     Always `202 {}` for a valid address: free, already used by an account, the
+         *     caller's own, or capped. The answer, the headers and the time (a 300 ms floor)
+         *     say nothing about whether the address has an account. A taken address gets a
+         *     fixed mail with no code. `400 validation_failed` is only about the format.
+         *     `409 conflict` for an account that never proved its email (log in once with a
+         *     code). `429 rate_limited` (3 an hour per person, 3 an hour per new address, 30 a
+         *     minute in all; a durable cap of 3 an hour answers `202` and sends nothing).
+         *     `503 login_unavailable` when mail does not work. Never idempotent
+         *     (`Idempotency-Key` is refused). No event.
+         */
+        post: operations["requestEmailChange"];
+        /**
+         * Cancel the pending change of login email
+         * @description LAUN-298 (decisions-T88). Closes the open change: its code and its link stop
+         *     working. `204`; a repeat is `204`. Revokes no session.
+         */
+        delete: operations["cancelMyEmailChange"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/email-change/resend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send the old-address approval link again
+         * @description LAUN-368 (decisions-T88 #25 to #29). Mails a fresh approval link to the
+         *     OLD address for the caller's open change. The new link replaces the earlier one
+         *     (the earlier link stops working); the expiry does not move. Always `202 {}`
+         *     with a working mail switch: no open change, an expired or locked one, or one
+         *     the old address already approved sends nothing and says the same. `429
+         *     rate_limited` (3 an hour per person, and the shared request bucket). A
+         *     login session only (agents and PATs are `403`). Never idempotent. No event.
+         */
+        post: operations["resendMyEmailChangeLink"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/me/email-change/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enter the code from the new address
+         * @description LAUN-298 (decisions-T88). The 6-digit code mailed to the NEW address. When the
+         *     OLD address already approved, the change is applied now (`applied`): the login
+         *     email becomes the new address, every OTHER login session and native token of the
+         *     person is revoked (this one stays), and open login codes are closed. Else
+         *     `waiting_for_old_address`: the change is applied when the old-address link is
+         *     approved. PATs are not revoked. Every failure (no change, a wrong, expired,
+         *     used or locked code, a clash) is the same `401 invalid_code`; 5 wrong tries lock
+         *     the code. `429 rate_limited` (10 an hour per person). Never idempotent.
+         */
+        post: operations["confirmMyEmailChange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/email-change/old-address": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve or cancel a change of login email from the old address
+         * @description LAUN-298 (decisions-T88). Public. The token is the one in the link mailed to the
+         *     OLD address (`<web>/email-change#<token>`; the web page reads the fragment and
+         *     posts it here, so no log holds it). `show` changes nothing: for a valid token it
+         *     returns `pending` and the new address with its local part masked (`j***@example.com`),
+         *     so the page can say what is being approved. `approve` marks the old address as approved;
+         *     when the code from the new address was entered already, the change is applied
+         *     (`applied`, as in `POST /me/email-change/confirm`). `cancel` closes the change
+         *     and revokes every login session and native token of the person (not PATs).
+         *     Every failure (unknown, expired, used or cancelled link) is the same `401
+         *     invalid_code`. A 300 ms floor; 30 a minute in all (burst 10), 20 an hour per
+         *     client. Never idempotent. Needs `Content-Type: application/json`.
+         */
+        post: operations["decideEmailChangeOldAddress"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me/preferences": {
         parameters: {
             query?: never;
@@ -313,14 +446,19 @@ export interface paths {
          * The caller's display preferences
          * @description LAUN-235 (docs/internal/decisions-T42-themes.md). The caller's own display
          *     preferences, install-wide: one value per person, the same in every org and on
-         *     every device. Today the theme only; `linear` when none is stored. An agent token
+         *     every device: the theme (`linear` when none is stored) and `whatsNewSeen`, the id of the newest
+         *     "What's new" entry the person has seen (LAUN-213, decisions-T52-whats-new.md; absent when none), and the account preferences of LAUN-297
+         *     (decisions-T65-account-preferences.md), each with its default when none is stored, and `inboxPrefs`, the inbox display options (LAUN-362, decisions-T133-inbox-follow-ups.md; absent when none). An agent token
          *     gets `403 forbidden`.
          */
         get: operations["getMyPreferences"];
         /**
          * Set the caller's display preferences
-         * @description Stores the theme (`linear`, `paper` or `terminal`; any other value is
-         *     `400 validation_failed`). The last write wins; the answer is the value now
+         * @description Stores the theme (`linear`, `paper` or `terminal`), `whatsNewSeen` (an entry id,
+         *     1 to 64 of `a-z 0-9 . _ -`) and the account preferences of LAUN-297 (home view, first day of
+         *     the week, names or usernames, submit key, two auto-assign switches, font size, underline links,
+         *     pointer cursor) and/or `inboxPrefs` (all five fields, replaces the stored object); a field left out is not changed, a body with none is
+         *     `400 validation_failed`, as is any other value. The last write wins; the answer is the value now
          *     stored. Replay-safe. A cookie session needs `X-CSRF-Token`. An agent token gets
          *     `403 forbidden`. Emits no event (a user-private row, decisions-T23 #4).
          */
@@ -428,6 +566,52 @@ export interface paths {
         patch: operations["updateOrg"];
         trace?: never;
     };
+    "/api/v1/orgs/{org}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Download the org's issues, comments, projects and cycles (read scope; humans only)
+         * @description A readable export (LAUN-324, decisions-T56). Any human member may call it (read
+         *     scope). The file holds only what the caller's teams show: a hidden row is absent,
+         *     and a parent, project, milestone or label of a hidden team is left out of the row
+         *     that names it. An org admin, or a member with access to all teams, gets everything.
+         *     An agent token is `403 forbidden`. It is a read: no event, no `Idempotency-Key`.
+         *
+         *     `format=json` (default) streams one JSON document: `{org, exportedAt, issues,
+         *     comments, projects, cycles}`, each an array of objects. `format=csv` streams one
+         *     zip with `issues.csv`, `comments.csv`, `projects.csv` and `cycles.csv` (a header
+         *     row, RFC 4180). In CSV a text that starts with `=`, `+`, `-`, `@`, tab or CR gets
+         *     a leading apostrophe, so a spreadsheet never runs it as a formula. Times are
+         *     RFC 3339 UTC; empty cells are null in JSON. Lists (`labels`, project `teams`) are
+         *     arrays in JSON and `; ` joined in CSV.
+         *
+         *     Rows: issues (including archived; assignee, delegate and creator as usernames), the comments
+         *     on issues, projects and cycles. People are usernames only: no email. Attachments,
+         *     reactions, relations, activity, documents, tokens, webhooks and git connections are
+         *     not exported. The rows are read from one snapshot, in pages, never all in memory.
+         *     One entity over 200000 rows is `413 payload_too_large` before the first byte
+         *     (narrow with `team`). One export may run 15 minutes at most. A failure after the
+         *     first byte aborts the connection, so a short file is never mistaken for a whole one;
+         *     a failure before the first byte is a plain `500`. At most 3 exports run at once on
+         *     the server and 1 for each user: another is `429 rate_limited` (with `Retry-After`).
+         *     A client that stops reading is cut off (a rolling 60 second write deadline).
+         */
+        get: operations["exportOrgData"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/agent-guidance": {
         parameters: {
             query?: never;
@@ -479,9 +663,9 @@ export interface paths {
         /**
          * The org's chat services (admin scope; no agent token)
          * @description LAUN-204 (decisions-T36), which replaces the Slack channel of LAUN-198. An org has up to
-         *     `limit` (10) chat services: Slack, Discord, Fluxer and custom webhooks. Each posts the chosen
+         *     `limit` (10) chat services: Slack, Discord, Fluxer, Microsoft Teams and custom webhooks. Each posts the chosen
          *     event kinds of one team's issues to one shared channel (LAUN-209). A webhook URL is a secret and is **write-only**: an
-         *     item says its `host` name (`hooks.slack.com`, `discord.com` or the host of a Fluxer or custom
+         *     item says its `host` name (`hooks.slack.com`, `discord.com`, a Teams host such as `prod-12.westus.logic.azure.com`, or the host of a Fluxer or custom
          *     service) and never the URL, a part of it or a hash. `available` is false when the server
          *     has no `SETTINGS_ENCRYPTION_KEY` (nothing can be stored). `linksAvailable` is false when
          *     `PUBLIC_BASE_URL` is unset (every post is a link, so none is sent). `secretUnreadable` is
@@ -498,7 +682,9 @@ export interface paths {
          *     a team of another org, or an unknown one, is `400 validation_failed`. `kind` is `slack` (URL `https://hooks.slack.com/services/T.../B.../...`), `discord`
          *     (`https://discord.com/api/webhooks/<id>/<token>`, or discordapp.com), `fluxer` (the Discord post body
          *     on any public `https` host, URL path `/api/webhooks/<id>/<token>` or `/api/v1/webhooks/<id>/<token>`, no
-         *     query; the same host rules as `custom`) or `custom` (any public
+         *     query; the same host rules as `custom`), `teams` (LAUN-317, decisions-T63: a Workflows webhook URL on a
+         *     host that ends in `.logic.azure.com`, `.api.powerplatform.com` or `.webhook.office.com`, port 443 or none,
+         *     `https` only; the post is an Adaptive Card message) or `custom` (any public
          *     `https` host; Launchpad refuses private, loopback and link-local addresses, old numeric
          *     spellings of an address, local names and `http`, and follows no redirect). `events` is the
          *     whole list of kinds that are posted (absent or empty posts nothing; an unknown kind is
@@ -589,6 +775,222 @@ export interface paths {
          *     message (never the service's reply or the URL). No `Idempotency-Key` (`400`).
          */
         post: operations["testChatService"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/webhooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The org's outbound webhooks (admin scope; no agent token)
+         * @description LAUN-312 (decisions-T90). An org has up to `limit` (10) outbound webhooks. Each delivers the
+         *     change-feed events of ONE team, of the chosen resource types, as a signed `POST` to a public
+         *     `https` URL. The URL is a secret and is **write-only**: an item says its `host` and never the
+         *     URL, a part of it or a hash. The signing secret is never returned here (it is shown once, by
+         *     the create and by the rotation). `available` is false when the server has no
+         *     `SETTINGS_ENCRYPTION_KEY` (nothing can be stored). `secretUnreadable` is true when the stored
+         *     URL or secret does not open with this server's key. `lastOkAt`, `lastStatus` and `lastError`
+         *     are the outcome of the last delivery (a fixed word and the HTTP status, never the reply).
+         *     `previousSecretUntil` is set while a rotation overlap lasts. An agent token is `403 forbidden`.
+         */
+        get: operations["listWebhooks"];
+        put?: never;
+        /**
+         * Add an outbound webhook (admin scope; no agent token)
+         * @description `name` is 1 to 40 characters and unique in the org (ignoring case; `409 conflict`). `teamId`
+         *     (required) is the one team whose events the webhook receives; a team of another org, an unknown
+         *     one or an archived one is `400 validation_failed`. `url` is any public `https` URL (Launchpad
+         *     refuses private, loopback and link-local addresses, old numeric spellings of an address, local
+         *     names, `http` and user info, and follows no redirect); a wrong URL is `400 validation_failed`
+         *     (the message names the rule, never the value). `resources` is the whole list of resource types
+         *     delivered (absent or null: all; an empty list delivers nothing; an unknown type is `400`).
+         *     More than 10 webhooks is `409 integration_limit`. A server without `SETTINGS_ENCRYPTION_KEY`
+         *     answers `409 encryption_unavailable`. The URL and the secrets are sealed (AES-256-GCM, a keyring
+         *     of their own) and never read back. **The answer holds the signing secret `secret`, once**; keep
+         *     it, there is no other way to read it (rotate to get a new one). A create emits
+         *     `webhook.updated` (admin scope; payload `action`, `webhookId`, `teamId`, `enabled`, `resources`;
+         *     never the name, host, URL or secret). The body holds a secret, so an `Idempotency-Key` is `400`;
+         *     the answer is `Cache-Control: no-store`.
+         *
+         *     **Delivery.** Each event of the team (scope `any` that names the team, or `all` that names only
+         *     the team; never an org-level or admin event) of a ticked resource type is sent as
+         *     `POST <url>` with a JSON body `{id, type, createdAt, orgId, teamId, seq, entity: {type, id},
+         *     actorId, data}`. `data` holds ids, `identifier`, `changes` and fixed words only, never a title,
+         *     name or text. Headers: `Launchpad-Signature: t=<unix seconds>,v1=<hex>[,v1=<hex>]`
+         *     (HMAC-SHA256 over `<t>.<raw body>` with the secret text as key, one `v1` per active secret),
+         *     `Launchpad-Event` (the event type), `Launchpad-Delivery` (stable over the retries). Check the
+         *     signature in constant time and refuse a `t` older than 5 minutes. A 2xx is success; a 429, a 5xx,
+         *     a 404 and a network failure retry after 1 minute, 5 minutes, 30 minutes, 2 hours and 12 hours,
+         *     then the delivery is dead; a 3xx, a 410 and other 4xx are dead at once. Delivery is at least once.
+         */
+        post: operations["createWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/webhooks/{webhook}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        /**
+         * One outbound webhook (admin scope; no agent token)
+         * @description Another org's webhook is `404 not_found`. The URL and the secret are never returned.
+         */
+        get: operations["getWebhook"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove an outbound webhook (admin scope; no agent token)
+         * @description Deletes the stored URL, the secrets and the whole delivery log. Idempotent by shape: a missing
+         *     webhook is `204` and emits nothing. A removal emits `webhook.updated`.
+         */
+        delete: operations["deleteWebhook"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename, move to a team, change the resources, switch on or off, replace the URL (admin scope; no agent token)
+         * @description An absent field keeps its value. `resources` is the whole list when present. `url` replaces the
+         *     stored URL (the same checks as the create); a new URL clears `lastOkAt`, `lastStatus` and
+         *     `lastError`. Turning a webhook off, moving it to another team, or a new URL deletes the
+         *     deliveries still waiting for it. A change emits `webhook.updated`. The body can hold a secret,
+         *     so an `Idempotency-Key` is `400`. The signing secret is not changed here: use `rotate-secret`.
+         */
+        patch: operations["updateWebhook"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/webhooks/{webhook}/rotate-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make a new signing secret (admin scope; no agent token)
+         * @description Makes a new secret and returns it, once, as `secret`. The previous secret stays valid for 24
+         *     hours (`previousSecretUntil`): while it lasts every delivery carries a `v1` signature for each
+         *     secret, so the receiver can switch without a gap. A second rotation inside the window drops the
+         *     oldest secret. Emits `webhook.updated` (action `rotated`). No body; an `Idempotency-Key` is
+         *     `400`; the answer is `Cache-Control: no-store`.
+         */
+        post: operations["rotateWebhookSecret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/webhooks/{webhook}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The delivery log of a webhook, newest first (admin scope; no agent token)
+         * @description One row per event delivery: its state (`pending`, `sending`, `sent`, `skipped`, `dead`),
+         *     attempts, the HTTP status of the last attempt, a fixed error word or skip reason. Never a body,
+         *     a header or a URL. Rows older than 30 days are removed. `limit` is 1 to 100 (default 50).
+         *     `state` keeps one state; `cursor` is the `nextCursor` of the page before (`400` when it is
+         *     not one).
+         */
+        get: operations["listWebhookDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/webhooks/{webhook}/deliveries/{delivery}/redeliver": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+                /** @description delivery id (uuid) */
+                delivery: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send a dead or skipped delivery again (admin scope; no agent token)
+         * @description Puts the delivery back in the queue with the same id (`Launchpad-Delivery`), attempts 0. The
+         *     sender sends it with its usual checks: a webhook that is off, a team that is archived or an
+         *     event that is gone skips it again. `409 conflict` when the delivery is not dead or skipped, or
+         *     the webhook is switched off. `404 not_found` for an unknown webhook or delivery (another
+         *     org's too). Emits `webhook.updated` with action `redelivered` (ids only).
+         */
+        post: operations["redeliverWebhookDelivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/webhooks/{webhook}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send one signed ping to the webhook (admin scope; no agent token)
+         * @description Posts one signed `ping` event (empty `data`) at once, through the same guarded client the
+         *     sender uses, also when the webhook is switched off. Rate limited to 6 a minute per org per
+         *     process (`429` with `Retry-After`). `404 not_found` when the webhook does not exist; `409
+         *     conflict` when the stored URL or secret cannot be opened with this server's key; `502
+         *     chat_send_failed` when the delivery fails, with a fixed word in the message (never the reply or
+         *     the URL). No `Idempotency-Key` (`400`).
+         */
+        post: operations["testWebhook"];
         delete?: never;
         options?: never;
         head?: never;
@@ -739,6 +1141,93 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/me/favorites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The caller's favorites
+         * @description LAUN-252 (decisions-T53). Read scope; an agent token gets `403 forbidden`. The caller's own
+         *     favorites in this org, in their order (first is top of the sidebar). A favorite of a project
+         *     or team the caller cannot see (T20) is left out and names nothing; it returns when the
+         *     access does. `limit` is the most favorites one member may have.
+         */
+        get: operations["listFavorites"];
+        put?: never;
+        /**
+         * Add a favorite
+         * @description Write scope; an agent token gets `403 forbidden`. Adds a project or a team at the end of
+         *     the caller's list. A repeat changes nothing and answers `200` with the same favorite; a new
+         *     one is `201`. A hidden, unknown or other-org target is `400 validation_failed` with one
+         *     message for all three (a body reference, T20). More than 50 favorites per member and org
+         *     is `409 conflict`. Emits no event (a user-private row); no `Idempotency-Key`.
+         */
+        post: operations["addFavorite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/favorites/order": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the order of the caller's favorites
+         * @description Write scope; an agent token gets `403 forbidden`. `ids` are favorites the caller sees, first
+         *     to last; the others (a favorite of a hidden target) keep their old order after them. A
+         *     repeated id, or an id that is not the caller's own favorite, is `400 validation_failed`.
+         *     Answers the new list. Emits no event; no `Idempotency-Key`.
+         */
+        put: operations["orderFavorites"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/favorites/{favorite}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description favorite id (uuid) */
+                favorite: components["parameters"]["Favorite"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a favorite
+         * @description Write scope; an agent token gets `403 forbidden`. Removes the caller's own favorite (the
+         *     project or team stays). Another member's favorite, another org's and a made-up id are `404`.
+         *     Emits no event.
+         */
+        delete: operations["deleteFavorite"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/me/webhooks": {
         parameters: {
             query?: never;
@@ -753,7 +1242,7 @@ export interface paths {
          * The caller's own personal webhooks
          * @description LAUN-229 (decisions-T40). Read scope; an agent token gets `403 forbidden`. The caller's
          *     own webhooks in this org; no admin route reads them. A personal webhook posts to the
-         *     member's own Slack, Discord, Fluxer or custom webhook when an issue is assigned to the
+         *     member's own Slack, Discord, Fluxer, Teams or custom webhook when an issue is assigned to the
          *     member (`assigned`) or when an issue the member owns (assignee or creator) changes
          *     (`my_issues`), never for the member's own change and never for an issue of a team the
          *     member cannot see. The URL is **write-only**: an item says its `host` and never the URL.
@@ -766,7 +1255,7 @@ export interface paths {
          * Add a personal webhook
          * @description Write scope; an agent token gets `403 forbidden`. `name` is 1 to 40 characters and unique
          *     among the caller's webhooks (ignoring case; `409 conflict`). `kind` and the URL rules are
-         *     those of chat services (`slack`, `discord`, `fluxer`, `custom`; a custom or Fluxer host
+         *     those of chat services (`slack`, `discord`, `fluxer`, `teams`, `custom`; a custom or Fluxer host
          *     must be public `https`; no redirect is followed). `events` is the list of choices
          *     (`assigned`, `my_issues`); absent or null means both, and an empty list is allowed (nothing is posted). A wrong URL is `400 validation_failed`
          *     (the message names the rule, never the value). More than 3 webhooks per member and org
@@ -937,7 +1426,8 @@ export interface paths {
          * Delete a team that holds no issues (admin scope)
          * @description LAUN-191, docs/internal/decisions-T26-delete.md. `409 team_in_use` while
          *     the team still has issues (archived ones count), when it has chat
-         *     services (LAUN-209: move or remove them), when it is the org's
+         *     services (LAUN-209: move or remove them), when it leads an initiative (LAUN-271), when a document hangs on it or on
+         *     one of its cycles (LAUN-302), when it is the org's
          *     only team, or when it is the org's default team (choose another default
          *     first). `409 conflict`, naming the repositories, when a repository of an
          *     enabled integration is mapped to the team while a member of the org sees
@@ -948,6 +1438,10 @@ export interface paths {
          *     A write that names the team and loses a race with this delete answers
          *     `400 validation_failed` (body) or `404` (path), never 500. A deadlock
          *     answers `503 overloaded` with `Retry-After`; retry it.
+         *
+         *     LAUN-256 (decisions-T93 #37): the old identifiers of issues that moved
+         *     out of the team (`oldIdentifierCount` on the team) stop resolving with
+         *     it. The header `Launchpad-Old-Identifiers-Ended` holds how many.
          */
         delete: operations["deleteTeam"];
         options?: never;
@@ -978,11 +1472,81 @@ export interface paths {
         /** The team's workflow states in board order */
         get: operations["listTeamStates"];
         put?: never;
+        /**
+         * Add a workflow state at the end of its type group (admin scope)
+         * @description LAUN-408, docs/internal/decisions-T134-workflow-states.md. `type` is one of the six state types and never
+         *     changes later. A name has no comma (400) and is unique in the team in any case, archived states included (409 `conflict`); at most 50
+         *     active states per team. Emits `team.updated` with `changes: ["workflowStates"]` (ids and a fixed word).
+         */
+        post: operations["createTeamState"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/states/order": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the order of the team's active states (admin scope)
+         * @description `ids` lists every active state of the team once, in the new order, and the types stay grouped (triage,
+         *     backlog, unstarted, started, completed, canceled); anything else is a 400. Emits `team.updated` with
+         *     `changes: ["workflowStates"]` when the order changed.
+         */
+        put: operations["reorderTeamStates"];
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/states/{state}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                state: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a state nothing uses (admin scope)
+         * @description Hard delete, `204`. `409 state_in_use` while issues are in the state (move them first), while it is in the
+         *     history of any issue (archive it instead), for the team's default state, and while a release stage or a git
+         *     workflow rule names it. `409 state_last_of_type` for the last active state of a type (Triage only while the
+         *     team's Triage is on). A built-in git anchor (In Review, In Testing) can be deleted when unused: the team then
+         *     has no built-in move for that event. Emits `team.updated` with `changes: ["workflowStates"]`.
+         */
+        delete: operations["deleteTeamState"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename, recolour, describe, archive or restore a state (admin scope; the type never changes)
+         * @description Archiving is refused with `409 state_in_use` while issues are in the state, for the team's default state and
+         *     for the built-in git anchors (In Review, In Testing), and with `409 state_last_of_type` for the last active
+         *     state of a type (Triage only while the team's Triage is on). A change that alters nothing writes nothing.
+         *     Emits `team.updated` with `changes: ["workflowStates"]`.
+         */
+        patch: operations["updateTeamState"];
         trace?: never;
     };
     "/api/v1/orgs/{org}/teams/{team}/products": {
@@ -1053,6 +1617,511 @@ export interface paths {
         put: operations["putGitWorkflow"];
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/recurring-issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The team's recurring issues (read scope; refused for agent tokens)
+         * @description LAUN-263, docs/internal/decisions-T103-recurring-issues.md. The whole
+         *     list, oldest first, no paging (a team has at most 50). A hidden team is
+         *     `404`; an agent token is `403 forbidden`.
+         */
+        get: operations["listRecurringIssues"];
+        put?: never;
+        /**
+         * Add a recurring issue (write scope; refused for agent tokens)
+         * @description A schedule that makes one issue at runTime (default 00:01) in the team's cycle time zone
+         *     on each due day. `frequency` is `daily`, `weekly` or `monthly`;
+         *     `interval` is "every N" (1 to 365 days, 1 to 52 weeks, 1 to 12 months);
+         *     a custom schedule is an interval above 1. Weekly and monthly repeat on
+         *     the weekday or day of `startDate` (a monthly 31st falls on the month
+         *     end in a short month). `startDate` defaults to today in the team zone;
+         *     the first issue is made at the first due time after now. `issue`
+         *     (an identifier) fills every field the body leaves out from that issue,
+         *     which must be in this team (another team, a hidden issue or another
+         *     org's issue is `400 validation_failed`). The new issues have the
+         *     schedule's title, description, priority, estimate and assignee, the
+         *     team's default state and the schedule's labels (`labels`, names or ids; with `issue` and no `labels`, the labels of that issue are copied), and a due date `dueInDays` after
+         *     the day they are made. At most 50 per team and 200 per org (`400`). A change emits
+         *     `team.updated` (`changes: ["recurringIssues"]`).
+         */
+        post: operations["createRecurringIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/recurring-issues/{recurring}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                /** @description the recurring issue id */
+                recurring: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a recurring issue (write scope; refused for agent tokens)
+         * @description The issues it made stay. A change emits `team.updated` (`changes: ["recurringIssues"]`).
+         */
+        delete: operations["deleteRecurringIssue"];
+        options?: never;
+        head?: never;
+        /**
+         * Change or pause a recurring issue (write scope; refused for agent tokens)
+         * @description Absent fields are left alone; `null` clears `estimate`, `assignee` and
+         *     `dueInDays`. Issues already made do not change. A new `frequency`,
+         *     `interval` or `startDate`, or a resume (`paused: false`), moves the next
+         *     due time to the first one after now: a paused spell is never caught up.
+         *     A change emits `team.updated` (`changes: ["recurringIssues"]`).
+         */
+        patch: operations["updateRecurringIssue"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/triage-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The team's triage rules, in order (read scope; refused for agent tokens)
+         * @description LAUN-282, docs/internal/decisions-T105-triage-rules.md. An ordered list
+         *     of rules. When an issue enters a triage state (made in one, or moved
+         *     into one from another state type) the FIRST enabled rule whose
+         *     conditions all hold sets an assignee, a project and a priority and adds
+         *     labels, in the same transaction. A move into triage from another state
+         *     fills only EMPTY fields (it never overwrites an assignee, a project or a
+         *     priority). `problem` is a live flag: `no_action` (the only action went
+         *     away, a project it set was deleted; the rule is skipped),
+         *     `assignee_no_access` (the assignee does not see the team now; the
+         *     assignee action is skipped), `project_no_access` (a project of the rule
+         *     is not open to the team now; the project action is skipped) or
+         *     `label_archived` (an add-label is archived; it is not added). Any
+         *     member who sees the team reads the ids in a rule. `mode` is `first` (the first matching rule) or
+         *     `all` (every matching rule in order; the first to set a field keeps it; LAUN-390). An issue moved to
+         *     a triage state of another team meets that team's rules (LAUN-390). A hidden team is `404`; an agent token is
+         *     `403 forbidden`.
+         */
+        get: operations["getTriageRules"];
+        /**
+         * Replace the team's triage rules (admin scope; refused for agent tokens)
+         * @description The body is the whole ordered list (at most 20 rules); an empty list
+         *     removes every rule. A rule has a name (1 to 80 characters), `enabled`
+         *     (default true), `match` (every set condition must hold: `labelIds`,
+         *     the issue carries at least one; `priorities`, 0 to 4; `unassigned`;
+         *     `projectId`) and `set` (`assigneeId`, `projectId`, `priority`,
+         *     `addLabelIds`; at least one action). A rule never gives access:
+         *     `assigneeId` must be an active member of the org (a person or an agent)
+         *     who sees the team. Every label must be a label of the org or the team
+         *     that is not archived, and every project (`match.projectId`,
+         *     `set.projectId`) a project of the org that has no team link or is linked
+         *     to this team, else `400 validation_failed` (another org's row too). A
+         *     name is plain text: control, format (zero width, bidi) and line-break
+         *     characters are refused. A rule with no action is refused, except a rule
+         *     sent back unchanged that lost its action (`problem: no_action`). The server makes new
+         *     rule ids on every change. A change emits `team.updated`
+         *     (`changes: ["triageRules"]`); the same list again changes nothing and
+         *     emits nothing. A rule changes only what it names, never the state or the
+         *     team, and never a value the same request set. The tracker stores each
+         *     change as an activity row with source `triage_rule`, no actor and the
+         *     rule name.
+         */
+        put: operations["putTriageRules"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/triage-rules/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dry run of the triage rules on one issue (read scope; refused for agent tokens)
+         * @description Which rule the issue would meet if it entered triage now, and what that
+         *     rule would change. Nothing is written and no event is emitted. The
+         *     issue is an identifier or id of an issue of this team; an unknown,
+         *     hidden or other-org issue, or an issue of another team, is
+         *     `400 validation_failed` (a body reference). A hidden team is `404`.
+         */
+        post: operations["previewTriageRules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/triage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The team's Triage settings and who is on duty (read scope)
+         * @description LAUN-283, docs/internal/decisions-T106-triage-settings.md (an addendum to
+         *     T19). `enabled` is the Triage switch (default true); `requirePriority`
+         *     blocks an accept (a move to a Backlog, Todo or started state) while the
+         *     priority is 0; a move to a completed or canceled state (decline,
+         *     duplicate, cancel) is never blocked; `mode` is what a new
+         *     Triage issue does for the people on duty (`none`, `notify`, `assign`);
+         *     `rotation` is `none` (all listed people are on duty; assign picks the
+         *     first), `day` or `week` (one person at a time, by UTC day or ISO week).
+         *     `duty` is the list in order; `onDuty` is who is on duty now (members who
+         *     are still active and still see the team). A hidden team is `404`.
+         */
+        get: operations["getTriageSettings"];
+        /**
+         * Change the team's Triage settings and duty list (admin scope)
+         * @description A field that is absent keeps its value, so an on-call tool may send only
+         *     `duty`. `duty` replaces the whole list: every NEW id (one not in the
+         *     current list) must be an active member (a person or an agent) of this
+         *     org who sees the team, else `400 validation_failed` (an id of another org
+         *     too); at most 50, no repeats. A person already in the list who is no
+         *     longer eligible does not make a PUT fail; the entry is flagged
+         *     `eligible: false` and the rotation skips it. Triage cannot be turned off
+         *     while the team's default state is a Triage state (`400`), and a team
+         *     PATCH cannot set a Triage state as `defaultStateId` while Triage is off
+         *     (`400`). With Triage off, no issue is created in, or moved
+         *     into, a Triage state (`400`); issues already there stay. A change emits
+         *     `team.updated` with `changes` naming the fields (`enabled`,
+         *     `requirePriority`, `mode`, `rotation`, `duty`), never the values; the
+         *     same settings again emit nothing. An agent token never carries admin
+         *     scope, so agents read only; an on-call tool uses a human admin's token. A PUT is idempotent by shape: an `Idempotency-Key` is accepted
+         *     and not stored.
+         */
+        put: operations["putTriageSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/inbound-hooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List the team's inbound hooks (admin scope; refused for agent tokens)
+         * @description LAUN-318, docs/internal/decisions-T109-inbound-hooks.md. Oldest first.
+         *     A hook never shows its secret again. An agent token is `403 forbidden`;
+         *     an unknown team is `404`.
+         */
+        get: operations["listInboundHooks"];
+        put?: never;
+        /**
+         * Create an inbound hook (admin scope; refused for agent tokens)
+         * @description The answer holds the secret, once. Only its sha256 is stored. Send it
+         *     in the `X-Launchpad-Hook-Secret` header of every `POST /api/v1/hooks/{hook}`.
+         *     At most 10 hooks per team (`400 validation_failed`). `kind` is
+         *     `generic` (default) or `sentry`. Emits `team.updated` with
+         *     `changes: ["inboundHooks"]`. The route is never idempotency-stored
+         *     (the answer holds a secret).
+         */
+        post: operations["createInboundHook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/inbound-hooks/{hook}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                hook: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a hook (admin scope; refused for agent tokens)
+         * @description Emits `team.updated` with `changes: [inboundHooks]`. A hook of another team or org is `404`.
+         */
+        delete: operations["deleteInboundHook"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename, switch kind, disable or rotate the secret of a hook (admin scope; refused for agent tokens)
+         * @description Absent fields stay. `rotateSecret: true` makes a new secret at once: the
+         *     old one stops working, and the answer is the `InboundHookSecret` shape
+         *     (the new secret, once). Without a rotation the answer is the hook. A
+         *     change that changes nothing emits nothing; any other change emits
+         *     `team.updated` with `changes: ["inboundHooks"]`. Never idempotency-stored.
+         */
+        patch: operations["patchInboundHook"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/release-pipeline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The team's release pipeline, its ordered stages (read scope)
+         * @description LAUN-308, docs/internal/decisions-T119-releases.md. A team has one
+         *     pipeline: its stages in order (no stages is no pipeline, and no release
+         *     can be made). A stage may name a state of the team (`targetStateId`):
+         *     when a release enters the stage, the issues linked to it move to that
+         *     state, forward only. A stage whose target is archived has
+         *     `problem: state_archived` and moves nothing. Agent tokens may read it
+         *     (CI needs the stage ids). A hidden team is `404`.
+         */
+        get: operations["getReleasePipeline"];
+        /**
+         * Replace the team's release pipeline (admin scope; refused for agent tokens)
+         * @description The body is the whole ordered list of stages (at most 20, an empty
+         *     list removes the pipeline). A stage with an `id` keeps its row and its
+         *     releases; one without is new. A stage left out that holds releases is
+         *     `409 conflict`. Names are unique in a team without regard to case. A
+         *     `targetStateId` must be a state of this team that is not archived
+         *     (a stage may keep an archived target it already has), else
+         *     `400 validation_failed`. A change emits `team.updated`
+         *     (`changes: ["releasePipeline"]`); the same stages again emit nothing.
+         *     An `Idempotency-Key` is accepted and not stored (a PUT is idempotent by shape).
+         */
+        put: operations["putReleasePipeline"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/releases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        /** A team's releases, newest first (read scope) */
+        get: operations["listReleases"];
+        put?: never;
+        /**
+         * Make a release (write scope)
+         * @description The release starts in `stageId`, or in the first stage. A version the
+         *     team has already is `409 conflict`; a team with no pipeline is
+         *     `400 validation_failed`. It emits `release.created`.
+         */
+        post: operations["createRelease"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/releases/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The CI route. Find or make a release by version and link issues (write scope)
+         * @description For a CI job with an ordinary API token (an agent token with write
+         *     scope, which must expire; no new key type, decisions-T119 #14). The
+         *     release is found by `version`; a new one starts in `stageId` or in the
+         *     first stage and is named `name` (default: the version). An existing
+         *     release is renamed when `name` differs and moves to `stageId` when that
+         *     differs. Every issue of THIS team named in `commits` (text; the
+         *     identifier in upper case, like `ORB-12`; another team's key and a
+         *     lower case key name nothing) or in `issues` (identifiers of this team,
+         *     else `400`) is linked. An identifier that names no issue is only
+         *     counted in `unmatched`. A second call with the same version links what
+         *     is new, so a CI job may repeat it. Entering a stage moves the issues by
+         *     the stage's target state (forward only): all linked issues on a stage
+         *     change, the new links otherwise. `201` when the release is new, else
+         *     `200`. Emits the `issue.updated` events of the moves, then
+         *     `release.created` or `release.updated` (nothing when nothing changed).
+         */
+        post: operations["syncRelease"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/releases/{release}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                release: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * One release with its issues and its notes (read scope)
+         * @description `notes` is markdown made from the linked issues on each read (completed,
+         *     not completed, canceled); it is not stored.
+         */
+        get: operations["getRelease"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a release (admin scope)
+         * @description The issues keep their state. Emits `release.deleted`.
+         */
+        delete: operations["deleteRelease"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename a release, change its version or move it to a stage (write scope)
+         * @description A new stage moves every issue linked to the release by the stage's
+         *     target state, forward only (never out of a completed or canceled state,
+         *     never into an archived state, an archived issue never moves); each move
+         *     writes a state-history row with source `system` and the caller as the
+         *     actor, and an `issue.updated` event (payload `source: release`,
+         *     `releaseId`). Then `release.updated` is emitted with the changed field
+         *     names. A change to nothing emits nothing. A version the team has
+         *     already is `409 conflict`; a stage of another team is `400`.
+         */
+        patch: operations["updateRelease"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/releases/{release}/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                release: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Link issues of the team to a release by identifier (write scope)
+         * @description One to 100 identifiers of this team. An identifier of another team, or
+         *     of an issue that is not there, is `400 validation_failed`. A repeat
+         *     changes nothing. Each newly linked issue moves by the release's
+         *     current stage (forward only). Emits `release.updated`
+         *     (`changes: ["issues"]`) when something was linked.
+         */
+        post: operations["linkReleaseIssues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/teams/{team}/releases/{release}/issues/{issue}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                release: string;
+                /** @description an identifier of this team, like ORB-12 */
+                issue: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove the link of one issue (write scope)
+         * @description The issue keeps its state. An issue that is not linked is `404`.
+         *     Emits `release.updated` (`changes: ["issues"]`).
+         */
+        delete: operations["unlinkReleaseIssue"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1206,6 +2275,113 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/labels/{label}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                label: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete an issue label (admin scope)
+         * @description The label leaves every issue, issue template, recurring schedule, project template and triage
+         *     rule that carried it (the foreign keys cascade). The issues are not touched: no
+         *     `issue.updated`, no version change. Labels grouped under it keep no group. Emits
+         *     `label.deleted` (ids only). An unknown id or one of another org is `404 not_found`.
+         */
+        delete: operations["deleteLabel"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename, recolour or re-describe an issue label (admin scope)
+         * @description LAUN-406, docs/internal/decisions-T134-issue-label-edit.md. A present field is set, an absent
+         *     one is unchanged; `null` is `400`. The name rules of `POST /labels` apply, and a name already
+         *     used in the label's scope (the org labels, or that team's labels) is `409 conflict`. The team
+         *     of a label never changes. An unknown id or one of another org is `404 not_found`. Emits
+         *     `label.updated` (ids and field names, never a value) only when a field changed; the answer is
+         *     the label with its `issueCount`.
+         */
+        patch: operations["updateLabel"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/project-templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The project templates the caller sees
+         * @description LAUN-278 (docs/internal/decisions-T98-project-templates.md). A template is data: the starting
+         *     values of a project, preset milestones and preset issues. A caller reads a template only when
+         *     it sees EVERY team the template names (scope team, project teams, preset issue teams); any
+         *     other template is not listed and is `404 not_found` by id. `team` (key or id) narrows the list
+         *     to the org templates plus that team's; a hidden or unknown team is `404 not_found`.
+         */
+        get: operations["listProjectTemplates"];
+        put?: never;
+        /**
+         * Make a template (admin scope)
+         * @description No `team` makes an org template; a `team` (key or id) makes a team template, and that team is
+         *     always one of its `teamIds`. Dates are offsets in days from the day a project is made. A preset
+         *     issue names one of the template's teams and a milestone by position (`milestoneIndex`);
+         *     `subIssues` hold one level. Limits: 50 templates per scope, 10 teams, 50 project labels,
+         *     20 milestones, 100 preset issues (sub-issues count), 20 labels per issue. Names are unique in a
+         *     scope, ignoring case (`409 conflict`). A reference to another org's row or an unknown id is
+         *     `400 validation_failed`. Emits `project_template.created` (ids only).
+         */
+        post: operations["createProjectTemplate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/project-templates/{template}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one template
+         * @description A template that names a hidden team and one of another org are `404 not_found`.
+         */
+        get: operations["getProjectTemplate"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a template (admin scope)
+         * @description Projects made from it are not changed. Emits `project_template.deleted` (ids only).
+         */
+        delete: operations["deleteProjectTemplate"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a template (admin scope)
+         * @description An absent field stays; null clears a nullable field or empties a set. `milestones` and `issues`
+         *     replace the whole set; send `issues` with `milestones` when a preset issue names a milestone.
+         *     The scope never changes. Emits `project_template.updated` (ids only).
+         */
+        patch: operations["updateProjectTemplate"];
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/project-labels": {
         parameters: {
             query?: never;
@@ -1260,6 +2436,232 @@ export interface paths {
         patch: operations["updateProjectLabel"];
         trace?: never;
     };
+    "/api/v1/orgs/{org}/initiatives": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List initiatives (keyset pages, most recently updated first)
+         * @description LAUN-271, docs/internal/decisions-T99-initiatives.md. An initiative is
+         *     visible when it has no lead team or the caller sees the lead team (T20);
+         *     a hidden one is left out. `rollup` counts only the linked projects the
+         *     caller can see, never a hidden one; since LAUN-273 it covers the
+         *     initiative and its sub-initiatives the caller sees (decisions-T145).
+         *     Filters combine with AND. An unknown query parameter is a 400. `content`
+         *     is cut to 400 characters unless `full=true`.
+         */
+        get: operations["listInitiatives"];
+        put?: never;
+        /**
+         * Create an initiative (admin scope)
+         * @description Admin scope only (decisions-T99 #14). A team or a project of another org,
+         *     an unknown label, an unknown project id or an unknown `parentId` is
+         *     `400 validation_failed`. A parent that would make the tree deeper than 5
+         *     levels is `409 conflict` (decisions-T145 #3). Emits `initiative.created`
+         *     (the id only).
+         */
+        post: operations["createInitiative"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/initiatives/{initiative}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Get an initiative
+         * @description A hidden initiative (its lead team is hidden from the caller) is `404`, as a missing one (decisions-T99
+         */
+        get: operations["getInitiative"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete an initiative (admin scope)
+         * @description Hard delete. The links to projects, the label assignments and the
+         *     resources go; no project, document or issue is touched. Emits
+         *     `initiative.deleted` (the id only). While a document is attached to the
+         *     initiative (`initiativeId`, LAUN-382) the delete is a `409 conflict`:
+         *     no document is deleted or made org-level; move it first. The
+         *     sub-initiatives stay and become roots (LAUN-273, decisions-T145 #8); each
+         *     gets a new `version` and `updatedAt`.
+         */
+        delete: operations["deleteInitiative"];
+        options?: never;
+        head?: never;
+        /**
+         * Update an initiative (admin scope)
+         * @description Admin scope only. `labelIds` replaces the set; `addProjectIds` and
+         *     `removeProjectIds` append and remove links (a repeat is a no-op; an id in
+         *     both lists is 400). `archived` sets or clears `archivedAt`. A request that
+         *     changes nothing writes nothing. Emits `initiative.updated` with the
+         *     changed field names.
+         */
+        patch: operations["updateInitiative"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/initiatives/{initiative}/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List the projects of an initiative that the caller can see
+         * @description The same filters and shape as `GET /projects`. Only projects the caller
+         *     can see are listed (decisions-T20 #36); archived projects only with
+         *     `includeArchived=true`. The list covers the initiative and its
+         *     sub-initiatives the caller sees; `initiativeDirect=true` keeps only the
+         *     projects linked to the initiative itself (LAUN-273). A hidden initiative
+         *     is `404`.
+         */
+        get: operations["listInitiativeProjects"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/initiatives/{initiative}/resources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List the resources (links and documents) of an initiative
+         * @description Oldest first. A document resource whose document the caller cannot see is
+         *     left out (decisions-T20 #38). `nextCursor` is always null: the cap is 20.
+         */
+        get: operations["listInitiativeResources"];
+        put?: never;
+        /**
+         * Add a link or a document to an initiative (admin scope)
+         * @description Send `label` and `url` (an absolute http or https URL; the server never
+         *     fetches it) or `documentId` (the label defaults to the document title).
+         *     At most 20 per initiative (`409 conflict`). Emits `initiative.updated`
+         *     with `resources` in `changes`.
+         */
+        post: operations["createInitiativeResource"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/initiatives/{initiative}/resources/{resource}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+                resource: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a resource (admin scope) */
+        delete: operations["deleteInitiativeResource"];
+        options?: never;
+        head?: never;
+        /**
+         * Edit a resource (admin scope)
+         * @description A link takes `label` and `url`; a document resource takes `label` only.
+         */
+        patch: operations["updateInitiativeResource"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/initiatives/{initiative}/updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List an initiative's updates (keyset pages, newest first; LAUN-272, decisions-T136)
+         * @description A hidden (lead team the caller cannot see) or other-org initiative is a 404.
+         */
+        get: operations["listInitiativeUpdates"];
+        put?: never;
+        /**
+         * Post an initiative update (write scope; decisions-T136)
+         * @description Any member (or agent) with write scope who sees the initiative. The initiative's `health` becomes
+         *     the health of its latest update. Emits `initiative_update.created` (ids and the health word, never the body).
+         */
+        post: operations["createInitiativeUpdate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/initiatives/{initiative}/updates/{update}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        get: operations["getInitiativeUpdate"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete an initiative update (write scope; author, or org admin with an admin-scoped token)
+         * @description Hard delete. Emits `initiative_update.deleted` (ids only). Anyone else is `403 forbidden`.
+         */
+        delete: operations["deleteInitiativeUpdate"];
+        options?: never;
+        head?: never;
+        /**
+         * Edit an initiative update (write scope; author only)
+         * @description As a project update (decisions-T71): another member, an admin or another agent gets `403 forbidden`;
+         *     one of `health` and `body` is required; a change that alters nothing writes nothing. A real change
+         *     sets `editedAt` and emits `initiative_update.updated` (ids and changed field names, never the text).
+         */
+        patch: operations["editInitiativeUpdate"];
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/issues": {
         parameters: {
             query?: never;
@@ -1282,6 +2684,191 @@ export interface paths {
         put?: never;
         /** Create an issue; the number is allocated in the same transaction */
         post: operations["createIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/insights": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Measure and slice the issues the caller may see (count, effort, cycle time, lead time, triage time, age)
+         * @description LAUN-304, `docs/internal/decisions-T101-insights.md`. Read only. The rows are the
+         *     issues of `GET /issues` for the same filter (so a hidden team never counts:
+         *     no count, sum, percentile, bucket, point or group key comes from a hidden row; a
+         *     project, milestone, cycle or team label the caller may not see is the `none`
+         *     group, never a group named after it). The answer holds numbers, keys, labels and, for
+         *     points, ids and identifiers; never an issue title or text.
+         *
+         *     An issue with no value for the measure is left out of every group and of the
+         *     total. Percentiles are nearest-rank (`p25`, `p50`, `p75`, `p90`, `p95`); they are
+         *     null for `count`. A time slice is filled between its first and last period.
+         *     `bucket` runs in the org time zone (`timeZone`). `cumulative=true` (with
+         *     `slice=created` or `completed`) turns `count` and `sum` into running totals
+         *     (a burn-up is two calls) and nulls the rest.
+         *
+         *     Caps: 100,000 issues read, 200 slices, 20 segments, 1,000 points (`capped` names
+         *     what was cut). More than 5,000 periods is `400`. One statement runs at most 10
+         *     seconds: then `503 overloaded` with `Retry-After`. Every filter of `GET /issues`
+         *     works, except `orderBy`, `sort`, `full`, `limit` and `cursor` (a `400`, as any
+         *     unknown parameter).
+         */
+        get: operations["getInsights"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * List issues with the typed filter in the body (LAUN-288)
+         * @description The same list and the same answer as `GET .../issues`, for a filter too long
+         *     for a URL. It reads and changes nothing (read scope, no `Idempotency-Key`).
+         *     Team access applies as for the list (decisions-T20, T81 #8).
+         */
+        post: operations["searchIssues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/bulk-update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply one set of changes to several issues; one result per issue
+         * @description For a board drag or a multi-select. `issues` holds 1 to 100 identifiers
+         *     or ids; `changes` holds `state`, `priority`, `assignee`, `delegate`, `cycleId`,
+         *     `labels`, `addLabels` and `removeLabels`, with the meaning they have in
+         *     `PATCH /issues/{issue}` (absent is left alone, `null` clears a nullable
+         *     field). At least one change is required; `labels` is not allowed with
+         *     `addLabels` or `removeLabels`.
+         *
+         *     Each issue is updated by the same code as the single PATCH, in its own
+         *     transaction: the same checks, the same version bump and state history,
+         *     and one `issue.updated` event per issue that changed. One issue that
+         *     fails does not stop or undo the others. The answer is `200` with one
+         *     item per requested issue, in request order: `status` is `updated`
+         *     (with the `issue`) or `failed` (with `error` and the same `code` the
+         *     single PATCH would answer: `not_found` for an unknown issue, one of
+         *     another org or one in a team the caller cannot see, `validation_failed`
+         *     for a bad value, `overloaded` for a collision to retry). A request that
+         *     is malformed as a whole (no issues, more than 100, no change, a bad
+         *     field) is `400` and changes nothing (`priority: null` is such a field: use `0`
+         *     for no priority). A retry with the same `Idempotency-Key` replays the
+         *     stored answer, including any `failed` items, and changes nothing; to
+         *     retry the failed issues, send only those with a NEW key. The same key
+         *     with a different body is `409 idempotency_key_reused`. The same issue
+         *     listed twice is updated twice (the second time changes nothing).
+         */
+        post: operations["bulkUpdateIssues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/bulk-create": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create several issues of one team in one transaction
+         * @description For a pasted list and for sub-issues from a checklist. The body holds
+         *     the shared properties (`team`, `state`, `priority`, `estimate`,
+         *     `assignee`, `labels`, `parent`, `projectId`, `milestoneId`, `cycleId`,
+         *     `dueDate`, with the meaning they have in `POST /issues`) and `issues`,
+         *     1 to 50 items. An item has a `title`, an optional `description` and an
+         *     optional `parentIndex`: the 0-based position of an EARLIER item that
+         *     becomes its parent (it wins over the shared `parent`), so a list of
+         *     any depth is one call. Every issue is in the one `team`.
+         *
+         *     All issues are made in ONE transaction, or none: the first bad item
+         *     refuses the whole request with `400` (the message names `issues[i] (item N)`, 0-based then 1-based)
+         *     and nothing is written. A hidden or other-org team, parent, project,
+         *     milestone, cycle, state or label is `400 validation_failed`, as in
+         *     `POST /issues`. The answer is `201` with the new issues in request
+         *     order (ids and identifiers included). The first item is at the top of the column, then the next ones, and the numbers ascend in request order. Each issue writes the same
+         *     `issue.created` event as a single create. A retry with the same
+         *     `Idempotency-Key` replays the stored answer and creates nothing; the
+         *     same key with a different body is `409 idempotency_key_reused`.
+         */
+        post: operations["bulkCreateIssues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/bulk-move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move several issues to another team; one result per issue
+         * @description LAUN-256, docs/internal/decisions-T93-move-issue-team.md. `issues` holds 1 to
+         *     100 identifiers or ids (an OLD identifier of a moved issue works); `team` is the
+         *     target team (key or id). Each issue is moved by the same code as
+         *     `POST /issues/{issue}/move`, in its own transaction; one that fails does not stop or
+         *     undo the others. The answer is `200` with one item per requested issue, in request
+         *     order: `status` is `moved`, `unchanged` (the issue was in that team already) or
+         *     `failed` (with `error` and `code`: `not_found` for an unknown issue or one in a team
+         *     the caller cannot see, `conflict` for an archived issue, `validation_failed` for a
+         *     state or label problem). A request that is malformed as a whole (no issues, more
+         *     than 100, an empty reference) or whose `team` is unknown, hidden or in another org
+         *     (the three read alike) is `400` and moves nothing. A retry with the same
+         *     `Idempotency-Key` replays the stored answer.
+         */
+        post: operations["bulkMoveIssues"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1323,7 +2910,8 @@ export interface paths {
          *     `version`, a stale value is `409 version_conflict`. A state change
          *     writes a history row and every change appends one `issue.updated`
          *     event, in the same transaction. A PATCH that changes nothing does
-         *     not bump the version.
+         *     not bump the version. An ARCHIVED issue is read-only (`409 conflict`,
+         *     "restore it first"; LAUN-257, decisions-T80 #20); comments stay allowed.
          *
          *     **Placement** (manual order): at most one of `sortOrder`, `placeAfter`
          *     and `placeBefore` (two of them: `400 validation_failed`). With `state`
@@ -1353,6 +2941,210 @@ export interface paths {
         patch: operations["updateIssue"];
         trace?: never;
     };
+    "/api/v1/orgs/{org}/issues/{issue}/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Move an issue to another team (member scope)
+         * @description LAUN-256, docs/internal/decisions-T93-move-issue-team.md. The issue gets a number in
+         *     the target team and its identifier changes (`ORB-7` to `LAUN-12`); the OLD
+         *     identifier keeps resolving on every `{issue}` path, in references (`parent`,
+         *     `placeAfter`, relations) and in the search shorthand, and git branches, commits and
+         *     merge requests that name it still link. A move back to a team the issue came from
+         *     reuses its old number.
+         *
+         *     Mapped to the target team: the state (same name and type, else the first state of
+         *     that type, else the team default), the team labels of the old team (by name; an org
+         *     label stays). Dropped and reported in `dropped`: labels with no match, the cycle (a
+         *     cycle belongs to one team) and the subscribers who cannot see the target team.
+         *     Kept: project, milestone, assignee, creator, parent and sub-issues, relations,
+         *     comments, attachments, reactions, estimate, priority, due date, history. The issue
+         *     goes to the top of its new column. `state`, `labels` and `cycleId` override the
+         *     mapping (the undo sends the values of `previous`); each must belong to the target
+         *     team (`400`).
+         *
+         *     The caller must see both teams. A hidden or other-org issue is `404`. A target that is
+         *     unknown, hidden or in another org (the three read alike) is `400 validation_failed`
+         *     (a body reference; decisions-T20). An archived issue is `409 conflict`; a stale
+         *     `version` is `409 version_conflict`; an archived target team is `400`. The same team
+         *     is a no-op: `200`, `moved: false`, no version bump, no event.
+         *
+         *     Writes a `team` timeline row and a state history row, and emits TWO `issue.moved`
+         *     events (`direction` `out` scoped to the old team, `in` to the new one; ids and the
+         *     identifier only). Nothing notifies.
+         */
+        post: operations["moveIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Archive an issue (member scope)
+         * @description LAUN-257, docs/internal/decisions-T80-team-automations.md. Sets `archivedAt`.
+         *     Only a completed or canceled issue with no open sub-issue can be archived
+         *     (`400 validation_failed` otherwise). A repeat is a no-op (`200`, no version
+         *     bump, no event). Writes an `archived` timeline row and emits `issue.updated`
+         *     with `changes: ["archivedAt"]` and `reason: "archive"`. A hidden or
+         *     other-org issue is `404`.
+         */
+        post: operations["archiveIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/unarchive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restore an archived issue (member scope)
+         * @description LAUN-257. Clears `archivedAt` and moves `updatedAt` to now, so the
+         *     auto-archive wait starts again. A repeat is a no-op. Writes an `unarchived`
+         *     timeline row and emits `issue.updated` with `changes: ["archivedAt"]` and
+         *     `reason: "restore"`.
+         */
+        post: operations["unarchiveIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/triage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept, decline or mark a Triage issue as a duplicate (member scope)
+         * @description LAUN-281, docs/internal/decisions-T94-triage-inbox.md. The issue must be in
+         *     a Triage-type state and not archived (`409 conflict` otherwise, so a repeat is
+         *     a `409`). `accept` moves it to the team's default state (else the first
+         *     backlog, then unstarted state); `decline` to the team's Canceled state;
+         *     `duplicate` links it to `duplicateOf` (a `duplicate_of` relation) and moves it
+         *     to the Duplicate state (else Canceled). Nothing else moves: comments,
+         *     attachments, relations and followers stay on the duplicate. The optional
+         *     `comment` is posted as a comment by the caller before the move.
+         *     One transaction under the team's rank lock; it emits `relation.created` (a
+         *     duplicate), `comment.created` (a comment) and last `issue.updated`, ids only.
+         *     Writes a `triage` timeline row. A hidden or other-org issue is `404`; a
+         *     hidden `duplicateOf` is `400 validation_failed` as an unknown one.
+         */
+        post: operations["triageIssue"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/triage/snooze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Snooze a Triage issue for yourself (the triage snooze)
+         * @description LAUN-281, decisions-T94 #12 to #16. A private row of the caller: it hides the
+         *     issue from `GET /issues?triageSnoozed=hide` until `until` (at most 366 days
+         *     ahead) or, with `untilActivity`, until someone else comments or changes the
+         *     issue. A PUT replaces the row. No event. Agent tokens get `403`. The issue
+         *     must be in a Triage-type state (`409`). At most 500 snoozes per member and
+         *     org (`400`). This is NOT the notification snooze of the notification inbox.
+         */
+        put: operations["putTriageSnooze"];
+        post?: never;
+        /**
+         * Remove your triage snooze of an issue
+         * @description `204` also when there was none. No event. Agent tokens get `403`.
+         */
+        delete: operations["deleteTriageSnooze"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/triage/counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Open Triage issues per visible team (the sidebar badge)
+         * @description LAUN-281, decisions-T94 #17. One row per team the caller sees that has an
+         *     open, non-archived issue in a Triage-type state. `count` leaves out the
+         *     caller's active triage snoozes; `snoozed` is how many they hide (0 for an
+         *     agent).
+         */
+        get: operations["listTriageCounts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/issues/{issue}/activity": {
         parameters: {
             query?: never;
@@ -1374,6 +3166,128 @@ export interface paths {
         get: operations["listIssueActivity"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/description-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Earlier versions of an issue description, newest first
+         * @description LAUN-262 (docs/internal/decisions-T75-description-history.md). The
+         *     list has no text: read one version for its text. The newest version is
+         *     the live description. Edits by one author within 3 minutes are one
+         *     version; an issue keeps at most 50 versions and 2 MiB of text. A
+         *     hidden or other-org issue is `404`.
+         */
+        get: operations["listIssueDescriptionVersions"];
+        put?: never;
+        post?: never;
+        /**
+         * Clear the description history (admin scope)
+         * @description Deletes every stored version of the issue except the newest, which is
+         *     the live text (decisions-T75 #14). The issue itself does not change. No
+         *     event, no body, no `Idempotency-Key` (a repeat is a no-op). A hidden or
+         *     other-org issue is `404`.
+         */
+        delete: operations["clearIssueDescriptionVersions"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/description-history/purge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete old description history org-wide (admin scope)
+         * @description LAUN-359 (docs/internal/decisions-T111-description-history-purge.md).
+         *     Deletes every description version older than `before`, except the
+         *     newest version of each issue (the live text). `team` (key or id)
+         *     narrows it to one team. Admin scope, so org admins only.
+         *
+         *     Run it with `?dryRun=true` first: it counts and writes nothing. A real
+         *     run (no `dryRun`) needs `confirmVersions`, the count the dry run gave;
+         *     when the count has changed the run deletes nothing and answers `409
+         *     conflict`. The answer holds counts only, never text. No event; one
+         *     audit line with ids and counts. A team of another org is `400
+         *     validation_failed`. No `Idempotency-Key` (a repeat deletes nothing more).
+         */
+        post: operations["purgeDescriptionHistory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/description-versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+                version: string;
+            };
+            cookie?: never;
+        };
+        /** One description version with its text */
+        get: operations["getIssueDescriptionVersion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/description-versions/{version}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+                version: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set the description to the text of an earlier version
+         * @description A normal issue update (write scope): the description changes, the
+         *     issue version moves, one `issue.updated` event with `changes:
+         *     ["description"]` (ids only, never the text) and one activity row are
+         *     written, and a NEW description version is added. No body. Restoring
+         *     the text the issue already has changes nothing.
+         */
+        post: operations["restoreIssueDescriptionVersion"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1430,6 +3344,196 @@ export interface paths {
         head?: never;
         /** Edit a comment (author only) */
         patch: operations["updateComment"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/reactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * React to an issue with an emoji (write scope; LAUN-260)
+         * @description Adds the caller's own reaction. A repeat of the same emoji changes
+         *     nothing and emits no event. Agents may react too; no reaction notifies
+         *     anyone. At most 20 different emoji on one target. Emits `reaction.added`
+         *     (ids and the emoji only). Answers with every reaction group of the target.
+         */
+        post: operations["addIssueReaction"];
+        /**
+         * Remove your reaction from an issue (write scope; LAUN-260)
+         * @description Removes only the caller's own reaction. Removing one that is not there
+         *     changes nothing. Emits `reaction.removed` (ids and the emoji only).
+         *     Answers with every reaction group of the target.
+         */
+        delete: operations["removeIssueReaction"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Rule-based hints for an issue (read scope; LAUN-314)
+         * @description Hints for one issue, made on the install with fixed rules (no model, no
+         *     outside service): `duplicates` are issues with a like title (Postgres
+         *     full-text lexemes, score 0 to 1, at least 0.4), `labels` and `assignees`
+         *     come from those similar issues and from the latest issues of the same
+         *     reporter in the team. A hint the caller dismissed or accepted is left
+         *     out. Every source row is one the caller can see (team access): an issue
+         *     of a hidden team is never a source and is never named. A hidden or
+         *     unknown issue is `404`. Nothing is stored by a read.
+         */
+        get: operations["listIssueSuggestions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/suggestions/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply one hint (write scope; LAUN-314)
+         * @description Applies one hint through the normal write path: a label is added
+         *     (`issue.updated`), an assignee is set (`issue.updated`), a duplicate
+         *     adds the relation `duplicateOf` (`relation.created`). The hint must be
+         *     one the rules give now, else `400 validation_failed`. The accept is
+         *     recorded for the caller. Answers with the open hints.
+         */
+        post: operations["acceptIssueSuggestion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/suggestions/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Hide one hint for the caller (write scope; LAUN-314)
+         * @description Records the caller's own dismissal; other members still see the hint.
+         *     A repeat changes nothing. The issue is not changed and no event is
+         *     emitted. The hint must be one the rules give now, else
+         *     `400 validation_failed`. Answers with the open hints.
+         */
+        post: operations["dismissIssueSuggestion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/comments/{comment}/reactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * React to a comment (of an issue or a document) with an emoji (write scope; LAUN-260)
+         * @description Adds the caller's own reaction. A repeat of the same emoji changes
+         *     nothing and emits no event. Agents may react too; no reaction notifies
+         *     anyone. At most 20 different emoji on one target. Emits `reaction.added`
+         *     (ids and the emoji only). Answers with every reaction group of the target.
+         */
+        post: operations["addCommentReaction"];
+        /**
+         * Remove your reaction from a comment (of an issue or a document) (write scope; LAUN-260)
+         * @description Removes only the caller's own reaction. Removing one that is not there
+         *     changes nothing. Emits `reaction.removed` (ids and the emoji only).
+         *     Answers with every reaction group of the target.
+         */
+        delete: operations["removeCommentReaction"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/updates/{update}/reactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * React to a project update with an emoji (write scope; LAUN-260)
+         * @description Adds the caller's own reaction. A repeat of the same emoji changes
+         *     nothing and emits no event. Agents may react too; no reaction notifies
+         *     anyone. At most 20 different emoji on one target. Emits `reaction.added`
+         *     (ids and the emoji only). Answers with every reaction group of the target.
+         */
+        post: operations["addProjectUpdateReaction"];
+        /**
+         * Remove your reaction from a project update (write scope; LAUN-260)
+         * @description Removes only the caller's own reaction. Removing one that is not there
+         *     changes nothing. Emits `reaction.removed` (ids and the emoji only).
+         *     Answers with every reaction group of the target.
+         */
+        delete: operations["removeProjectUpdateReaction"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/orgs/{org}/avatar/prepare": {
@@ -1582,7 +3686,18 @@ export interface paths {
         get: operations["getAttachment"];
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete an attachment (LAUN-331)
+         * @description Hard delete, write scope, no `Idempotency-Key` (a repeat is `404`). The
+         *     member who added the attachment, or an org admin with an admin-scoped
+         *     token, may delete it; any other member gets `403 forbidden`. An agent may
+         *     delete an attachment it added. A hidden or other-org attachment is `404`.
+         *     For a file the object is removed from the store first: if the store
+         *     fails the row stays and the answer is a 5xx; an object that is already
+         *     gone counts as removed. Emits `attachment.deleted` (ids and kind only).
+         *     The text of an issue that links to the file is not changed.
+         */
+        delete: operations["deleteAttachment"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1608,6 +3723,42 @@ export interface paths {
          *     `Referrer-Policy: no-referrer`. A link attachment has no file: 400.
          */
         get: operations["downloadAttachment"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/change-requests/{link}/diff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+                /** @description the change request id (`ChangeRequest.id`) */
+                link: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * The diff of a linked pull or merge request (LAUN-333)
+         * @description Read from the git host on demand with the connection's own token, never
+         *     the caller's; held in memory for about 60 seconds, never stored. Read
+         *     scope; an agent token may read it. Needs a token-mode connection (else
+         *     `409`). At most 300 files, 1 MiB of patch per file and 5 MiB of patch in
+         *     all: past a cap the file has `patch: null` and `truncated` is true. A
+         *     binary file, or one the host left out, has `patch: null`. The body is
+         *     source code: `Cache-Control: private, no-store`. Host failures are
+         *     `502` (or `503` when rate limited) with a fixed text, never the host's.
+         *     A hidden issue, another org's issue and a link that is not on this issue
+         *     are all `404`.
+         */
+        get: operations["getChangeRequestDiff"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1678,7 +3829,254 @@ export interface paths {
          */
         get: operations["listProjects"];
         put?: never;
+        /**
+         * Make a project, optionally from a template
+         * @description With `templateId` (LAUN-278, docs/internal/decisions-T98-project-templates.md) the fields this
+         *     request leaves out come from the template, and its preset milestones and issues are made in the
+         *     SAME transaction. Events: `project.created`, then one `milestone.created` per milestone, then one
+         *     `issue.created` per issue. An unknown, hidden or other-org template is `400 validation_failed`.
+         */
         post: operations["createProject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/customers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List customers (read scope; LAUN-287)
+         * @description The customers of the org, by name, in pages of at most 1000 (`limit`, `cursor`; a
+         *     `nextCursor` means more). `requestCount` counts only the
+         *     requests the caller can see: a request on an issue of a hidden team, or on a hidden
+         *     project, is not counted (decisions-T110 #5).
+         */
+        get: operations["listCustomers"];
+        put?: never;
+        /**
+         * Add a customer (write scope; LAUN-287)
+         * @description Names are unique ignoring case (409). Emits `customer.created`.
+         */
+        post: operations["createCustomer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/customers/{customer}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Read a customer (read scope; LAUN-287)
+         * @description A customer of another org is a 404.
+         */
+        get: operations["getCustomer"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a customer and its requests (admin scope; LAUN-287)
+         * @description Hard delete. Every request of the customer goes with it, with the requester names and
+         *     addresses they hold. Emits `customer_request.deleted` for each request (ids only), then `customer.deleted`.
+         */
+        delete: operations["deleteCustomer"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a customer (write scope; LAUN-287)
+         * @description Absent fields stay; `null` clears owner, size and revenue. Emits `customer.updated`.
+         */
+        patch: operations["updateCustomer"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/customers/{customer}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Merge a duplicate customer into this one (admin scope; LAUN-287)
+         * @description Moves every request of `sourceId` to the customer in the path, adds the source's
+         *     domains, fills the target's empty owner, tier, size and revenue from the source, joins
+         *     the notes, and deletes the source. A source in another org, the same customer, more
+         *     than 10 domains together, or notes together longer than 10000 characters is a 400
+         *     and nothing changes. Emits `customer_request.updated` for each moved request (ids
+         *     only, changes `customer`, scoped like the request), `customer.deleted` (source, with
+         *     `mergedInto`) and `customer.updated` (target, changes `merged`).
+         */
+        post: operations["mergeCustomers"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/customers/{customer}/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List a customer's requests, newest first (read scope; LAUN-287)
+         * @description Pages of at most 500 (`limit`, `cursor`; a `nextCursor` means more). A request on an
+         *     issue of a hidden team, or on a hidden project, is left out. Each request names its
+         *     issue with the issue's state.
+         */
+        get: operations["listCustomerRequests"];
+        put?: never;
+        /**
+         * Record a request of a customer (write scope; LAUN-287)
+         * @description Attach it to one issue (`issue`, a key such as ORB-12) or one project (`project`, an id),
+         *     or to neither. Both is a 400. An issue or project of a hidden team is a 400, like an
+         *     unknown one. The server never fetches `sourceUrl`. Emits `customer_request.created`
+         *     (ids only, scoped like the issue or project). Nothing notifies in this version.
+         */
+        post: operations["createCustomerRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/customer-requests/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Export every customer request as CSV (admin scope; LAUN-287)
+         * @description At most 50000 rows, newest first. When more exist the response has the header
+         *     `X-Export-Truncated: true` and the last row of the file says TRUNCATED. Cells that start with `=`, `+`, `-` or `@` get a
+         *     leading apostrophe. The file holds requester names and addresses: handle it as personal data.
+         */
+        get: operations["exportCustomerRequests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/customer-requests/{request}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                request: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read a customer request (read scope; LAUN-287)
+         * @description A request on a hidden issue or project is a 404.
+         */
+        get: operations["getCustomerRequest"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a customer request (write scope; LAUN-287)
+         * @description Emits `customer_request.deleted`.
+         */
+        delete: operations["deleteCustomerRequest"];
+        options?: never;
+        head?: never;
+        /**
+         * Edit or move a customer request (write scope; LAUN-287)
+         * @description Absent fields stay. `issue` moves the request to an issue (it leaves its project);
+         *     `project` moves it to a project; `null` detaches it from the one named. An empty string
+         *     is a 400 (it never detaches). Detaching a request (it then shows to the whole org)
+         *     needs an org admin with the admin scope: others get 403 `forbidden`. A move emits
+         *     `customer_request.updated` (ids and the changed field names) for the new target's
+         *     scope and one more for the old scope (`movedAway`).
+         */
+        patch: operations["updateCustomerRequest"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/customer-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The customer requests attached to an issue (read scope; LAUN-287)
+         * @description The Customers block of an issue (pages of at most 500, `limit` and `cursor`). A hidden issue is a 404.
+         */
+        get: operations["listIssueCustomerRequests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/customer-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * The customer requests attached to a project (read scope; LAUN-287)
+         * @description The Customers block of a project (pages of at most 500, `limit` and `cursor`). A hidden project is a 404.
+         */
+        get: operations["listProjectCustomerRequests"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1796,6 +4194,36 @@ export interface paths {
         patch: operations["updateProject"];
         trace?: never;
     };
+    "/api/v1/orgs/{org}/projects/{project}/save-as-template": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make a project template from a project (admin scope)
+         * @description LAUN-380, docs/internal/decisions-T142-project-template-from-project.md. Copies the project's
+         *     description, content, emoji, status, lead, project labels, open milestones (up to 20) and open
+         *     issues (up to 100, sub-issues one level) into a new template; dates become day offsets from the
+         *     project's start date (its creation day when it has none; a date before that day or past 3650
+         *     days is left out). Only what the caller sees is copied: teams the caller cannot see, and their
+         *     issues, are left out. Issue state is not copied; archived, done and canceled issues are not.
+         *     A project the caller cannot see is `404`. Same limits, names and event as `createProjectTemplate`.
+         */
+        post: operations["saveProjectAsTemplate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/projects/{project}/avatar/prepare": {
         parameters: {
             query?: never;
@@ -1864,6 +4292,146 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/projects/{project}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List a project's members (LAUN-357, decisions-T114)
+         * @description Oldest first. A project the caller cannot see (another org, a hidden team) is a 404. Membership grants no access: a member who cannot see the project's teams still cannot.
+         */
+        get: operations["listProjectMembers"];
+        put?: never;
+        /**
+         * Add a project member (write scope; LAUN-357)
+         * @description Body `{"user": "<username or me>"}`. An org admin or the project lead can add anyone; anyone can add themself. Only a human of the org can be a member (an agent is a 400). The new member follows the project with the default choices (LAUN-277) unless they already follow it. A repeat answers 200 and changes nothing (no event); a new member answers 201 and emits `project.member_added` (ids only). An archived project is a 409 (restore it first). Anyone else than an org admin or the lead who names another person gets a 403 before the name is looked up, so a known and an unknown username answer alike; use `me` for yourself.
+         */
+        post: operations["addProjectMember"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/members/{user}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                /** @description a user id, a username or `me` */
+                user: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a project member (write scope; LAUN-357)
+         * @description An org admin or the project lead can remove anyone; anyone can remove themself. Removing a person who is not a member changes nothing (204, no event). The member's project follow goes only if the membership made it (a follow the member made or edited themself stays). Emits `project.member_removed` (ids only). An archived project is a 409. A caller who is not an org admin or the lead and does not name themself gets a 403 before the name is looked up.
+         */
+        delete: operations["removeProjectMember"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/graph": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * The project graph (LAUN-306, decisions-T84)
+         * @description Read scope. A daily series (scope, started and completed, in points and issues, one point per
+         *     snapshot day), completed points per Monday-start week, the breakdown by assignee and label, and
+         *     the finish-date prediction. A viewer with restricted team access gets the numbers of the teams
+         *     they see only. While the project is started or paused the read refreshes today's snapshot (a
+         *     derived write, no event). A hidden project or one of another org is a 404.
+         */
+        get: operations["getProjectGraph"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/dependencies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List the dependencies of a project (decisions-T76)
+         * @description `blocks` are the projects this one blocks; `blockedBy` the projects that block it. An
+         *     edge whose other project the caller cannot see is left out, with no placeholder and no
+         *     count. A project of another org, or a hidden one, is a 404.
+         */
+        get: operations["listProjectDependencies"];
+        put?: never;
+        /**
+         * Add a dependency (decisions-T76)
+         * @description Write scope. `projectId` names the other project: an unknown, hidden or other-org one
+         *     is a 400. A project cannot depend on itself (400). At most 50 edges per project (400).
+         *     An existing pair, in either direction, or an edge that would make a loop is a 409.
+         *     Emits `project_dependency.created` (ids only).
+         */
+        post: operations["createProjectDependency"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/dependencies/{dependency}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                dependency: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a dependency (decisions-T76)
+         * @description Write scope. The edge must touch the project and its other project must be visible, else 404. Emits `project_dependency.deleted` (ids only).
+         */
+        delete: operations["deleteProjectDependency"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/projects/{project}/updates": {
         parameters: {
             query?: never;
@@ -1883,7 +4451,7 @@ export interface paths {
         put?: never;
         /**
          * Post a project update (decisions-T30)
-         * @description Write scope. An update cannot be edited or deleted in v1.
+         * @description Write scope. Edit and delete are on the update's own path (decisions-T71).
          */
         post: operations["createProjectUpdate"];
         delete?: never;
@@ -1907,10 +4475,108 @@ export interface paths {
         get: operations["getProjectUpdate"];
         put?: never;
         post?: never;
+        /**
+         * Delete a project update (write scope; author, or org admin with an admin-scoped token; LAUN-280)
+         * @description Hard delete; its reactions go with it. Emits `project_update.deleted` (ids only).
+         *     Anyone else is `403 forbidden`.
+         */
+        delete: operations["deleteProjectUpdate"];
+        options?: never;
+        head?: never;
+        /**
+         * Edit a project update (write scope; author only; LAUN-280, decisions-T71)
+         * @description Only the author may edit (another member, an org admin or an agent that is not the author
+         *     gets `403 forbidden`). `health` and `body` are optional but one is required; a change that
+         *     alters nothing writes nothing. A real change sets `editedAt` and emits
+         *     `project_update.updated` (ids and the changed field names, never the text).
+         */
+        patch: operations["editProjectUpdate"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/resources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List a project's resources, external links (LAUN-276, decisions-T69)
+         * @description In display order. Not paged (at most 20 per project; `nextCursor` is always null).
+         *     A hidden or other-org project is a 404.
+         */
+        get: operations["listProjectResources"];
+        put?: never;
+        /**
+         * Add a link to a project (write scope; LAUN-276)
+         * @description Appended at the end. Only http and https URLs, no user info, at most 2048 bytes;
+         *     the label is 1 to 100 characters. The server never fetches the URL. At most 20 per
+         *     project (409 `conflict`). Emits `project_resource.created` (ids only).
+         */
+        post: operations["createProjectResource"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/resources/order": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the order of a project's resources (write scope; LAUN-276)
+         * @description `ids` must list every resource of the project exactly once, else 400. A PUT of
+         *     the whole order is idempotent by shape (no Idempotency-Key). Emits
+         *     `project_resource.reordered` (the project id only).
+         */
+        put: operations["reorderProjectResources"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/resources/{resource}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                resource: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a project resource (write scope; LAUN-276)
+         * @description Emits `project_resource.deleted` (ids only).
+         */
+        delete: operations["deleteProjectResource"];
+        options?: never;
+        head?: never;
+        /**
+         * Change the label or URL of a project resource (write scope; LAUN-276)
+         * @description An absent field is kept; an empty body is 400. Emits `project_resource.updated` (ids only).
+         */
+        patch: operations["updateProjectResource"];
         trace?: never;
     };
     "/api/v1/orgs/{org}/milestones": {
@@ -1947,11 +4613,47 @@ export interface paths {
         get: operations["getMilestone"];
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete a milestone (write scope)
+         * @description LAUN-279, docs/internal/decisions-T66-milestones.md. The milestone's issues keep their
+         *     project and lose the milestone (`milestoneId` becomes null). Emits `milestone.deleted`
+         *     (ids and the name; no issue count). No `Idempotency-Key`: a repeat is a 404.
+         */
+        delete: operations["deleteMilestone"];
         options?: never;
         head?: never;
         /** Partial update (a milestone cannot move to another project) */
         patch: operations["updateMilestone"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/milestones/{milestone}/convert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                milestone: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make a project from a milestone (write scope)
+         * @description LAUN-279, docs/internal/decisions-T66-milestones.md. Takes no body. The new project gets the
+         *     milestone's name, description and target date, the lead and the teams of the milestone's
+         *     project, and the default status (kind planned). Every issue of the milestone moves to the
+         *     new project and loses the milestone; the milestone is deleted. Emits `project.created`, then
+         *     `milestone.converted` (ids and the name). A caller who does not see every team of the project and of the
+         *     milestone's issues (or the project has no team, T20 #39) gets `400 validation_failed` with a fixed
+         *     text that names nothing hidden, and nothing changes (decisions-T66 #4). Returns the new project.
+         */
+        post: operations["convertMilestone"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/orgs/{org}/cycles": {
@@ -1980,6 +4682,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/me/calendar-feed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Whether the caller has a cycle calendar feed
+         * @description LAUN-269 (decisions-T77). Read scope; an agent token gets `403 forbidden`. Never
+         *     holds the URL: it is shown once, by the PUT.
+         */
+        get: operations["getMyCalendarFeed"];
+        /**
+         * Make the caller's calendar feed, or rotate it (the old URL stops at once)
+         * @description Write scope; an agent token gets `403 forbidden`, and so does a token of any kind:
+         *     only a web session or a native login makes a feed. The answer holds the secret URL,
+         *     `url`, once; only its sha256 is stored. The answer holds a secret, so an
+         *     `Idempotency-Key` is `400`. Emits no event (a user-private row).
+         */
+        put: operations["putMyCalendarFeed"];
+        post?: never;
+        /**
+         * Revoke the caller's calendar feed
+         * @description Write scope; agents and tokens get `403 forbidden` as for the PUT. `204` whether or
+         *     not there was a feed. The URL stops working at once.
+         */
+        delete: operations["deleteMyCalendarFeed"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/cycles.ics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * One-off .ics download of the current and upcoming cycles
+         * @description LAUN-269 (decisions-T77). Read scope. The same calendar text as the feed, for the
+         *     teams the caller sees (a hidden team's cycles are not in it).
+         */
+        get: operations["downloadCyclesCalendar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/cycles/{cycle}": {
         parameters: {
             query?: never;
@@ -1998,7 +4760,7 @@ export interface paths {
         /**
          * Delete a cycle (admin scope)
          * @description LAUN-172, docs/internal/decisions-T27-cycle-options.md. Only a cycle that is not complete and
-         *     has no issue (archived ones count): `409 cycle_in_use` otherwise. The next cycle takes over
+         *     has no issue (archived ones count) and no attached document (LAUN-302): `409 cycle_in_use` otherwise. The next cycle takes over
          *     its time. The last cycle of a team with cycles on cannot be deleted (`409 cycle_conflict`:
          *     the cycle job would make it again). Emits `cycle.deleted`.
          */
@@ -2076,6 +4838,114 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Full-text search over issues, projects and documents (LAUN-291)
+         * @description Searches issue title, description and comments, project name, description
+         *     and content, and document title, content and comments, in one ranked list
+         *     (docs/internal/decisions-T91-search.md). A comment hit is a hit of its issue
+         *     or document (`matchedIn: comment`). Syntax: words are AND-ed, `"a phrase"` is
+         *     exact, `or` is OR, `-word` excludes; stop words are ignored unless quoted.
+         *     A ticket reference (`LAUN-113`, `#113`, `113`, `laun113`) also finds that issue
+         *     and puts it first. Order: open work, backlog, completed, canceled, archived;
+         *     inside a group by `sort`. The window is capped at 500 hits (`cursor` is an
+         *     opaque offset). Only rows the caller may see are searched; a row of a hidden
+         *     team adds no hit, no snippet and no count. A snippet is a list of plain-text
+         *     segments: render each as text and wrap `match: true` runs; never as HTML.
+         *     A hit shows ONE reason: `matchedIn` names the field the snippet comes from
+         *     (`description` or `comment`); a hit with only a title match is `title` and has an
+         *     empty snippet. `503 overloaded` (with `Retry-After`) when a search takes longer
+         *     than 5 seconds. This is NOT the filter of the issue lists (`query` on `GET /issues`
+         *     is a substring match, and the advanced list filters are a separate route); it is
+         *     the ranked search across issues, projects and documents.
+         *     Agents may read it. The query text is not logged.
+         */
+        get: operations["search"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/search-recents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The caller's recent searches and recently opened issues (LAUN-371)
+         * @description docs/internal/decisions-T123-search-ui.md. The caller's own rows in this org, newest
+         *     first, at most 10 of each kind. A recent issue the caller can no longer see (team
+         *     access changed) is left out. An agent token gets `403 forbidden`. Emits no event.
+         */
+        get: operations["listSearchRecents"];
+        put?: never;
+        /**
+         * Remember a search text or an opened issue
+         * @description `kind: query` takes `query` (1 to 200 characters); `kind: issue` takes `issueId`.
+         *     A repeat moves the row to the top; past 10 of a kind the oldest are removed. An
+         *     issue of another org, or of a team the caller cannot see, is `400 validation_failed`
+         *     with the text of an unknown issue (nothing is stored). A repeat is harmless, so no
+         *     `Idempotency-Key`. Agents get `403 forbidden`. Emits no event; the query text is never logged.
+         */
+        post: operations["addSearchRecent"];
+        /**
+         * Forget every recent search and recent issue of the caller in this org
+         * @description Agents get `403 forbidden`. Emits no event. A repeat is a no-op.
+         */
+        delete: operations["clearSearchRecents"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/cycles/{cycle}/capacity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description cycle id, or the Linear id of an imported cycle */
+                cycle: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Does the cycle's planned load fit the team's recent velocity
+         * @description Computed on read (LAUN-270, decisions-T78); nothing is stored.
+         *     `planned` is the issues in the cycle that are not archived, canceled or
+         *     in triage. `velocity` is the average completed load of the team's last
+         *     three completed cycles that held work (their final snapshots; an empty cycle is skipped). `unit` is `points`
+         *     (estimates) or `issues` (a team with no estimates). `verdict` is `fits`
+         *     when planned is at most the velocity (equal fits), `over` above it, and
+         *     `unknown` with no completed cycle in the history or for a completed cycle.
+         */
+        get: operations["getCycleCapacity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/documents": {
         parameters: {
             query?: never;
@@ -2089,7 +4959,9 @@ export interface paths {
         /**
          * List documents (keyset pages, most recently updated first)
          * @description `content` is cut to 400 characters unless `full=true`
-         *     (`contentTruncated` tells you).
+         *     (`contentTruncated` tells you). A document has at most one parent
+         *     (project, team, issue, cycle or initiative); one whose parent the caller cannot see
+         *     is not listed.
          */
         get: operations["listDocuments"];
         put?: never;
@@ -2145,6 +5017,175 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/documents/{document}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Earlier versions of a document, newest first
+         * @description LAUN-303 (docs/internal/decisions-T117-document-history.md). The list
+         *     has no text: read one version for its text. The newest version is the
+         *     live document. Edits by one author within 3 minutes are one version; a
+         *     document keeps at most 50 versions and 2 MiB of text. A hidden or
+         *     other-org document is `404`. Compare is done by the client: read two
+         *     versions and diff them.
+         */
+        get: operations["listDocumentVersions"];
+        put?: never;
+        post?: never;
+        /**
+         * Clear the document history (admin scope)
+         * @description Deletes every stored version except the newest, which is the live text
+         *     (decisions-T117 #11). The document does not change. No event, no body,
+         *     no `Idempotency-Key` (a repeat is a no-op).
+         */
+        delete: operations["clearDocumentVersions"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/documents/{document}/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+                version: string;
+            };
+            cookie?: never;
+        };
+        /** One document version with its text */
+        get: operations["getDocumentVersion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/documents/{document}/versions/{version}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+                version: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Set the title and content to those of an earlier version
+         * @description A normal document update (write scope): the document version moves, one
+         *     `document.updated` event (ids and `changes`, never the text) is written,
+         *     and a NEW history version is added. No body. Restoring the text the
+         *     document already has changes nothing.
+         */
+        post: operations["restoreDocumentVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/comments/{comment}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve a comment thread on a document or an issue
+         * @description LAUN-303 (decisions-T117 #14 to #17), widened to issue comments by
+         *     LAUN-261 (decisions-T60). The comment must be the first comment of a
+         *     thread (a reply is `400`). Any writer who sees the document or the
+         *     issue may resolve it. The read of an issue's comments shows
+         *     `resolvedAt` and `resolvedBy` too. One
+         *     `comment.updated` event (ids and `resolved`). Resolving a resolved
+         *     thread changes nothing.
+         */
+        post: operations["resolveComment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/comments/{comment}/unresolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reopen a resolved comment thread (document or issue) */
+        post: operations["unresolveComment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/comments/{comment}/issues": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Make an issue or sub-issue from a comment on an issue (write scope; LAUN-261)
+         * @description The new issue is in the comment's team and project, has no assignee
+         *     and no labels, and the caller is its creator. By default the title is
+         *     the first line of the comment (at most 120 characters) and the
+         *     description quotes the comment and links back to it. With `asSubIssue`
+         *     the comment's issue is the parent. `sourceComment` on the issue keeps
+         *     the link. The comment is not changed. A comment on a document is
+         *     `400 validation_failed`. Emits `issue.created`.
+         */
+        post: operations["createIssueFromComment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/users": {
         parameters: {
             query?: never;
@@ -2158,6 +5199,123 @@ export interface paths {
         /** Org members */
         get: operations["listUsers"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/users/{user}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description a member's user id or username */
+                user: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a member from this org (admin scope)
+         * @description (docs/internal/decisions-T54-remove-member.md). Removes a human member
+         *     from this org in one transaction. Their org tokens are revoked at once.
+         *     Their team access, issue subscriptions, follows, notification settings,
+         *     inbox, push devices, personal webhooks, connected accounts and
+         *     reactions go with the membership. Their issues, comments, documents,
+         *     project updates, attachments and activity stay; the assignee, author,
+         *     creator, lead or actor in this org becomes null. When this was the
+         *     user's last org, the account is deleted too (the email and username are
+         *     free again); a user who is in another org keeps that account. It cannot
+         *     be undone.
+         *
+         *     `409 conflict` for the caller itself, a platform admin (remove the
+         *     platform admin role first) and the org's last admin. `404 not_found`
+         *     for an agent (use `DELETE /agents/{user}`), an unknown user and another
+         *     org's user. A repeat is `404`; there is no `Idempotency-Key`. Nothing is
+         *     emitted: a client refetches the members, tokens and issue lists. An
+         *     audit log line holds the org, the actor and the ids, never an email.
+         */
+        delete: operations["removeMember"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/leave": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Leave this org
+         * @description LAUN-298 (docs/internal/decisions-T88-profile-email-leave.md). The caller ends
+         *     their own membership of this org (write scope; a login session or native token
+         *     only: a PAT and an agent token are `403 forbidden`). The membership goes, and
+         *     with it team access, subscriptions, follows, notification settings, inbox, push
+         *     devices, personal webhooks, connected accounts and reactions in this org; the
+         *     caller's org tokens are revoked. Their issues, comments, documents, project
+         *     updates, attachments and activity stay; the assignee, author, creator, lead or
+         *     actor in this org becomes null (as `DELETE /users/{user}`). The account is
+         *     NEVER deleted by leaving. It cannot be undone; an admin invites the person again.
+         *
+         *     `409 conflict` for the org's last admin, the caller's only org, and the last
+         *     active platform admin. A repeat is `404`. No `Idempotency-Key`, no event. An
+         *     audit log line holds the org and the ids, never an email.
+         */
+        post: operations["leaveOrg"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/users/{user}/role": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description a member's user id or username */
+                user: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Change a member's role (admin scope)
+         * @description (docs/internal/decisions-T54-remove-member.md #12 to #17.) Sets the org
+         *     role of a human member to `admin` or `member` (the only two roles).
+         *     Org admins only (`403 forbidden` otherwise, agent tokens included).
+         *
+         *     - Making a member an admin sets their team access to `all` (admins
+         *       always see every team) and removes their team rows.
+         *     - A demoted admin keeps `all` access. Their tokens are not changed: the
+         *       admin scope is checked against the live role on every request, so an
+         *       admin-scope token of a demoted person answers `403` at once.
+         *     - `409 conflict` for a platform admin (remove the platform admin role
+         *       first) and for the org's last admin. A caller may demote themself
+         *       when another admin remains. `404 not_found` for an agent, an unknown
+         *       user and another org's user. `400` for any other role word.
+         *     - A call that changes nothing answers `changed: false` and writes
+         *       nothing. No event is emitted; one audit log row `member.role_changed`
+         *       holds the ids and the new role word, never an email. No
+         *       `Idempotency-Key` (a repeat is a no-op).
+         */
+        put: operations["setMemberRole"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2345,6 +5503,503 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/me/drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The caller's saved new-issue drafts
+         * @description LAUN-266 (docs/internal/decisions-T62-issue-drafts.md). The caller's own unsent new
+         *     issues in this org, newest save first, at most 100. A draft not saved for 6 months
+         *     is not listed. A draft whose team the caller cannot see (T20) is left out. An agent
+         *     token gets `403 forbidden`. Emits no event.
+         */
+        get: operations["listIssueDrafts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/drafts/{draft}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description The draft id, a UUID the client makes. */
+                draft: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Save a new-issue draft
+         * @description Creates the draft with this id, or replaces the whole draft (an absent field is
+         *     cleared). A draft needs a title or a description (an empty one is `400`; delete it
+         *     instead). At most 50 drafts per person and org. A `team` the caller cannot see is
+         *     `400 validation_failed` like an unknown one. An id that belongs to another person or
+         *     another org is `404 not_found`. Saving also removes the caller's drafts older than
+         *     6 months. Replay-safe by shape: no `Idempotency-Key`. Emits no event. Agents get `403`.
+         */
+        put: operations["putIssueDraft"];
+        post?: never;
+        /**
+         * Delete a new-issue draft
+         * @description Deletes one of the caller's own drafts (also one whose team is hidden). A draft that
+         *     is not there, or belongs to another person or org, is `404`. Emits no event. Agents get `403`.
+         */
+        delete: operations["deleteIssueDraft"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/comment-drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The caller's saved comment drafts
+         * @description LAUN-351 (docs/internal/decisions-T113-comment-drafts.md). The caller's own unsent
+         *     comments in this org, one per issue, newest save first, at most 100. A draft not
+         *     saved for 6 months is not listed. A draft whose issue sits in a team the caller
+         *     cannot see (T20) is left out. An agent token gets `403 forbidden`. Emits no event.
+         */
+        get: operations["listCommentDrafts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/comment-drafts/{issue}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description The issue identifier (`ORB-12`) or id. */
+                issue: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Save a comment draft
+         * @description Creates the caller's draft on this issue, or replaces it (one per person and issue).
+         *     An empty body is `400` (delete the draft instead). At most 50 comment drafts per
+         *     person and org. An issue that is missing, in another org or in a team the caller
+         *     cannot see is `404 not_found`. Saving also removes the caller's drafts older than 6
+         *     months. Replay-safe by shape: no `Idempotency-Key`. Emits no event. Agents get `403`.
+         */
+        put: operations["putCommentDraft"];
+        post?: never;
+        /**
+         * Delete a comment draft
+         * @description Deletes the caller's draft on this issue. No draft, or an issue the caller cannot
+         *     see, is `404`. Emits no event. Agents get `403`.
+         */
+        delete: operations["deleteCommentDraft"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The change requests that wait for the caller (the Reviews page)
+         * @description LAUN-309 (docs/internal/decisions-T57-reviews-page.md). A filter over the change
+         *     requests of the teams the caller sees (T20); a hidden `team` is `404 not_found`
+         *     like an unknown one. "Mine" is the caller's git handle on each connection
+         *     (Connected accounts, T34): a claim, never a permission. `role=reviewer` lists the
+         *     open, non-draft requests that ask the caller for a review (stored from the host's
+         *     webhooks and the backfill). `role=author` lists the caller's own requests; with
+         *     `state=opened` only those that need action (a reviewer asked for changes, or the
+         *     checks failed). Newest update first, at most 200 (`truncated`). An agent token
+         *     gets `403 forbidden`. No host is called and no event is written.
+         */
+        get: operations["listMyReviews"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/document-templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The org templates and the templates of the teams the caller sees
+         * @description LAUN-383 (docs/internal/decisions-T144-document-templates.md). A template is data: a
+         *     name, a title and a body that the create-document dialog starts from. `team` (key or
+         *     id) narrows the list to the org templates plus that team's; a hidden or unknown
+         *     team is `404 not_found`. A template of a hidden team is never listed.
+         */
+        get: operations["listDocumentTemplates"];
+        put?: never;
+        /**
+         * Make a template (admin scope)
+         * @description No `team` makes an org template. Names are unique in a scope, ignoring case
+         *     (`409 conflict`); at most 50 templates per scope. A team of another org, or one the
+         *     caller cannot see, is `400 validation_failed`. Emits `document_template.created`
+         *     (ids only).
+         */
+        post: operations["createDocumentTemplate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/document-templates/{template}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one template
+         * @description A template of a hidden team and one of another org are `404 not_found`.
+         */
+        get: operations["getDocumentTemplate"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a template (admin scope)
+         * @description Documents made from it are not changed. Emits `document_template.deleted` (ids only).
+         */
+        delete: operations["deleteDocumentTemplate"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a template (admin scope)
+         * @description An absent field stays. The scope never changes. Emits `document_template.updated`
+         *     (ids only).
+         */
+        patch: operations["updateDocumentTemplate"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issue-templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The org templates and the templates of the teams the caller sees
+         * @description LAUN-255 (docs/internal/decisions-T79-issue-templates.md). A template is data: the
+         *     defaults a new issue takes for the fields its request leaves out. `team` (key or
+         *     id) narrows the list to the org templates plus that team's; a hidden or unknown
+         *     team is `404 not_found`. A template of a hidden team is never listed.
+         */
+        get: operations["listIssueTemplates"];
+        put?: never;
+        /**
+         * Make a template (admin scope)
+         * @description No `team` makes an org template: it holds no `stateId`, no team label and cannot be
+         *     the default. A team template may hold a state of that team and the labels of that
+         *     team or of the org. `isDefault` makes it the one template that team's create dialog
+         *     starts from (the previous default is cleared). Names are unique in a scope,
+         *     ignoring case (`409 conflict`); at most 50 templates per scope and 20 labels per
+         *     template. A reference to another org's row, or to a row the caller cannot see, is
+         *     `400 validation_failed`. Emits `issue_template.created` (ids only).
+         */
+        post: operations["createIssueTemplate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issue-templates/{template}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one template
+         * @description A template of a hidden team and one of another org are `404 not_found`. `projectId` is null when the caller cannot see that project.
+         */
+        get: operations["getIssueTemplate"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a template (admin scope)
+         * @description Issues made from it are not changed. Emits `issue_template.deleted` (ids only).
+         */
+        delete: operations["deleteIssueTemplate"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a template (admin scope)
+         * @description An absent field stays; null clears a nullable field (`labelIds` null clears the
+         *     set). The scope never changes. Emits `issue_template.updated` (ids only).
+         */
+        patch: operations["updateIssueTemplate"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/views": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The caller's personal views and every workspace view
+         * @description LAUN-253 (docs/internal/decisions-T58-views.md). A view holds a name and a
+         *     versioned config (filters, layout, sort, grouping); it holds no issue, so the
+         *     web re-runs the filters as the viewer and team access (T20) always applies.
+         *     Another member's personal view is never listed. An agent token gets `403 forbidden`.
+         */
+        get: operations["listSavedViews"];
+        put?: never;
+        /**
+         * Make a view owned by the caller
+         * @description `scope` is `personal` (default; only the owner reads it) or `workspace` (every
+         *     member reads it; the owner and org admins write it). A workspace view stores
+         *     `config.version` and `config.filters` only; the server drops the display keys.
+         *     At most 200 views per owner and org. A workspace view emits `view.created`
+         *     (ids only); a personal view emits no event. An agent token gets `403 forbidden`.
+         */
+        post: operations["createSavedView"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/views/{view}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                view: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one view
+         * @description Another member's personal view and another org's view are `404 not_found`.
+         */
+        get: operations["getSavedView"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a view
+         * @description Same rule as the change. A workspace view emits `view.deleted`. A repeat is `404`.
+         */
+        delete: operations["deleteSavedView"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a view
+         * @description The owner, or an org admin for a workspace view, may change it (`403 forbidden`
+         *     for any other reader). Only the owner changes `scope`. An absent field stays.
+         *     A change to a workspace view emits `view.updated`; a view that becomes
+         *     workspace emits `view.created`, one that becomes personal `view.deleted`.
+         */
+        patch: operations["updateSavedView"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/dashboards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The dashboards the caller may read
+         * @description LAUN-305 (docs/internal/decisions-T120-dashboards.md). The caller's own personal
+         *     dashboards, every org dashboard and the team dashboards of the teams the caller
+         *     sees (a hidden team's dashboard is never listed). A dashboard holds queries,
+         *     never an issue or a result. The list carries no widgets. An agent token gets
+         *     `403 forbidden`.
+         */
+        get: operations["listDashboards"];
+        put?: never;
+        /**
+         * Make a dashboard owned by the caller
+         * @description `scope` is `personal` (default; only the owner reads it), `org` (every member
+         *     reads it) or `team` (the members who see `team`; `team` is required for it and
+         *     only for it). The owner and org admins write an org or team dashboard.
+         *     `filters` is a query string of filter parameters only (the filters of
+         *     `GET /insights`, no measure, slice or segment), applied to every widget. An org
+         *     dashboard may not filter by `team`, `product`, `project`, `cycle` or `parent`
+         *     (`400`: such a reference would show a hidden row's name; make a team dashboard).
+         *     A hidden or unknown `team` is `400`. At most 200 dashboards per owner and org.
+         *     An org or team dashboard emits `dashboard.created` (ids only); a personal one
+         *     emits no event. An agent token gets `403 forbidden`.
+         */
+        post: operations["createDashboard"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/dashboards/{dashboard}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one dashboard with its widgets
+         * @description Each widget carries `resolvedQuery`: its `query` with the dashboard `filters`
+         *     applied (a key the dashboard sets replaces the widget's) and, on a team
+         *     dashboard, `team` set to that team. The client sends it to `GET /insights` AS THE
+         *     VIEWER, so a viewer sees numbers only for what they may see. Another member's
+         *     personal dashboard, a dashboard of a team the caller cannot see and another
+         *     org's dashboard are `404 not_found`.
+         */
+        get: operations["getDashboard"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a dashboard and its widgets
+         * @description Same rule as the change. An org or team dashboard emits `dashboard.deleted`. A repeat is `404`.
+         */
+        delete: operations["deleteDashboard"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a dashboard (name, filters, scope, team, owner)
+         * @description The owner, or an org admin for an org or team dashboard, may change it (`403`
+         *     for any other reader). Only the owner changes `scope` or moves a dashboard to
+         *     another team. `owner` is a username (or `me`) of a human member; a personal
+         *     dashboard cannot change owner. Every widget must still resolve with the new
+         *     filters. An absent field stays. A change emits `dashboard.updated`; a dashboard
+         *     that stops being personal emits `dashboard.created`, one that becomes personal
+         *     `dashboard.deleted`.
+         */
+        patch: operations["updateDashboard"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/dashboards/{dashboard}/widgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add a saved insight to a dashboard
+         * @description A widget is a title, a kind (`chart`, `metric`, `table`) and a `query`: the query
+         *     string of `GET /insights` (the same insight can sit on many dashboards, each
+         *     widget holds its own copy). The query is checked as the insights route checks it
+         *     and stored sorted. At most 24 widgets per dashboard. The owner or an org admin
+         *     (org or team dashboard) may add. Emits `dashboard.updated` for an org or team
+         *     dashboard. Answers the dashboard.
+         */
+        post: operations["addDashboardWidget"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/dashboards/{dashboard}/widgets/{widget}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+                widget: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a widget
+         * @description The others close the gap. A repeat is `404`.
+         */
+        delete: operations["deleteDashboardWidget"];
+        options?: never;
+        head?: never;
+        /**
+         * Change or move a widget
+         * @description `position` is the new 0-based place; the others move over. Same rule as the dashboard change. Answers the dashboard.
+         */
+        patch: operations["updateDashboardWidget"];
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/me/git-accounts": {
         parameters: {
             query?: never;
@@ -2483,6 +6138,170 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/me/project-follows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The caller's project follows
+         * @description The projects the caller follows and sees, by name. A project the caller
+         *     cannot see (team access) is not listed. An agent token gets `403 forbidden`.
+         */
+        get: operations["listProjectFollows"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/projects/{project}/follow": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Follow a project, or change what a follow notifies
+         * @description Idempotent. The body is optional; a choice left out keeps its value (a
+         *     new follow gets `newIssues`, `closedIssues` and `updates` on, and
+         *     `descriptionChanges` off). A project the caller cannot see is `404`.
+         *     An agent token gets `403 forbidden`. The row is private: no event.
+         */
+        put: operations["followProject"];
+        post?: never;
+        /**
+         * Stop following a project
+         * @description Idempotent. A project the caller cannot see is `404`.
+         */
+        delete: operations["unfollowProject"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/pulse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The Pulse feed of project updates (LAUN-296, decisions-T87)
+         * @description Updates of projects and initiatives the caller sees, keyset pages
+         *     (LAUN-367, decisions-T142). `tab` is `for_me` (projects the caller
+         *     leads, follows or is a member of, and initiatives the caller owns,
+         *     newest first; the default), `popular` (project updates of the last 30
+         *     days with at least one reaction, most reactions first; initiative
+         *     updates have no reactions) or `recent` (every visible update, newest
+         *     first). A project or initiative the caller cannot see is absent, never
+         *     named. An archived project or initiative has no updates here. An agent token gets `403 forbidden`.
+         */
+        get: operations["listPulse"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/pulse/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the org default cadence and the summary hour of Pulse
+         * @description Admin scope. `cadence`: `never` (the default), `weekdays` (a daily
+         *     summary Monday to Friday) or `mondays` (a weekly one). `dueHour`: the
+         *     hour of the summary, 0 to 23 wall clock in the org time zone (default 8;
+         *     the days stay Monday to Friday). Send at least one. A change emits
+         *     `org.updated` with `changes` naming `pulseCadence` and/or `pulseDueHour`;
+         *     the same values write and emit nothing. An agent token gets `403 forbidden`.
+         */
+        put: operations["putPulseDefault"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/pulse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The caller's Pulse settings and unseen count
+         * @description An agent token gets `403 forbidden`.
+         */
+        get: operations["getPulseSettings"];
+        /**
+         * Change the caller's Pulse cadence or sidebar choice
+         * @description A field left out keeps its value; `cadence` null follows the org
+         *     default. The row is private: no event. An agent token gets `403 forbidden`.
+         */
+        put: operations["putPulseSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/me/pulse/seen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mark Pulse as seen now (the sidebar badge goes to 0)
+         * @description Idempotent. The row is private, so no event. An agent token gets `403 forbidden`.
+         */
+        post: operations["markPulseSeen"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/issues/{issue}/subscription": {
         parameters: {
             query?: never;
@@ -2520,6 +6339,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/orgs/{org}/documents/{document}/subscription": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Whether the caller subscribed to a document (the bell)
+         * @description LAUN-395 (docs/internal/decisions-T134-document-subscriptions.md). The
+         *     document is read by id or slug under the caller's team access (a hidden
+         *     or other-org document is `404`). The row is the caller's own; an agent
+         *     token and a team-limited token get `403 forbidden`.
+         */
+        get: operations["getDocumentSubscription"];
+        /**
+         * Subscribe to a document
+         * @description Idempotent: a repeat changes nothing. No event. A subscriber gets a `document_update` inbox row for an edit of the title or the content and for a new comment, never for their own change; the row holds ids and one fixed word.
+         */
+        put: operations["putDocumentSubscription"];
+        post?: never;
+        /**
+         * Unsubscribe from a document
+         * @description Idempotent.
+         */
+        delete: operations["deleteDocumentSubscription"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/orgs/{org}/notifications": {
         parameters: {
             query?: never;
@@ -2538,6 +6393,9 @@ export interface paths {
          *     channel off) is never returned. Order is `(createdAt, id)` descending
          *     with an opaque keyset `cursor`, stable across equal timestamps.
          *     `archived=true` lists the archived rows instead of the live ones.
+         *     `snoozed=true` lists the snoozed rows instead (LAUN-293, T86: a
+         *     snoozed row is hidden from the live list, the unread count and the
+         *     stream until its time); it is `400` together with `archived=true`.
          *     A row of an issue or project the caller can no longer see is not
          *     listed or counted (the unread count and the stream agree with it).
          */
@@ -2595,6 +6453,161 @@ export interface paths {
          *     `400 validation_failed`. Agent tokens get `403 forbidden`.
          */
         post: operations["readAllNotifications"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/notifications/delete-read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete the read inbox rows made up to a time
+         * @description LAUN-293 (docs/internal/decisions-T86-snooze-reminders.md #14). Hard-deletes
+         *     the caller's READ inbox rows (archived or not) with `createdAt <= before`
+         *     that the caller can still see. A snoozed row stays. `before` is required
+         *     (as for `read-all`), so a retry deletes the same rows. Per-user private
+         *     rows: no event. Replay-safe by itself: no `Idempotency-Key`. Agent tokens
+         *     get `403 forbidden`.
+         */
+        post: operations["deleteReadNotifications"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/reminders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The caller's pending reminders
+         * @description LAUN-293 (T86 #8). The caller's own reminders on items the caller can
+         *     still see, soonest first; at most 200 (no cursor). A reminder fires once
+         *     and is then gone. Agent tokens get `403 forbidden`.
+         */
+        get: operations["listReminders"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/reminders/{reminder}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                reminder: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Cancel one of the caller's reminders
+         * @description Another member's, another org's or a missing id is `404 not_found`. Agent tokens get `403 forbidden`.
+         */
+        delete: operations["deleteReminder"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/issues/{issue}/reminder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set or change the caller's reminder on an issue
+         * @description One reminder per member and item: a second call changes the time. At the
+         *     time the caller gets one inbox row (kind `reminder`), if they still see
+         *     the issue; the reminder is then deleted. `remindAt` must be after now and
+         *     at most 366 days ahead; at most 200 pending reminders per member. A
+         *     hidden or other-org issue is `404`. Agent tokens get `403 forbidden`.
+         */
+        put: operations["putIssueReminder"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/projects/{project}/reminder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set or change the caller's reminder on a project
+         * @description As `putIssueReminder`, for a project.
+         */
+        put: operations["putProjectReminder"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/documents/{document}/reminder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set or change the caller's reminder on a document
+         * @description As `putIssueReminder`, for a document (by id or slug).
+         */
+        put: operations["putDocumentReminder"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2659,8 +6672,12 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Set the read and archived state of one inbox row
-         * @description Sets a STATE, both ways: `read: true` sets `readAt` (a repeat keeps the
+         * Set the read, archived and snoozed state of one inbox row
+         * @description `snoozedUntil` (LAUN-293, T86) is a time after now and at most 180 days
+         *     ahead (hides the row until then; the due job returns it unread, at the
+         *     top), or `null` (wakes the row now). Archiving a row clears its snooze;
+         *     an archived row cannot be snoozed (`400`).
+         *     Sets a STATE, both ways: `read: true` sets `readAt` (a repeat keeps the
          *     first time), `read: false` clears it; `archived` works the same way
          *     with `archivedAt`. A flag that is not named is left alone. An empty
          *     body is `400`. Replay-safe by itself: it takes no `Idempotency-Key`.
@@ -2708,6 +6725,47 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/calendar/{file}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The feed token and `.ics`, as the `url` of `PUT /me/calendar-feed` holds it. */
+                file: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * The cycle calendar feed of a member (.ics, public, secret URL)
+         * @description LAUN-269 (docs/internal/decisions-T77-cycle-calendar-feed.md). Public: a calendar
+         *     app cannot send a login, so the token in the path is the credential, checked first
+         *     (its sha256 against the stored one); no bearer token or cookie is read, no limiter
+         *     runs before the check, and the token is never logged. A token that is not live
+         *     (unknown, revoked, rotated away, a malformed path, or an owner who left the org, is
+         *     deactivated or is an agent) answers the same `404 not_found`.
+         *
+         *     The body is `text/calendar`: one all-day event for each current or upcoming cycle
+         *     (not archived, in a team that is not archived) of the teams the token's owner sees
+         *     AT THIS FETCH, at most 500. An event has a fixed sentence, the team key, the cycle
+         *     number and the cycle name (escaped), and a link to the cycle. It holds no issue
+         *     title and no person. It has an `ETag` (`If-None-Match` gives `304`) and
+         *     `Cache-Control: private, max-age=900` (`If-None-Match` accepts a list, weak tags and `*`). At most 8 feeds are built at once: over that,
+         *     a valid token gets `503 overloaded` with `Retry-After`.
+         */
+        get: operations["getCycleCalendarFeed"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        /**
+         * The headers of the cycle calendar feed (same token check, no body)
+         * @description The same check and the same status codes as `GET`, with no body. Any other method
+         *     answers `405`.
+         */
+        head: operations["headCycleCalendarFeed"];
         patch?: never;
         trace?: never;
     };
@@ -2784,6 +6842,110 @@ export interface paths {
         delete: operations["deleteAgent"];
         options?: never;
         head?: never;
+        /**
+         * Rename or deactivate an agent user (admin scope)
+         * @description (docs/internal/decisions-T47-agent-edit-delete.md #11, LAUN-417). Changes the
+         *     display `name` and/or the `active` state of an agent. An absent field keeps its
+         *     value; an empty body is `400`. `active: false` sets `deactivatedAt`: the agent's
+         *     tokens stop working at once (the auth check refuses a deactivated user) but are
+         *     not revoked, so `active: true` brings them back. Its rows, team access and
+         *     memberships stay. A repeat with the same values is `200` and writes no audit row.
+         *
+         *     Only an agent: a human, an unknown user and another org's user are all
+         *     `404 not_found`. JSON only (`415` otherwise). No `Idempotency-Key` and no event
+         *     (there is no member event); a client refetches `GET /users`. An audit log row
+         *     `agent.updated` holds the ids and one word (`renamed`, `deactivated`,
+         *     `reactivated`, `changed`).
+         *
+         *     An agent that is also a member of another org is `409 conflict` (the change
+         *     is install-wide, as for the delete); nothing is written.
+         */
+        patch: operations["updateAgent"];
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/audit-log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The org's audit log (org admin)
+         * @description LAUN-321 (decisions-T89). Admin scope, humans only (an agent token is `403`); another
+         *     org is `404`. Newest first. A row holds ids and fixed words only: never a name,
+         *     an address, a secret, a caller address or a User-Agent. Rows come from the audit table
+         *     (sessions, tokens, agents, invites, sign-ups, member removal) and from the change feed
+         *     (org, team, chat, push, guidance, git handle and team access changes; the feed payload is
+         *     never read). Rows older than the org's retention are not shown. Read only: no route
+         *     changes or deletes a row.
+         */
+        get: operations["listAuditLog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/audit-log/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /**
+         * The org's audit log as CSV (org admin)
+         * @description LAUN-373 (decisions-T126 #5). Admin scope, humans only (an agent token is `403`); another
+         *     org is `404`. The rows of `listAuditLog` with the same filters (`cursor` and `limit` are
+         *     ignored), newest first, at most 10000 rows (`X-Audit-Truncated: true` says more matched).
+         *     Columns: time, action, actor_id, actor_username, via, subject_type, subject_id, detail.
+         *     Ids and fixed words only; a cell that starts with `=`, `+`, `-` or `@` gets a leading quote.
+         */
+        get: operations["exportAuditLog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/audit-log/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        /** The audit log retention (org admin) */
+        get: operations["getAuditSettings"];
+        /**
+         * Set the audit log retention (org admin)
+         * @description 30 to 3650 days (default 365). A HIGHER value applies at once. A LOWER value takes effect only
+         *     after 7 days (`pendingDays`, `pendingEffectiveAt`): the read and the prune keep the old value until
+         *     then, so a stolen session cannot shorten the log and have the job delete the rows in the same hour.
+         *     The same value as in force cancels a pending change. The change is itself an audit row
+         *     (`audit.retention_changed`; `detail` is a fixed bucket word such as `lowered_d365_to_d30`, never the
+         *     number). Rows past the retention in force are deleted by the next prune run. No `Idempotency-Key`:
+         *     the PUT replaces the value.
+         */
+        put: operations["putAuditSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
         patch?: never;
         trace?: never;
     };
@@ -2820,8 +6982,15 @@ export interface paths {
          *       `expiresAt` is cut to the caller's `expiresAt` when the caller's
          *       token has one. The response shows the real `expiresAt`.
          *
+         *     `teams` (optional) limits the token to those teams (LAUN-300,
+         *     decisions-T67): the token then sees the teams its owner sees that it
+         *     lists too, acts as a plain member, and a row of any other team is
+         *     `404` or `400` as for a member who lacks that team. The limit is set at
+         *     creation only and cannot grow; it refuses the admin scope. A web
+         *     session may set it. The token list shows `teams`.
+         *
          *     Create and revoke write one audit line to the server log (who, token
-         *     id, owner, name, scopes, expiry; never the secret). They are not in
+         *     id, owner, name, scopes, expiry, teams; never the secret). They are not in
          *     the change feed.
          */
         post: operations["createToken"];
@@ -3098,6 +7267,56 @@ export interface paths {
          *     row.
          */
         post: operations["bitbucketWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/hooks/{hook}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                hook: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inbound webhook (no bearer token; X-Launchpad-Hook-Secret) - makes one issue in the hook's team
+         * @description LAUN-318, docs/internal/decisions-T109-inbound-hooks.md. Public: no
+         *     bearer token, session or org membership, no rate limiter and no
+         *     `Idempotency-Key` handling. The order is that of the git webhooks:
+         *
+         *     1. The `X-Launchpad-Hook-Secret` header is compared (sha256, constant
+         *        time) with the hook's secret BEFORE the body is read. A malformed or
+         *        unknown id, a disabled hook, a missing or wrong secret: the same
+         *        `401 unauthenticated`.
+         *     2. The body is read, at most 256 KiB (`413 payload_too_large`).
+         *     3. The body is mapped by the hook's `kind`. The mapping reads the body
+         *        only; no outside service is called.
+         *
+         *     `generic` body: `{"title": "...", "description": "...", "priority": 0-4
+         *     or none|urgent|high|medium|low, "labels": ["name"]}`. `title` is
+         *     required (clipped to 500 characters; `400` when missing). A label name
+         *     that does not exist is skipped. Other keys are ignored.
+         *
+         *     `sentry` body: a Sentry issue alert (`data.event`), an issue webhook
+         *     (`data.issue`) or the legacy webhook (`message`, `culprit`, `level`,
+         *     `url`). The title is the event title, the description holds the level,
+         *     culprit, alert rule and link as text (the link is never fetched), and
+         *     the priority follows the level (fatal urgent, error high, warning
+         *     medium, info and debug low). An `action` other than `triggered` or
+         *     `created` (resolved, assigned, and so on) makes no issue: `200`
+         *     `ignored`.
+         *
+         *     The issue goes to the team's default state, with no creator and no
+         *     assignee. The state history shows source `system`. `issue.created`
+         *     carries `source: inbound_hook` and the hook id, with no actor.
+         */
+        post: operations["receiveInboundHook"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4535,6 +8754,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/platform/audit-log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The install-level audit log (platform admin)
+         * @description LAUN-321 (decisions-T89 #10). Platform admin only. Install-level rows (platform admins,
+         *     platform settings, move) and the backup changes of `backup_change_log` as `backup.<kind>`
+         *     (kind, destination id, actor, time; never the name). Same filters and page as the org log.
+         */
+        get: operations["listPlatformAuditLog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/platform/admins": {
         parameters: {
             query?: never;
@@ -4584,6 +8825,63 @@ export interface paths {
          *     one remains.
          */
         delete: operations["removePlatformAdmin"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/orgs/{org}/import/file": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import issues from an uploaded CSV or Jira export (admin scope, not agents)
+         * @description LAUN-320. The body is `multipart/form-data` with two parts, in this
+         *     order: `options` (JSON, at most 64 KiB) and `file` (at most 10 MiB, UTF-8
+         *     text, at most 5,000 rows and 200 columns; no archive is accepted).
+         *     `options.mode` is `dry_run` (the real run, rolled back: its counts equal
+         *     a real run's), `import` or `verify` (read only: every external id of the
+         *     file must map to an existing issue).
+         *
+         *     Formats: `preset` `csv` (default), `jira` (a Jira CSV export) or
+         *     `jira_json` (a Jira JSON export, the search answer or a bare issue
+         *     array). No Jira API call is made and no Jira key is accepted. Headers map
+         *     to fields by name; `columns` (`{"title": "Summary"}`) overrides. A cell
+         *     that starts with `=`, `+`, `-` or `@` is stored as typed text.
+         *
+         *     Issues go into ONE `team` with numbers from the team counter, in one
+         *     transaction, with no event and no notification. No login or user is made
+         *     and no mail is sent: an assignee is matched to an existing member by
+         *     email, then username (`userMap` maps file values to usernames), else the
+         *     issue stays unassigned and is counted. A status is matched by `stateMap`,
+         *     then by state name, then by a fixed word table, else the team default
+         *     state (counted). A label that does not exist is skipped unless
+         *     `createLabels` is true. With an external id column a re-run skips rows
+         *     already imported (it never overwrites unless `updateExisting` is true); without one every row creates.
+         *     A `source` name (default `csv` or `jira`) scopes the external ids.
+         *
+         *     An issue made from a row with an external id ends its description with
+         *     one line, `Imported from <source> <id>`. Issue dates are the import time
+         *     (a Done issue gets `completedAt` = the import time). `verify` in the answer
+         *     of `dry_run` and `import` is the read-back check inside the transaction (a
+         *     lost issue or mapping rolls the whole import back); `mode: verify` checks
+         *     the file's external ids and writes nothing. A lock held by another import
+         *     or change for over 10 seconds is `503 overloaded` with nothing written.
+         *     Without an id column a dropped response must be checked before a retry:
+         *     every retry creates the rows again.
+         *
+         *     The answer holds counts and fixed row-error texts only.
+         */
+        post: operations["importFile"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4920,11 +9218,175 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description LAUN-288 (decisions-T81). A node is exactly one of: a group (`and`, `or` or `not`) or a
+         *     rule (`field`, `op`, `value`). Caps: 16 KiB, depth 4, 50 nodes, 20 members per group,
+         *     50 values per rule. `nin`, `none` and `unset` are exact negations: an issue with no value
+         *     matches them. Operators by field: `assignee`, `createdBy`, `subscriber` (only `me`), `state`,
+         *     `stateType`, `team`, `product`, `project` (`none` allowed), `milestone` (ids or `none`),
+         *     `cycle` (number, `active`, id or `none`), `parent`, `priority` take `in` / `nin`; `estimate` takes
+         *     `in` / `nin` (also `none`) and `lt` `lte` `gt` `gte`; `label` takes `any` / `all` / `none`;
+         *     `createdAt`, `updatedAt`, `completedAt`, `dueDate`, `addedToCycleAt` (when the issue joined its
+         *     cycle; empty for a join before it was recorded) take `before` (`<`), `after` (`>=`),
+         *     `lastDays` (1 to 3660), `month` (`YYYY-MM`), `quarter` (`YYYY-Qn`), `set`, `unset`;
+         *     `blocked`, `blocking`, `duplicate`, `hasChangeRequest`, `hasLink` (a link attachment), `hasFile` (a file attachment), `hasCustomerRequest` take `is` with true or false;
+         *     `customer` (id or name) and `customerTier` take `in` / `nin` over the customers with a request on the issue (LAUN-287);
+         *     `customerRevenue` takes `lt` `lte` `gt` `gte` with one whole number: some such customer's revenue compares;
+         *     `query` takes `contains`.
+         */
+        IssueFilter: {
+            and?: components["schemas"]["IssueFilter"][];
+            or?: components["schemas"]["IssueFilter"][];
+            not?: components["schemas"]["IssueFilter"];
+            /** @enum {string} */
+            field?: "assignee" | "createdBy" | "subscriber" | "state" | "stateType" | "team" | "product" | "project" | "milestone" | "cycle" | "parent" | "priority" | "estimate" | "label" | "createdAt" | "updatedAt" | "completedAt" | "dueDate" | "addedToCycleAt" | "blocked" | "blocking" | "duplicate" | "hasChangeRequest" | "hasLink" | "hasFile" | "customer" | "customerTier" | "customerRevenue" | "hasCustomerRequest" | "query";
+            /** @enum {string} */
+            op?: "in" | "nin" | "any" | "all" | "none" | "lt" | "lte" | "gt" | "gte" | "before" | "after" | "lastDays" | "month" | "quarter" | "set" | "unset" | "is" | "contains";
+            /** @description A string, a number, a boolean or a list of strings or numbers, by field */
+            value?: unknown;
+        };
+        IssueSearchInput: {
+            filter?: components["schemas"]["IssueFilter"];
+            /** @enum {string} */
+            orderBy?: "updatedAt" | "createdAt" | "manual" | "archivedAt" | "customerRequests" | "customerRevenue";
+            includeArchived?: boolean;
+            archived?: boolean;
+            full?: boolean;
+            limit?: number;
+            cursor?: string;
+        };
         /** @enum {string} */
-        ErrorCode: "bad_request" | "validation_failed" | "unauthenticated" | "invalid_token" | "token_expired" | "token_revoked" | "insufficient_scope" | "forbidden" | "not_found" | "method_not_allowed" | "conflict" | "version_conflict" | "idempotency_key_reused" | "idempotency_in_progress" | "idempotency_outcome_unknown" | "payload_too_large" | "unsupported_media_type" | "internal_error" | "invalid_code" | "csrf_failed" | "rate_limited" | "login_unavailable" | "attachments_unavailable" | "invalid_setup_token" | "setup_complete" | "mail_send_failed" | "chat_send_failed" | "push_send_failed" | "signup_unavailable" | "invalid_invite" | "stale_placement" | "length_required" | "overloaded" | "integration_limit" | "encryption_unavailable" | "public_url_required" | "integration_exists" | "secret_in_use" | "secret_hash_only" | "repos_mapped" | "integration_changed" | "provider_unreachable" | "provider_unauthorized" | "provider_forbidden" | "provider_rate_limited" | "provider_error" | "job_active" | "import_in_progress" | "dry_run_required" | "linear_unauthorized" | "linear_unreachable" | "no_space" | "backup_unavailable" | "destination_busy" | "team_in_use" | "cycle_conflict" | "cycle_in_use" | "status_in_use" | "status_last_of_kind" | "export_in_progress" | "bad_passphrase" | "bundle_invalid" | "bundle_version_mismatch" | "move_blocked";
+        ErrorCode: "bad_request" | "validation_failed" | "unauthenticated" | "invalid_token" | "token_expired" | "token_revoked" | "insufficient_scope" | "forbidden" | "not_found" | "method_not_allowed" | "conflict" | "version_conflict" | "idempotency_key_reused" | "idempotency_in_progress" | "idempotency_outcome_unknown" | "payload_too_large" | "unsupported_media_type" | "internal_error" | "invalid_code" | "csrf_failed" | "rate_limited" | "login_unavailable" | "attachments_unavailable" | "invalid_setup_token" | "setup_complete" | "mail_send_failed" | "chat_send_failed" | "push_send_failed" | "signup_unavailable" | "invalid_invite" | "stale_placement" | "length_required" | "overloaded" | "integration_limit" | "encryption_unavailable" | "public_url_required" | "integration_exists" | "secret_in_use" | "secret_hash_only" | "repos_mapped" | "integration_changed" | "provider_unreachable" | "provider_unauthorized" | "provider_forbidden" | "provider_rate_limited" | "provider_error" | "job_active" | "import_in_progress" | "dry_run_required" | "linear_unauthorized" | "linear_unreachable" | "no_space" | "backup_unavailable" | "destination_busy" | "team_in_use" | "cycle_conflict" | "cycle_in_use" | "status_in_use" | "status_last_of_kind" | "state_in_use" | "state_last_of_type" | "export_in_progress" | "bad_passphrase" | "bundle_invalid" | "bundle_version_mismatch" | "move_blocked";
         Error: {
             error: string;
             code: components["schemas"]["ErrorCode"];
+        };
+        ImportFileOptions: {
+            /** @description Team key or id */
+            team: string;
+            /** @enum {string} */
+            mode: "dry_run" | "import" | "verify";
+            /**
+             * @default csv
+             * @enum {string}
+             */
+            preset: "csv" | "jira" | "jira_json";
+            /** @description Scopes the external ids; not `linear`. Default `csv` or `jira`. */
+            source?: string;
+            /** @description Field name (externalId, title, description, state, assignee, labels, priority, parent, dueDate, estimate, createdAt, updatedAt, comment) to header name */
+            columns?: {
+                [key: string]: string;
+            };
+            /** @description File status to state name of the team */
+            stateMap?: {
+                [key: string]: string;
+            };
+            /** @description File value to username of an org member */
+            userMap?: {
+                [key: string]: string;
+            };
+            /** @default false */
+            createLabels: boolean;
+            /**
+             * @description Opt in. A row whose external id maps to a live, unarchived issue of the SAME team
+             *     updates it (title, and only the fields the row fills in: description, state, priority,
+             *     estimate, due date, assignee; labels are added, never removed) instead of being skipped.
+             *     An empty cell never clears a value. Never changes team, number, parent, project, cycle
+             *     or creator. No event, nobody is notified.
+             * @default false
+             */
+            updateExisting: boolean;
+            /**
+             * @description How a numeric date such as 03/04/2024 is read (due date, created, updated, comment times).
+             *     `auto` reads only layouts with no ambiguous number (ISO, Jira's `12/Mar/24`); a numeric
+             *     day and month need `dmy` or `mdy`. A time with no zone is UTC.
+             * @default auto
+             * @enum {string}
+             */
+            dateFormat: "auto" | "dmy" | "mdy";
+            /** @description Jira custom field ids of a `jira_json` file (the ids differ per site). Not read when empty. */
+            jiraFields?: {
+                /** @description Story points field */
+                estimate?: string;
+                /** @description Epic link field (a key, or an object with a key); the parent when Parent is empty */
+                epic?: string;
+            };
+        };
+        ImportUnmatched: {
+            count: number;
+            /** @description Distinct values, at most 50 */
+            values: string[];
+        };
+        ImportFileStateUse: {
+            value: string;
+            state: string;
+            /** @enum {string} */
+            how: "map" | "name" | "type" | "default";
+            rows: number;
+        };
+        ImportFileRowError: {
+            line: number;
+            reason: string;
+        };
+        ImportFileVerify: {
+            expected: number;
+            found: number;
+            missing: number;
+            missingLines: number[];
+            ok: boolean;
+        };
+        ImportFileResult: {
+            /** @enum {string} */
+            mode: "dry_run" | "import" | "verify";
+            dryRun: boolean;
+            committed: boolean;
+            /** @description The file has an external id column */
+            idempotent: boolean;
+            team: string;
+            rows: number;
+            created: number;
+            /** @description Rows whose external id was already imported and that were not updated */
+            skipped: number;
+            /** @description updateExisting: existing issues the file changed */
+            updated: number;
+            /** @description updateExisting: existing issues the file left as they were */
+            unchanged: number;
+            /** @description updateExisting: rows whose issue is in another team or archived; never touched */
+            updateRefused: number;
+            errors: number;
+            assigned: number;
+            labelled: number;
+            parentsSet: number;
+            unmatchedAssignees: components["schemas"]["ImportUnmatched"];
+            unmatchedStates: components["schemas"]["ImportUnmatched"];
+            missingLabels: components["schemas"]["ImportUnmatched"];
+            labelsCreated: number;
+            /** @description Alternate ids (Jira issue id) left out because another row or an earlier import holds them */
+            altIdsSkipped: number;
+            parentsUnresolved: number;
+            parentsDropped: number;
+            priorityUnknown: number;
+            dueDateInvalid: number;
+            estimateInvalid: number;
+            titlesCut: number;
+            descriptionsCut: number;
+            /** @description Issues given the file's created time (create only) */
+            datesSet: number;
+            /** @description A created, updated or comment time that did not read or lies in the future; the import time is used */
+            datesInvalid: number;
+            commentsCreated: number;
+            /** @description Comment bodies cut to the comment limit */
+            commentsCut: number;
+            /** @description Comments over the per-row (50) or per-file (10000) cap */
+            commentsDropped: number;
+            unmatchedCommentAuthors: components["schemas"]["ImportUnmatched"];
+            states: components["schemas"]["ImportFileStateUse"][];
+            rowErrors: components["schemas"]["ImportFileRowError"][];
+            verify?: components["schemas"]["ImportFileVerify"];
+            format: string;
+            source: string;
+            columnsUsed: string[];
+            columnsIgnored: string[];
         };
         ImportStartSessionInput: {
             /** @description the name of a CLI export directory under IMPORT_WORK_DIR */
@@ -5311,6 +9773,23 @@ export interface components {
             /** Format: int64 */
             settings: number;
         };
+        MemberRoleInput: {
+            /** @enum {string} */
+            role: "admin" | "member";
+        };
+        MemberRoleResult: {
+            /** Format: uuid */
+            userId: string;
+            username: string;
+            /** @enum {string} */
+            role: "admin" | "member";
+            /**
+             * @description after the call; all for an admin
+             * @enum {string}
+             */
+            teamAccess: "all" | "selected";
+            changed: boolean;
+        };
         TeamAccessResult: {
             /** Format: uuid */
             userId: string;
@@ -5354,6 +9833,8 @@ export interface components {
             defaultTeam: string | null;
             /** @description the logo on the API (`GET .../avatar?v=<version>`), or null when none is set (LAUN-22) */
             avatarUrl: string | null;
+            /** @description the web shows the Initiatives sidebar entry (LAUN-271, decisions-T99 #26); a display setting, the API is always on */
+            initiativesEnabled: boolean;
         };
         UpdateOrgInput: {
             name?: string;
@@ -5361,6 +9842,8 @@ export interface components {
             timeZone?: string;
             /** @description a team key or id of this org; null clears it */
             defaultTeam?: string | null;
+            /** @description show the Initiatives sidebar entry in the web app (LAUN-271); emits org.updated */
+            initiativesEnabled?: boolean;
         };
         /** @enum {string} */
         OnboardingStepId: "organisation" | "mail" | "signups" | "team" | "agent" | "import" | "githost" | "invite" | "products";
@@ -5401,8 +9884,8 @@ export interface components {
             id: string;
             name: string;
             /** @enum {string} */
-            kind: "slack" | "discord" | "fluxer" | "custom";
-            /** @description the host name of the webhook (hooks.slack.com, discord.com or the fluxer or custom host); never the rest of the URL */
+            kind: "slack" | "discord" | "fluxer" | "teams" | "custom";
+            /** @description the host name of the webhook (hooks.slack.com, discord.com, a Teams host or the fluxer or custom host); never the rest of the URL */
             host: string;
             /**
              * Format: uuid
@@ -5423,7 +9906,7 @@ export interface components {
             updatedAt: string;
             /**
              * Format: int64
-             * @description posts the hourly cap (60 per service) dropped in the last 24 hours; a count only
+             * @description posts the service hourly cap dropped in the last 24 hours; a count only
              */
             rateCappedCount: number;
             /**
@@ -5431,6 +9914,8 @@ export interface components {
              * @description the latest drop in that window
              */
             lastRateCappedAt: string | null;
+            /** @description the most posts the service sends in a rolling hour; over it a post is skipped silently (rate_cap); null is no cap */
+            hourlyCap: number | null;
         };
         ChatServiceList: {
             /** @description this server can store a webhook (SETTINGS_ENCRYPTION_KEY is set) */
@@ -5444,7 +9929,7 @@ export interface components {
         ChatServiceCreate: {
             name: string;
             /** @enum {string} */
-            kind: "slack" | "discord" | "fluxer" | "custom";
+            kind: "slack" | "discord" | "fluxer" | "teams" | "custom";
             /**
              * Format: uuid
              * @description a team of this org (400 validation_failed otherwise)
@@ -5455,6 +9940,8 @@ export interface components {
             events?: ("assigned" | "mention" | "comment" | "state_change" | "new_issue" | "project_update_due")[];
             /** @description absent or null: on */
             enabled?: boolean | null;
+            /** @description absent: 60 per hour; null: no cap; 1 to 10000 (else 400 validation_failed) */
+            hourlyCap?: number | null;
         };
         ChatServicePatch: {
             name?: string | null;
@@ -5467,16 +9954,204 @@ export interface components {
             webhookUrl?: string | null;
             events?: ("assigned" | "mention" | "comment" | "state_change" | "new_issue" | "project_update_due")[] | null;
             enabled?: boolean | null;
+            /** @description absent keeps it; null clears it (no cap); 1 to 10000 sets it (else 400 validation_failed) */
+            hourlyCap?: number | null;
         };
         ChatTestResult: {
             ok: boolean;
+        };
+        Webhook: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /**
+             * Format: uuid
+             * @description the one team whose events the webhook receives
+             */
+            teamId: string;
+            /** @description the host name of the URL; never the rest of it */
+            host: string;
+            resources: ("issue" | "comment" | "relation" | "attachment" | "reaction" | "project" | "project_update" | "milestone" | "document" | "cycle")[];
+            /** @description narrows resources to these event types; empty is every event of the resources */
+            eventTypes: ("issue.created" | "issue.updated" | "issue.deleted" | "issue.moved" | "comment.created" | "comment.updated" | "comment.deleted" | "relation.created" | "relation.deleted" | "attachment.created" | "attachment.deleted" | "reaction.added" | "reaction.removed" | "project.created" | "project.updated" | "project.deleted" | "project.update_due" | "project.member_added" | "project.member_removed" | "project_update.created" | "project_update.updated" | "project_update.deleted" | "milestone.created" | "milestone.updated" | "milestone.deleted" | "milestone.converted" | "document.created" | "document.updated" | "cycle.created" | "cycle.updated" | "cycle.completed" | "cycle.deleted")[];
+            /** @description off: nothing is delivered. A manual off (or a new URL or team) drops the waiting deliveries; an automatic off after 10 dead deliveries (see autoDisabledAt) keeps them, and the sender skips them as disabled, so they can be sent again after the webhook is switched on */
+            enabled: boolean;
+            /**
+             * Format: date-time
+             * @description set when the server switched the webhook off after 10 dead deliveries in a row; cleared when the enabled switch is set again
+             */
+            autoDisabledAt: string | null;
+            /** Format: date-time */
+            lastOkAt: string | null;
+            /**
+             * Format: int32
+             * @description the HTTP status of the last delivery; null when none was received
+             */
+            lastStatus: number | null;
+            /** @enum {string|null} */
+            lastError: "chat_rejected" | "chat_gone" | "chat_rate_limited" | "chat_unavailable" | "chat_unreachable" | "chat_blocked" | "chat_redirect" | "chat_unreadable" | null;
+            secretUnreadable: boolean;
+            /**
+             * Format: date-time
+             * @description set while a rotation overlap lasts: deliveries are also signed with the previous secret until then
+             */
+            previousSecretUntil: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            /**
+             * Format: int64
+             * @description deliveries the hourly cap (1000) dropped in the last 24 hours; a count only
+             */
+            rateCappedCount: number;
+        };
+        WebhookCreated: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** Format: uuid */
+            teamId: string;
+            host: string;
+            resources: ("issue" | "comment" | "relation" | "attachment" | "reaction" | "project" | "project_update" | "milestone" | "document" | "cycle")[];
+            /** @description narrows resources to these event types; empty is every event of the resources */
+            eventTypes: ("issue.created" | "issue.updated" | "issue.deleted" | "issue.moved" | "comment.created" | "comment.updated" | "comment.deleted" | "relation.created" | "relation.deleted" | "attachment.created" | "attachment.deleted" | "reaction.added" | "reaction.removed" | "project.created" | "project.updated" | "project.deleted" | "project.update_due" | "project.member_added" | "project.member_removed" | "project_update.created" | "project_update.updated" | "project_update.deleted" | "milestone.created" | "milestone.updated" | "milestone.deleted" | "milestone.converted" | "document.created" | "document.updated" | "cycle.created" | "cycle.updated" | "cycle.completed" | "cycle.deleted")[];
+            enabled: boolean;
+            /**
+             * Format: date-time
+             * @description set when the server switched the webhook off after 10 dead deliveries in a row; cleared when the enabled switch is set again
+             */
+            autoDisabledAt: string | null;
+            /** Format: date-time */
+            lastOkAt: string | null;
+            /** Format: int32 */
+            lastStatus: number | null;
+            /** @enum {string|null} */
+            lastError: "chat_rejected" | "chat_gone" | "chat_rate_limited" | "chat_unavailable" | "chat_unreachable" | "chat_blocked" | "chat_redirect" | "chat_unreadable" | null;
+            secretUnreadable: boolean;
+            /** Format: date-time */
+            previousSecretUntil: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            /** Format: int64 */
+            rateCappedCount: number;
+            /** @description the signing secret (`whsec_` and 43 base64url characters), shown ONCE; never returned again */
+            secret: string;
+        };
+        WebhookList: {
+            /** @description this server can store a webhook (SETTINGS_ENCRYPTION_KEY is set) */
+            available: boolean;
+            /** @description the most webhooks one org may have */
+            limit: number;
+            items: components["schemas"]["Webhook"][];
+        };
+        WebhookCreate: {
+            name: string;
+            /**
+             * Format: uuid
+             * @description a team of this org (400 validation_failed otherwise)
+             */
+            teamId: string;
+            /** @description a public https URL; never returned */
+            url: string;
+            /** @description absent or null: all resource types; an empty list delivers nothing */
+            resources?: ("issue" | "comment" | "relation" | "attachment" | "reaction" | "project" | "project_update" | "milestone" | "document" | "cycle")[] | null;
+            /** @description absent, null or empty: every event of the resources; else only these (each of a ticked resource, 400 otherwise) */
+            eventTypes?: ("issue.created" | "issue.updated" | "issue.deleted" | "issue.moved" | "comment.created" | "comment.updated" | "comment.deleted" | "relation.created" | "relation.deleted" | "attachment.created" | "attachment.deleted" | "reaction.added" | "reaction.removed" | "project.created" | "project.updated" | "project.deleted" | "project.update_due" | "project.member_added" | "project.member_removed" | "project_update.created" | "project_update.updated" | "project_update.deleted" | "milestone.created" | "milestone.updated" | "milestone.deleted" | "milestone.converted" | "document.created" | "document.updated" | "cycle.created" | "cycle.updated" | "cycle.completed" | "cycle.deleted")[] | null;
+            /** @description absent or null: on */
+            enabled?: boolean | null;
+        };
+        WebhookPatch: {
+            name?: string | null;
+            /**
+             * Format: uuid
+             * @description moves the webhook to another team of this org (400 validation_failed otherwise); absent or null keeps it
+             */
+            teamId?: string | null;
+            /** @description replaces the stored URL; absent or null keeps it; never returned */
+            url?: string | null;
+            resources?: ("issue" | "comment" | "relation" | "attachment" | "reaction" | "project" | "project_update" | "milestone" | "document" | "cycle")[] | null;
+            /** @description the whole list when present; an empty list removes the narrowing; absent keeps it. Sending resources that drop the resource of a kept event type is 400 */
+            eventTypes?: ("issue.created" | "issue.updated" | "issue.deleted" | "issue.moved" | "comment.created" | "comment.updated" | "comment.deleted" | "relation.created" | "relation.deleted" | "attachment.created" | "attachment.deleted" | "reaction.added" | "reaction.removed" | "project.created" | "project.updated" | "project.deleted" | "project.update_due" | "project.member_added" | "project.member_removed" | "project_update.created" | "project_update.updated" | "project_update.deleted" | "milestone.created" | "milestone.updated" | "milestone.deleted" | "milestone.converted" | "document.created" | "document.updated" | "cycle.created" | "cycle.updated" | "cycle.completed" | "cycle.deleted")[] | null;
+            /** @description any value clears the auto-disable mark and the dead count */
+            enabled?: boolean | null;
+        };
+        WebhookDelivery: {
+            /**
+             * Format: uuid
+             * @description the delivery id, also the Launchpad-Delivery header
+             */
+            id: string;
+            /** Format: int64 */
+            eventSeq: number;
+            eventType: string;
+            /** @enum {string} */
+            state: "pending" | "sending" | "sent" | "skipped" | "dead";
+            /** @enum {string|null} */
+            skipReason: "disabled" | "not_selected" | "unreadable" | "rate_cap" | "expired" | "gone" | null;
+            /** Format: int32 */
+            attempts: number;
+            /** Format: date-time */
+            nextAttemptAt: string;
+            /** Format: int32 */
+            lastStatus: number | null;
+            /** @enum {string|null} */
+            lastError: "chat_rejected" | "chat_gone" | "chat_rate_limited" | "chat_unavailable" | "chat_unreachable" | "chat_blocked" | "chat_redirect" | "chat_unreadable" | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            sentAt: string | null;
+            /**
+             * Format: date-time
+             * @description when an admin queued this delivery again
+             */
+            redeliveredAt: string | null;
+        };
+        WebhookDeliveryList: {
+            /** @description pass as `cursor` for the next (older) page; null on the last page */
+            nextCursor: string | null;
+            items: components["schemas"]["WebhookDelivery"][];
+        };
+        Favorite: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "project" | "team";
+            /**
+             * Format: uuid
+             * @description the project id or the team id
+             */
+            targetId: string;
+            name: string;
+            /** @description the team key; null for a project */
+            key: string | null;
+            /** @description the project emoji; null for a team or a project without one */
+            emoji: string | null;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        FavoriteList: {
+            /** @description the most favorites one member may have in this org */
+            limit: number;
+            items: components["schemas"]["Favorite"][];
+        };
+        FavoriteInput: {
+            /** @enum {string} */
+            kind: "project" | "team";
+            /** Format: uuid */
+            targetId: string;
+        };
+        FavoriteOrderInput: {
+            ids: string[];
         };
         PersonalWebhook: {
             /** Format: uuid */
             id: string;
             name: string;
             /** @enum {string} */
-            kind: "slack" | "discord" | "fluxer" | "custom";
+            kind: "slack" | "discord" | "fluxer" | "teams" | "custom";
             /** @description the host name of the webhook; never the rest of the URL */
             host: string;
             events: ("assigned" | "my_issues")[];
@@ -5504,7 +10179,7 @@ export interface components {
         PersonalWebhookCreate: {
             name: string;
             /** @enum {string} */
-            kind: "slack" | "discord" | "fluxer" | "custom";
+            kind: "slack" | "discord" | "fluxer" | "teams" | "custom";
             /** @description the webhook URL for the kind (at most 256 bytes for slack and discord); never returned */
             webhookUrl: string;
             /** @description absent or null: both choices; an empty list is allowed and posts nothing */
@@ -5581,6 +10256,13 @@ export interface components {
             /** Format: date-time */
             lastSeenAt: string;
         };
+        CalendarFeed: {
+            enabled: boolean;
+            /** Format: date-time */
+            createdAt: string | null;
+            /** @description The secret feed URL. Only the PUT answer holds it, once. */
+            url?: string;
+        };
         PushDevices: {
             relayConfigured: boolean;
             maxDevices: number;
@@ -5632,8 +10314,45 @@ export interface components {
             cycleTimezone: string;
             /** @description open issues move to the next cycle when a cycle ends */
             cycleRollover: boolean;
+            /**
+             * @description LAUN-307, decisions-T83: the unit of the cycle graph and success score; points fall back to issues while the cycle has no estimates
+             * @enum {string}
+             */
+            cycleMeasure: "issues" | "points";
+            /** @description LAUN-363, decisions-T132: the points an unestimated issue counts in the cycle snapshots; null is off (0 points) */
+            defaultEstimate: number | null;
+            /** @description LAUN-363, decisions-T132: hours after a cycle closes in which a rolled-over issue that completes counts in the old cycle; 0 is off */
+            cycleLateHours: number;
+            /** @description LAUN-363, decisions-T132: weekday numbers (0 Sunday to 6 Saturday) the cycle graph target line skips; default [0, 6] */
+            cycleWeekendDays: number[];
+            /** @description LAUN-259, decisions-T74: when every sub-issue of the team is completed or canceled (one at least completed), the parent moves to the team's first completed state */
+            autoCloseParent: boolean;
+            /** @description LAUN-259, decisions-T74: when an issue moves to a completed or canceled state, its open sub-issues of the same team move to the team's first state of that kind */
+            autoCloseChildren: boolean;
+            /** @description whole days between the end of a cycle and the start of the next one; applies to cycles made after the change (LAUN-268, T70) */
+            cycleCooldownDays: number;
+            /** @description how many cycles that start after now the job keeps made; lowering it deletes nothing */
+            cycleUpcomingCount: number;
+            /** @description an issue that enters a started or completed state with no cycle joins the current cycle */
+            cycleAutoAdd: boolean;
+            /**
+             * @description LAUN-257, decisions-T80: close Backlog and Todo-type issues with no activity for this many days; null is off (the default)
+             * @enum {integer|null}
+             */
+            autoCloseDays: 30 | 60 | 90 | 180 | null;
+            /**
+             * @description LAUN-257, decisions-T80: archive completed and canceled issues this many months after they closed; null is off (the default)
+             * @enum {integer|null}
+             */
+            autoArchiveMonths: 1 | 3 | 6 | 12 | null;
+            /** @description LAUN-283, decisions-T106: the team uses Triage (default true). Off: the web hides the Triage state in its pickers and nothing new enters it; the rows stay. Set by PUT /teams/{team}/triage */
+            triageEnabled: boolean;
+            /** @description LAUN-283: an issue may not leave Triage with priority 0 (default false). Set by PUT /teams/{team}/triage */
+            triageRequirePriority: boolean;
             /** @description the team's NON-archived products; an empty array when none (LAUN-62) */
             productIds: string[];
+            /** @description LAUN-256: old identifiers of issues that moved out of this team; deleting the team ends them */
+            oldIdentifierCount: number;
             /** Format: date-time */
             createdAt: string;
             /** Format: date-time */
@@ -5650,6 +10369,43 @@ export interface components {
             /** @description an IANA zone; `Local` is refused */
             cycleTimezone?: string;
             cycleRollover?: boolean;
+            /**
+             * @description LAUN-307, decisions-T83. Another value is `400 validation_failed`; null is refused. A change is `team.updated` with `"cycleMeasure"` in `changes`.
+             * @enum {string}
+             */
+            cycleMeasure?: "issues" | "points";
+            /** @description LAUN-363, decisions-T132. null turns it off; another value is `400 validation_failed`. A change is `team.updated` with `"defaultEstimate"` in `changes` (the name, never the value). */
+            defaultEstimate?: number | null;
+            /** @description LAUN-363, decisions-T132. 0 is off; more than 168 is `400 validation_failed`; null is refused. A change is `team.updated` with `"cycleLateHours"` in `changes`. */
+            cycleLateHours?: number;
+            /** @description LAUN-363, decisions-T132. Weekday numbers, 0 Sunday to 6 Saturday; at least one working day must stay; duplicates are merged; null is refused. A change is `team.updated` with `"cycleWeekendDays"` in `changes`. */
+            cycleWeekendDays?: number[];
+            /** @description LAUN-259, decisions-T74. Not nullable. A change is `team.updated` with `autoCloseParent` in `changes`. */
+            autoCloseParent?: boolean;
+            /** @description LAUN-259, decisions-T74. Not nullable. A change is `team.updated` with `autoCloseChildren` in `changes`. */
+            autoCloseChildren?: boolean;
+            cycleCooldownDays?: number;
+            cycleUpcomingCount?: number;
+            cycleAutoAdd?: boolean;
+            /**
+             * @description LAUN-257, decisions-T80. null turns the automation off; another value outside the set is `400 validation_failed`. A change is `team.updated` with `"autoCloseDays"` in `changes` (the field name, never the value).
+             * @enum {integer|null}
+             */
+            autoCloseDays?: 30 | 60 | 90 | 180 | null;
+            /**
+             * @description LAUN-257, decisions-T80. As autoCloseDays, for the archive automation.
+             * @enum {integer|null}
+             */
+            autoArchiveMonths?: 1 | 3 | 6 | 12 | null;
+            /**
+             * Format: uuid
+             * @description LAUN-343, decisions-T51. The state a new issue of the team starts in
+             *     when the create call names none. An active state of this team;
+             *     another team's, another org's, an archived or an unknown state is
+             *     `400 validation_failed`. Not nullable. A change is `team.updated`
+             *     with `"defaultStateId"` in `changes`.
+             */
+            defaultStateId?: string;
         };
         TeamInput: {
             key: string;
@@ -5750,6 +10506,27 @@ export interface components {
             position: number;
             /** Format: uuid */
             teamId: string;
+            /**
+             * Format: date-time
+             * @description set only on an archived state
+             */
+            archivedAt?: string;
+        };
+        CreateWorkflowStateInput: {
+            name: string;
+            type: components["schemas"]["StateType"];
+            /** @description default #95a2b3 */
+            color?: string;
+            description?: string;
+        };
+        UpdateWorkflowStateInput: {
+            name?: string;
+            color?: string;
+            description?: string;
+            archived?: boolean;
+        };
+        ReorderWorkflowStatesInput: {
+            ids: string[];
         };
         /**
          * @description opened: a request opened (not a draft); ready: a draft marked ready;
@@ -5795,6 +10572,430 @@ export interface components {
             /** @description the whole set of custom rules, each event at most once; empty: every event uses the built-in move */
             rules: components["schemas"]["GitWorkflowRuleInput"][];
         };
+        ReleaseStage: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /**
+             * Format: uuid
+             * @description the state a release's issues move to when it enters the stage; null: no move
+             */
+            targetStateId: string | null;
+            /** @enum {string|null} */
+            problem: "state_archived" | null;
+        };
+        ReleasePipeline: {
+            /** Format: uuid */
+            teamId: string;
+            stages: components["schemas"]["ReleaseStage"][];
+        };
+        ReleaseStageInput: {
+            /**
+             * Format: uuid
+             * @description a stage of this team to keep; absent or null: a new stage
+             */
+            id?: string | null;
+            name: string;
+            /**
+             * Format: uuid
+             * @description a state of this team that is not archived; absent or null: no move
+             */
+            targetStateId?: string | null;
+        };
+        ReleasePipelineInput: {
+            /** @description the whole ordered list; empty removes the pipeline */
+            stages: components["schemas"]["ReleaseStageInput"][];
+        };
+        Release: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            teamId: string;
+            /** Format: uuid */
+            stageId: string;
+            name: string;
+            /** @description unique in the team; no spaces; at most 64 characters */
+            version: string;
+            /** Format: uuid */
+            createdBy: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            /** Format: int64 */
+            issueCount: number;
+        };
+        ReleaseList: {
+            items: components["schemas"]["Release"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        ReleaseIssue: {
+            /** Format: uuid */
+            id: string;
+            identifier: string;
+            title: string;
+            /** Format: uuid */
+            stateId: string;
+            stateName: string;
+            stateType: string;
+            archived: boolean;
+        };
+        ReleaseDetail: components["schemas"]["Release"] & {
+            issues: components["schemas"]["ReleaseIssue"][];
+            /** @description markdown made from the linked issues on each read; not stored */
+            notes: string;
+        };
+        CreateReleaseInput: {
+            name: string;
+            version: string;
+            /**
+             * Format: uuid
+             * @description a stage of this team; default the first
+             */
+            stageId?: string | null;
+        };
+        UpdateReleaseInput: {
+            name?: string;
+            version?: string;
+            /** Format: uuid */
+            stageId?: string;
+        };
+        ReleaseIssuesInput: {
+            /** @description identifiers of this team, like ORB-12 */
+            issues: string[];
+        };
+        SyncReleaseInput: {
+            version: string;
+            name?: string;
+            /** Format: uuid */
+            stageId?: string | null;
+            /** @description commit messages; each identifier of this team (upper case) links */
+            commits?: string[];
+            /** @description identifiers of this team */
+            issues?: string[];
+        };
+        SyncReleaseResult: {
+            release: components["schemas"]["Release"];
+            created: boolean;
+            /** @description issues linked by this call */
+            linked: number;
+            alreadyLinked: number;
+            /** @description identifiers that name no issue of the team */
+            unmatched: number;
+        };
+        InboundHook: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            teamId: string;
+            name: string;
+            /** @enum {string} */
+            kind: "generic" | "sentry";
+            enabled: boolean;
+            /** Format: uuid */
+            createdBy: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        InboundHookSecret: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            teamId: string;
+            name: string;
+            /** @enum {string} */
+            kind: "generic" | "sentry";
+            enabled: boolean;
+            /** Format: uuid */
+            createdBy: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            /** @description shown once; only its sha256 is stored */
+            secret: string;
+        };
+        InboundHookList: {
+            items: components["schemas"]["InboundHook"][];
+        };
+        InboundHookInput: {
+            name: string;
+            /**
+             * @default generic
+             * @enum {string}
+             */
+            kind: "generic" | "sentry";
+        };
+        InboundHookPatch: {
+            name?: string;
+            /** @enum {string} */
+            kind?: "generic" | "sentry";
+            enabled?: boolean;
+            rotateSecret?: boolean;
+        };
+        InboundResult: {
+            /** @enum {string} */
+            status: "created" | "ignored";
+            /** Format: uuid */
+            issueId?: string;
+            identifier?: string;
+        };
+        TriageMatch: {
+            /** @description the issue carries at least one of these labels; empty or absent: no condition */
+            labelIds?: string[];
+            /** @description the issue has one of these priorities; empty or absent: no condition */
+            priorities?: number[];
+            /** @description the issue has no assignee */
+            unassigned?: boolean;
+            /**
+             * Format: uuid
+             * @description the issue is in this project
+             */
+            projectId?: string | null;
+        };
+        TriageSet: {
+            /**
+             * Format: uuid
+             * @description a person or an agent who sees the team
+             */
+            assigneeId?: string | null;
+            /** Format: uuid */
+            projectId?: string | null;
+            priority?: number | null;
+            addLabelIds?: string[];
+        };
+        TriageRule: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            enabled: boolean;
+            match: {
+                labelIds: string[];
+                priorities: number[];
+                unassigned: boolean;
+                /** Format: uuid */
+                projectId: string | null;
+            };
+            set: {
+                /** Format: uuid */
+                assigneeId: string | null;
+                /** Format: uuid */
+                projectId: string | null;
+                priority: number | null;
+                addLabelIds: string[];
+            };
+            /** @enum {string|null} */
+            problem: "no_action" | "assignee_no_access" | "project_no_access" | "label_archived" | null;
+        };
+        TriageRules: {
+            /** Format: uuid */
+            teamId: string;
+            /**
+             * @description first: the first matching rule runs; all: every matching rule runs in order and the first to set a field keeps it (LAUN-390)
+             * @enum {string}
+             */
+            mode: "first" | "all";
+            rules: components["schemas"]["TriageRule"][];
+        };
+        TriageRuleInput: {
+            name: string;
+            /** @description default true */
+            enabled?: boolean;
+            match?: components["schemas"]["TriageMatch"];
+            set: components["schemas"]["TriageSet"];
+        };
+        TriageRulesInput: {
+            /** @description the whole ordered list; in mode first the first enabled rule that matches wins */
+            rules: components["schemas"]["TriageRuleInput"][];
+            /**
+             * @description absent keeps the team's mode; a change alone is team.updated with changes [triageRules]
+             * @enum {string}
+             */
+            mode?: "first" | "all";
+        };
+        TriagePreviewInput: {
+            /** @description identifier (ORB-12) or id of an issue of the team */
+            issue: string;
+        };
+        TriageSkip: {
+            /** @enum {string} */
+            field: "assignee" | "project" | "priority" | "labels";
+            /** @enum {string} */
+            reason: "assignee_no_access" | "project_no_access" | "label_archived" | "milestone_set" | "set_by_caller" | "already_set" | "earlier_rule";
+        };
+        TriagePreviewRule: {
+            /** Format: uuid */
+            ruleId: string;
+            ruleName: string;
+            changes: ("assignee" | "priority" | "projectId" | "labels")[];
+            skipped: components["schemas"]["TriageSkip"][];
+        };
+        TriagePreview: {
+            matched: boolean;
+            /** @description every rule that would run, in order (one in mode first); ruleId, ruleName, changes and skipped below are the first rule's name and the merged totals */
+            rules: components["schemas"]["TriagePreviewRule"][];
+            /** Format: uuid */
+            ruleId: string | null;
+            ruleName: string | null;
+            /** @description the fields the rule would change on this issue */
+            changes: ("assignee" | "priority" | "projectId" | "labels")[];
+            skipped: components["schemas"]["TriageSkip"][];
+        };
+        TriageSettings: {
+            /** Format: uuid */
+            teamId: string;
+            enabled: boolean;
+            requirePriority: boolean;
+            /** @enum {string} */
+            mode: "none" | "notify" | "assign";
+            /** @enum {string} */
+            rotation: "none" | "day" | "week";
+            /** @description the people (or agents) on duty, in rotation order; a person who is no longer active or no longer sees the team stays, with eligible false */
+            duty: components["schemas"]["TriageDutyEntry"][];
+            /** @description who is on duty now, at the server clock; members of duty who are active and see the team */
+            onDuty: string[];
+        };
+        TriageDutyEntry: {
+            /** Format: uuid */
+            userId: string;
+            /** @description active and sees the team now; the rotation skips an entry that is false */
+            eligible: boolean;
+        };
+        TriageSettingsInput: {
+            enabled?: boolean;
+            requirePriority?: boolean;
+            /** @enum {string} */
+            mode?: "none" | "notify" | "assign";
+            /** @enum {string} */
+            rotation?: "none" | "day" | "week";
+            /** @description replaces the whole list; no repeats */
+            duty?: string[];
+        };
+        RecurringIssue: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            teamId: string;
+            /**
+             * Format: uuid
+             * @description the member the new issues carry as creator; null once deleted (the job pauses the schedule)
+             */
+            creatorId: string | null;
+            title: string;
+            description: string;
+            priority: number;
+            estimate: number | null;
+            /** Format: uuid */
+            assigneeId: string | null;
+            /** @description days after the day an issue is made; null: no due date */
+            dueInDays: number | null;
+            /** @enum {string} */
+            frequency: "daily" | "weekly" | "monthly";
+            interval: number;
+            /**
+             * Format: date
+             * @description a date in the team's time zone, 2000-01-01 to 2100-12-31; later due days are counted from it
+             */
+            startDate: string;
+            paused: boolean;
+            /**
+             * @description null when not paused. manual: a person paused it. creator: the creator is gone, left the org, was deactivated or became an agent. access: the creator lost the team. errors: five runs failed in a row. The job pauses with a `team.updated` event.
+             * @enum {string|null}
+             */
+            pausedReason: "manual" | "creator" | "access" | "errors" | null;
+            /** @description failed runs in a row; the job retries after 10 minutes, then four times longer each time, and pauses at 5 */
+            failCount: number;
+            /**
+             * @description a fixed word, never an error text
+             * @enum {string|null}
+             */
+            lastError: "failed" | null;
+            /** @description the team's time zone (its cycle time zone); the due time is runTime in it */
+            timeZone: string;
+            /** @description HH:MM in the team's time zone (default 00:01) */
+            runTime: string;
+            /** @description weekly only: ISO weekdays (1 Monday to 7 Sunday); empty: the weekday of startDate */
+            weekdays: number[];
+            /** @description the labels each new issue gets (an archived label is skipped at run time) */
+            labelIds: string[];
+            /** @description true: no new issue while the last one made is neither completed nor canceled; that due time is skipped */
+            waitForDone: boolean;
+            /**
+             * Format: uuid
+             * @description the last issue made; null before the first, or after it was deleted
+             */
+            lastIssueId: string | null;
+            /** @description the identifier of that issue, for example ORB-12 */
+            lastIssueIdentifier: string | null;
+            /**
+             * Format: date-time
+             * @description the next due time (runTime in the team's time zone)
+             */
+            nextRunAt: string;
+            /** Format: date-time */
+            lastRunAt: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        RecurringIssueList: {
+            items: components["schemas"]["RecurringIssue"][];
+        };
+        CreateRecurringIssueInput: {
+            /** @description an issue of this team (identifier or id) that fills the fields left out */
+            issue?: string;
+            /** @description required unless issue is given */
+            title?: string;
+            description?: string;
+            priority?: number;
+            estimate?: number;
+            /** @description username or me */
+            assignee?: string;
+            dueInDays?: number;
+            /** @enum {string} */
+            frequency: "daily" | "weekly" | "monthly";
+            /** @description default 1; at most 365 daily, 52 weekly, 12 monthly */
+            interval?: number;
+            /**
+             * Format: date
+             * @description 2000-01-01 to 2100-12-31, else 400
+             */
+            startDate?: string;
+            paused?: boolean;
+            /** @description label names or ids for every new issue; with issue and no labels, the source issue's labels are copied */
+            labels?: string[];
+            /** @description HH:MM (24 hours) in the team's time zone; default 00:01 */
+            runTime?: string;
+            /** @description weekly only (else 400): ISO weekdays; default the weekday of startDate */
+            weekdays?: number[];
+            waitForDone?: boolean;
+        };
+        UpdateRecurringIssueInput: {
+            title?: string;
+            description?: string;
+            priority?: number;
+            estimate?: number | null;
+            assignee?: string | null;
+            dueInDays?: number | null;
+            /** @enum {string} */
+            frequency?: "daily" | "weekly" | "monthly";
+            interval?: number;
+            /**
+             * Format: date
+             * @description 2000-01-01 to 2100-12-31, else 400
+             */
+            startDate?: string;
+            paused?: boolean;
+            /** @description replaces the label set; null or [] clears it */
+            labels?: string[] | null;
+            runTime?: string;
+            /** @description weekly only; [] goes back to the weekday of startDate */
+            weekdays?: number[];
+            waitForDone?: boolean;
+        };
         WorkflowStateList: {
             items: components["schemas"]["WorkflowState"][];
             nextCursor: components["schemas"]["NextCursor"];
@@ -5834,6 +11035,13 @@ export interface components {
             /** @description A team key or id: makes a team label. Omit for an org-wide label. An unknown team is 400. A team label goes only on issues of its team. */
             team?: string;
         };
+        /** @description absent = unchanged; null is 400. The team of a label never changes. */
+        UpdateLabelInput: {
+            /** @description same rules as LabelInput.name; a duplicate in the label's scope is 409 */
+            name?: string;
+            color?: string;
+            description?: string;
+        };
         LabelList: {
             items: components["schemas"]["Label"][];
             nextCursor: components["schemas"]["NextCursor"];
@@ -5866,6 +11074,8 @@ export interface components {
             team: components["schemas"]["TeamRef"];
             state: components["schemas"]["StateRef"];
             assignee: components["schemas"]["UserRef"] | null;
+            /** @description an agent user that works on the issue while the assignee stays a person (LAUN-265) */
+            delegate: components["schemas"]["UserRef"] | null;
             creator: components["schemas"]["UserRef"] | null;
             labels: components["schemas"]["LabelRef"][];
             parent: components["schemas"]["IssueRef"] | null;
@@ -5879,6 +11089,12 @@ export interface components {
             dueDate: string | null;
             /** @description manual order rank inside the issue's column (team + state); smaller is higher. Do the maths on the server: send placeAfter / placeBefore. A rank can change without `version` or `updatedAt` changing (a rebalance of the column) */
             sortOrder: number;
+            /** @description the comment this issue was made from (POST /comments/{comment}/issues, LAUN-261); null when it was not, the comment is gone, or its issue is in a team the caller cannot see */
+            sourceComment: {
+                /** Format: uuid */
+                id: string;
+                issue: components["schemas"]["IssueRef"];
+            } | null;
             /** @description only on a PATCH response, and only when true: the placement renumbered the destination column, so refetch it */
             rebalanced?: boolean;
             /**
@@ -5910,6 +11126,8 @@ export interface components {
             attachments?: components["schemas"]["Attachment"][];
             /** @description only with include=changeRequests, and only when the issue has a linked merge or pull request */
             changeRequests?: components["schemas"]["ChangeRequest"][];
+            /** @description the emoji reactions (LAUN-260); on a single read, absent from a list */
+            reactions?: components["schemas"]["ReactionGroups"];
         };
         /**
          * @description A merge or pull request linked to an issue (LAUN-83). `title`,
@@ -5933,6 +11151,7 @@ export interface components {
              * @description the MR iid or the PR number
              */
             number: number;
+            /** @description the web URL on the connection's host; empty when the host sent a URL on another host (LAUN-243): show the title as plain text */
             url: string;
             title: string;
             /** @description the host login; empty when unknown */
@@ -5956,6 +11175,67 @@ export interface components {
             /** Format: date-time */
             updatedAt: string;
         };
+        /**
+         * @description The files of a linked change request (LAUN-333). `patch` text is source
+         *     code from the git host: show it as plain text.
+         */
+        ChangeRequestDiff: {
+            /** @description the request's page on the git host */
+            url: string;
+            /** @description the head commit the link holds; empty when unknown */
+            headSha: string;
+            files: components["schemas"]["DiffFile"][];
+            /** @description a cap or the host's own limit left a file or a patch out */
+            truncated: boolean;
+        };
+        DiffFile: {
+            path: string;
+            /** @description the former path of a renamed file */
+            oldPath: string | null;
+            /** @enum {string} */
+            status: "added" | "modified" | "removed" | "renamed";
+            additions: number;
+            deletions: number;
+            /** @description the unified diff hunks of the file; null for a binary file, a file the host left out, or a file past a cap */
+            patch: string | null;
+        };
+        /**
+         * @description One change request on the Reviews page (LAUN-309). `title`, `author` and
+         *     `repoPath` are host text: show them as plain text. It carries no reviewer handle.
+         */
+        ReviewItem: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            issueId: string;
+            issueIdentifier: string;
+            issueTitle: string;
+            /** Format: uuid */
+            teamId: string;
+            teamKey: string;
+            /** @enum {string} */
+            provider: "gitlab" | "github" | "bitbucket";
+            repoPath: string;
+            /** Format: int64 */
+            number: number;
+            url: string;
+            title: string;
+            author: string;
+            /** @enum {string} */
+            state: "draft" | "open" | "approved" | "merged" | "closed";
+            changesRequested: boolean;
+            /** @enum {string|null} */
+            checks: "pending" | "success" | "failure" | null;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        Reviews: {
+            items: components["schemas"]["ReviewItem"][];
+            /** @description more than 200 rows matched; the newest 200 are shown */
+            truncated: boolean;
+            /** @description false when the caller linked no git handle: the list is empty and the page shows a hint */
+            hasLinkedAccount: boolean;
+        };
         IssueList: {
             items: components["schemas"]["Issue"][];
             nextCursor: components["schemas"]["NextCursor"];
@@ -5971,6 +11251,8 @@ export interface components {
             estimate?: number;
             /** @description username or `me` */
             assignee?: string;
+            /** @description username of an agent of this org that sees the issue's team, or `me` (an agent caller); a person, an unknown user or an agent without team access is 400 (LAUN-265) */
+            delegate?: string;
             /** @description label names or ids */
             labels?: string[];
             /** @description identifier or id */
@@ -5992,6 +11274,16 @@ export interface components {
             cycleId?: string;
             /** Format: date */
             dueDate?: string;
+            /**
+             * Format: uuid
+             * @description an issue template of this team or of the org (LAUN-255, decisions-T79). For API and MCP callers: every field this request leaves out (empty or absent) takes the template's value, so to opt out of a default, omit templateId. An explicit field wins; labels replace as a set; the title is never taken. The web fills the form from the template itself and omits templateId, so a field the person cleared stays cleared. A template of another team, an unknown or hidden one is 400
+             */
+            templateId?: string;
+            /**
+             * Format: uuid
+             * @description LAUN-360 (decisions-T112): after the issue is made, one sub-issue per sub-issue template of this template (its `subTemplateIds`), each with its own template applied and its title. Independent of templateId: the web sends this and fills the form itself. A template of another team, an unknown or hidden one is 400; a sub-issue never gets sub-issues. Combined with `parent` it is 400 (grandchildren)
+             */
+            subIssueTemplateId?: string;
         };
         /** @description absent = unchanged; null clears a nullable field */
         UpdateIssueInput: {
@@ -6005,6 +11297,8 @@ export interface components {
             estimate?: number | null;
             /** @description username or `me`; null unassigns */
             assignee?: string | null;
+            /** @description username of an agent of this org that sees the issue's team, or `me` (an agent caller); null clears (LAUN-265) */
+            delegate?: string | null;
             /** @description replaces the set; not with addLabels/removeLabels */
             labels?: string[] | null;
             addLabels?: string[];
@@ -6034,6 +11328,255 @@ export interface components {
             placeAfter?: string;
             /** @description issue id or identifier; place above it in the destination column */
             placeBefore?: string;
+        };
+        /** @description absent = unchanged; null clears a nullable field; at least one field */
+        BulkUpdateIssuesChanges: {
+            /** @description state name or id in each issue's team */
+            state?: string;
+            /** @description 0 to 4; not null (0 is no priority) */
+            priority?: components["schemas"]["Priority"];
+            /** @description username or `me`; null unassigns */
+            assignee?: string | null;
+            /** @description as UpdateIssueInput.delegate; null clears (LAUN-265) */
+            delegate?: string | null;
+            /**
+             * Format: uuid
+             * @description a cycle of each issue's team
+             */
+            cycleId?: string | null;
+            /** @description replaces the set; not with addLabels/removeLabels */
+            labels?: string[] | null;
+            addLabels?: string[];
+            removeLabels?: string[];
+        };
+        BulkUpdateIssuesInput: {
+            /** @description identifiers or ids */
+            issues: string[];
+            changes: components["schemas"]["BulkUpdateIssuesChanges"];
+        };
+        BulkCreateIssueItem: {
+            title: string;
+            description?: string;
+            /** @description 0-based position of an earlier item that is this issue's parent */
+            parentIndex?: number;
+        };
+        BulkCreateIssuesInput: {
+            /** @description team key or id; every issue is in this team */
+            team: string;
+            /** @description state name or id; default: the team's default state */
+            state?: string;
+            priority?: components["schemas"]["Priority"];
+            estimate?: number;
+            /** @description username or `me` */
+            assignee?: string;
+            /** @description label names or ids */
+            labels?: string[];
+            /** @description identifier or id; the parent of every item without a parentIndex */
+            parent?: string;
+            /** Format: uuid */
+            projectId?: string;
+            /** Format: uuid */
+            milestoneId?: string;
+            /** Format: uuid */
+            cycleId?: string;
+            /** Format: date */
+            dueDate?: string;
+            issues: components["schemas"]["BulkCreateIssueItem"][];
+        };
+        BulkCreateIssuesResult: {
+            /** @description the new issues, in request order */
+            items: components["schemas"]["Issue"][];
+        };
+        BulkUpdateIssueResult: {
+            /** @description the reference as sent */
+            ref: string;
+            /** @enum {string} */
+            status: "updated" | "failed";
+            /** @description set when status is updated */
+            issue?: components["schemas"]["Issue"];
+            /** @description set when status is failed */
+            error?: string;
+            /** @description set when status is failed */
+            code?: components["schemas"]["ErrorCode"];
+        };
+        BulkUpdateIssuesResult: {
+            /** @description one per requested issue, in request order */
+            items: components["schemas"]["BulkUpdateIssueResult"][];
+        };
+        /** @description the numbers of one group; times in seconds, effort in points. Percentiles are nearest-rank and null for `count`; `cumulative` leaves only `count` and `sum` */
+        InsightStats: {
+            /**
+             * Format: int64
+             * @description issues with a value for the measure
+             */
+            count: number;
+            /** Format: int64 */
+            sum: number;
+            /** Format: double */
+            avg: number | null;
+            /** Format: int64 */
+            min: number | null;
+            /** Format: int64 */
+            max: number | null;
+            /** Format: int64 */
+            p25: number | null;
+            /** Format: int64 */
+            p50: number | null;
+            /** Format: int64 */
+            p75: number | null;
+            /** Format: int64 */
+            p90: number | null;
+            /** Format: int64 */
+            p95: number | null;
+        };
+        InsightSegment: {
+            /** @description an id, a name, a period start (`YYYY-MM-DD`), a state type, a priority number, or `none` */
+            key: string;
+            label: string;
+            /** @description set for labels */
+            color: string | null;
+            /** @description the value of the `GET /issues` parameter that selects this group (a team key, a state name, a state type, a username for `assignee` or `createdBy`, a label name, a project id, a cycle id, a priority number; `none` for no assignee or no project); null where the list has no filter (periods, milestones, the groups without a value) */
+            ref: string | null;
+        };
+        InsightSegmentStats: {
+            /** @description a key of `segments` */
+            key: string;
+            stats: components["schemas"]["InsightStats"];
+        };
+        InsightSlice: {
+            key: string;
+            label: string;
+            /** @description set for labels */
+            color: string | null;
+            /** @description as on a segment: the `GET /issues` filter value of this group */
+            ref: string | null;
+            stats: components["schemas"]["InsightStats"];
+            /** @description one entry per segment of `segments`, empty cells included; empty when there is no segment */
+            segments: components["schemas"]["InsightSegmentStats"][];
+        };
+        /** @description one issue: an id and an identifier, never text */
+        InsightPoint: {
+            /** Format: uuid */
+            id: string;
+            /** @example LAUN-12 */
+            identifier: string;
+            /**
+             * Format: date-time
+             * @description completed, leaving Triage or created, by measure
+             */
+            at: string;
+            /**
+             * Format: int64
+             * @description seconds
+             */
+            value: number;
+            /** @description the slice key */
+            slice: string | null;
+            /** @description the segment key */
+            segment: string | null;
+        };
+        Insights: {
+            /** @enum {string} */
+            measure: "count" | "estimate" | "cycleTime" | "leadTime" | "triageTime" | "age";
+            /** @enum {string} */
+            unit: "issues" | "points" | "seconds";
+            slice: string;
+            segment: string;
+            /**
+             * @description set when a period is used
+             * @enum {string|null}
+             */
+            bucket: "day" | "week" | "month" | null;
+            cumulative: boolean;
+            /** @description the org time zone the periods use */
+            timeZone: string;
+            /** @description issues read (at most 100,000) */
+            rows: number;
+            total: components["schemas"]["InsightStats"];
+            slices: components["schemas"]["InsightSlice"][];
+            segments: components["schemas"]["InsightSegment"][];
+            points: components["schemas"]["InsightPoint"][];
+            /** @description what a cap cut */
+            capped: ("rows" | "slices" | "segments" | "points" | "groups")[];
+        };
+        MoveIssueInput: {
+            /** @description the target team: key or id */
+            team: string;
+            /**
+             * Format: int32
+             * @description optional compare-and-swap: a stale value is 409 version_conflict
+             */
+            version?: number;
+            /** @description name or id of a state of the target team; default: mapped (same name and type, else the first of that type, else the team default) */
+            state?: string;
+            /** @description names or ids (org labels or labels of the target team); replaces the mapping */
+            labels?: string[];
+            /**
+             * Format: uuid
+             * @description a cycle of the target team; default: the cycle is dropped
+             */
+            cycleId?: string;
+        };
+        MoveDroppedLabel: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        MoveDroppedCycle: {
+            /** Format: uuid */
+            id: string;
+            /** Format: int32 */
+            number: number;
+            name: string | null;
+        };
+        MoveDropped: {
+            /** @description team labels of the old team the target has no match for */
+            labels: components["schemas"]["MoveDroppedLabel"][];
+            /** @description the cycle the issue left, if it had one */
+            cycle: components["schemas"]["MoveDroppedCycle"] | null;
+            /** @description followed and muted rows removed because the person cannot see the target team; a mute of a person who still sees the issue stays */
+            subscribers: number;
+        };
+        /** @description what the issue had before the move: send it back as team, state, labels and cycleId to undo */
+        MovePrevious: {
+            /** Format: uuid */
+            teamId: string;
+            /** Format: uuid */
+            stateId: string;
+            labelIds: string[];
+            /** Format: uuid */
+            cycleId: string | null;
+        };
+        MoveIssueResult: {
+            issue: components["schemas"]["Issue"];
+            /** @description false: the issue was in that team already */
+            moved: boolean;
+            /** @description the identifier before the move (it still resolves) */
+            fromIdentifier: string;
+            dropped: components["schemas"]["MoveDropped"];
+            previous: components["schemas"]["MovePrevious"];
+        };
+        BulkMoveIssuesInput: {
+            /** @description identifiers (also old ones) or ids */
+            issues: string[];
+            /** @description the target team: key or id */
+            team: string;
+        };
+        BulkMoveIssueResult: {
+            /** @description the reference as sent */
+            ref: string;
+            /** @enum {string} */
+            status: "moved" | "unchanged" | "failed";
+            /** @description set when status is moved or unchanged */
+            result?: components["schemas"]["MoveIssueResult"];
+            /** @description set when status is failed */
+            error?: string;
+            /** @description set when status is failed */
+            code?: components["schemas"]["ErrorCode"];
+        };
+        BulkMoveIssuesResult: {
+            /** @description one per requested issue, in request order */
+            items: components["schemas"]["BulkMoveIssueResult"][];
         };
         StateChange: {
             /** Format: uuid */
@@ -6072,6 +11615,15 @@ export interface components {
             updatedAt: string;
             /** Format: date-time */
             editedAt: string | null;
+            /** @description document comments (LAUN-303): the passage the thread was made on, kept as it was then */
+            quote?: string;
+            /**
+             * Format: date-time
+             * @description set while the thread is resolved
+             */
+            resolvedAt?: string;
+            resolvedBy?: components["schemas"]["UserRef"] | null;
+            reactions: components["schemas"]["ReactionGroups"];
         };
         CommentInput: {
             body: string;
@@ -6080,17 +11632,252 @@ export interface components {
              * @description reply to a comment on the same issue or document
              */
             parentId?: string;
+            /** @description document comment only, not with parentId: the passage this comment is about (LAUN-303) */
+            quote?: string;
+        };
+        /**
+         * @description One stored version of a document (LAUN-303). `author` is null when it is
+         *     not known (the text that was there before history began) or the user was
+         *     deleted. `content` is in the single read only. It is user text: show it
+         *     as plain text or through the markdown renderer.
+         */
+        DocumentVersion: {
+            /** Format: uuid */
+            id: string;
+            author: components["schemas"]["UserRef"] | null;
+            /** Format: date-time */
+            createdAt: string;
+            title: string;
+            sizeBytes: number;
+            content?: string;
+        };
+        DocumentVersionList: {
+            items: components["schemas"]["DocumentVersion"][];
         };
         CommentList: {
             items: components["schemas"]["Comment"][];
             nextCursor: components["schemas"]["NextCursor"];
         };
         /** @enum {string} */
-        ActivityKind: "title" | "description" | "assignee" | "priority" | "estimate" | "dueDate" | "parent" | "project" | "milestone" | "cycle" | "labelAdded" | "labelRemoved" | "relationRemoved" | "mrLinked" | "mrMerged" | "mrClosed";
+        CustomerStatus: "prospect" | "active" | "churned";
+        /** @description LAUN-287 (decisions-T110). requestCount holds only the requests the caller can see. */
+        Customer: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @description lower-case host names */
+            domains: string[];
+            owner: components["schemas"]["UserRef"] | null;
+            status: components["schemas"]["CustomerStatus"];
+            /** @description free text, empty for none */
+            tier: string;
+            /** @description company size (people) */
+            size: number | null;
+            /**
+             * Format: int64
+             * @description free units: the install decides the currency and the period
+             */
+            revenue: number | null;
+            notes: string;
+            requestCount: number;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        CustomerList: {
+            items: components["schemas"]["Customer"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        CustomerInput: {
+            name: string;
+            domains?: string[];
+            /** @description username or `me` */
+            owner?: string;
+            status?: components["schemas"]["CustomerStatus"];
+            tier?: string;
+            size?: number;
+            /** Format: int64 */
+            revenue?: number;
+            notes?: string;
+        };
+        UpdateCustomerInput: {
+            name?: string;
+            domains?: string[];
+            /** @description username or `me`; null clears */
+            owner?: string | null;
+            status?: components["schemas"]["CustomerStatus"];
+            tier?: string;
+            size?: number | null;
+            /** Format: int64 */
+            revenue?: number | null;
+            notes?: string;
+        };
+        CustomerMergeInput: {
+            /**
+             * Format: uuid
+             * @description the duplicate that is merged into the customer in the path, and deleted
+             */
+            sourceId: string;
+        };
+        CustomerProjectRef: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        /** @description LAUN-287 (decisions-T110). requesterName and requesterEmail are personal data. */
+        CustomerRequest: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            customerId: string;
+            customerName: string;
+            customerTier: string;
+            body: string;
+            /** @description an http or https link; never fetched */
+            sourceUrl: string | null;
+            requesterName: string;
+            requesterEmail: string;
+            important: boolean;
+            /** Format: date-time */
+            requestedAt: string;
+            /** @description with stateName and stateType */
+            issue: components["schemas"]["IssueRef"] | null;
+            project: components["schemas"]["CustomerProjectRef"] | null;
+            createdBy: components["schemas"]["UserRef"] | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        CustomerRequestList: {
+            items: components["schemas"]["CustomerRequest"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        CustomerRequestInput: {
+            body: string;
+            sourceUrl?: string;
+            requesterName?: string;
+            requesterEmail?: string;
+            important?: boolean;
+            /**
+             * Format: date-time
+             * @description default now; not more than a day ahead
+             */
+            requestedAt?: string;
+            /** @description an issue key such as ORB-12 */
+            issue?: string;
+            /** Format: uuid */
+            project?: string;
+        };
+        UpdateCustomerRequestInput: {
+            body?: string;
+            sourceUrl?: string | null;
+            requesterName?: string;
+            requesterEmail?: string;
+            important?: boolean;
+            /** Format: date-time */
+            requestedAt?: string;
+            /** @description move to this issue; null detaches */
+            issue?: string | null;
+            /**
+             * Format: uuid
+             * @description move to this project; null detaches
+             */
+            project?: string | null;
+        };
+        /** @description the reactions of one emoji on one target, oldest reaction first (LAUN-260) */
+        ReactionGroup: {
+            /** @description one emoji sequence (the T41 check; the server limit is 32 BYTES) */
+            emoji: string;
+            count: number;
+            /** @description who reacted, oldest first */
+            users: components["schemas"]["UserRef"][];
+        };
+        ReactionGroups: components["schemas"]["ReactionGroup"][];
+        ReactionInput: {
+            /** @description one emoji sequence, no control character; maxLength counts characters, the server limit is 32 BYTES of UTF-8; anything else is 400 validation_failed */
+            emoji: string;
+        };
+        TriageInput: {
+            /**
+             * @description `undo` reverses the caller's own last Triage action while the state is unchanged (decisions-T121 #10); it takes no other field
+             * @enum {string}
+             */
+            action: "accept" | "decline" | "duplicate" | "undo";
+            /** @description optional; posted as a comment by the caller before the move. Blank is none */
+            comment?: string;
+            /** @description identifier or id of the original; required for `duplicate`, refused otherwise */
+            duplicateOf?: string;
+            /** @description `duplicate` only: COPY these from the duplicate to the original (nothing is moved or deleted, decisions-T121 #1) */
+            carryOver?: ("comments" | "attachments" | "relations" | "followers")[];
+            /**
+             * Format: int32
+             * @description optional compare-and-swap, as PATCH
+             */
+            version?: number;
+        };
+        /** @description at least one of `until` and `untilActivity` */
+        TriageSnoozeInput: {
+            /**
+             * Format: date-time
+             * @description in the future, at most 366 days ahead
+             */
+            until?: string | null;
+            untilActivity?: boolean;
+        };
+        TriageSnooze: {
+            /** Format: date-time */
+            snoozedAt: string;
+            /** Format: date-time */
+            until: string | null;
+            untilActivity: boolean;
+        };
+        TriageCount: {
+            /** Format: uuid */
+            teamId: string;
+            count: number;
+            snoozed: number;
+        };
+        /** @description the open hints of one issue (LAUN-314, decisions-T118) */
+        TriageSuggestions: {
+            duplicates: components["schemas"]["SuggestedDuplicate"][];
+            labels: components["schemas"]["SuggestedLabel"][];
+            /** @description empty when the issue already has an assignee */
+            assignees: components["schemas"]["SuggestedAssignee"][];
+        };
+        SuggestedDuplicate: {
+            issue: components["schemas"]["IssueRef"];
+            /** @description likeness of the titles: shared lexemes over all lexemes of both */
+            score: number;
+        };
+        SuggestedLabel: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            color: string;
+            reasons: ("similar" | "reporter")[];
+            /** @description how many source issues carry the label */
+            support: number;
+        };
+        SuggestedAssignee: {
+            user: components["schemas"]["UserRef"];
+            reasons: ("similar" | "reporter")[];
+            /** @description how many source issues the member is assigned to */
+            support: number;
+        };
+        SuggestionDecisionInput: {
+            /** @enum {string} */
+            kind: "duplicate" | "label" | "assignee";
+            /** @description duplicate: the issue identifier or id; label: the label id; assignee: the user id */
+            value: string;
+        };
+        /** @enum {string} */
+        ActivityKind: "title" | "description" | "assignee" | "delegate" | "priority" | "estimate" | "dueDate" | "parent" | "project" | "milestone" | "cycle" | "labelAdded" | "labelRemoved" | "relationRemoved" | "mrLinked" | "mrMerged" | "mrClosed" | "archived" | "unarchived" | "triage" | "team";
         /**
          * @description One recorded change. from and to are snapshots made at write time:
          *     null, a plain value (title text, priority number, estimate number,
-         *     dueDate YYYY-MM-DD), or an object ({id, name}; assignee has
+         *     dueDate YYYY-MM-DD), or an object ({id, name}; assignee and delegate have
          *     {id, username, name}; cycle {id, number, name}; parent {id,
          *     identifier, title}; relationRemoved from {type, issue}). A
          *     description edit has neither. labelAdded has only to, labelRemoved
@@ -6098,6 +11885,8 @@ export interface components {
          *     {provider, repoPath, number, url, title}, the request as it was when
          *     the change happened; `source` is the provider and `actor` is null.
          *     `title` and `repoPath` are text from the git host: show them as plain text.
+         *     `triage` (LAUN-281) has only to: {action: accepted|declined|duplicate, of?: {id,
+         *     identifier, title}}; never the comment.
          */
         Activity: {
             /** Format: uuid */
@@ -6105,22 +11894,63 @@ export interface components {
             kind: components["schemas"]["ActivityKind"];
             /** @description null for the cycle job */
             actor: components["schemas"]["UserRef"] | null;
-            /** @enum {string} */
-            source: "api" | "gitlab" | "github" | "bitbucket" | "import" | "system";
+            /**
+             * @description triage_rule (LAUN-282): a triage rule made the change; actor is null and ruleName names the rule
+             * @enum {string}
+             */
+            source: "api" | "gitlab" | "github" | "bitbucket" | "import" | "system" | "triage_rule";
             from: unknown;
             to: unknown;
             /** Format: date-time */
             createdAt: string;
+            /** @description the triage rule's name as it was then (source triage_rule); else null */
+            ruleName: string | null;
+        };
+        /**
+         * @description One stored version of an issue description (LAUN-262). `author` is
+         *     null when it is not known (the text that was there before history
+         *     began) or the user was deleted. `description` is in the single read only.
+         *     It is user text: show it as plain text or through the markdown renderer.
+         */
+        DescriptionVersion: {
+            /** Format: uuid */
+            id: string;
+            author: components["schemas"]["UserRef"] | null;
+            /** Format: date-time */
+            createdAt: string;
+            sizeBytes: number;
+            description?: string;
+        };
+        DescriptionVersionList: {
+            items: components["schemas"]["DescriptionVersion"][];
+        };
+        PurgeDescriptionHistoryInput: {
+            /**
+             * Format: date-time
+             * @description versions older than this go (not in the future)
+             */
+            before: string;
+            /** @description team key or id; omit for the whole org */
+            team?: string;
+            /** @description required for a real run: the count the dry run gave */
+            confirmVersions?: number;
+        };
+        PurgeDescriptionHistoryResult: {
+            dryRun: boolean;
+            /** @description versions deleted (or that would be) */
+            versions: number;
+            /** @description issues that lose versions */
+            issues: number;
         };
         ActivityList: {
             items: components["schemas"]["Activity"][];
             nextCursor: components["schemas"]["NextCursor"];
         };
         /**
-         * @description project_update_due (LAUN-196) is the reminder to a project lead; it has no team level (teams is empty and a team PUT with it is a 400)
+         * @description project_update_due (LAUN-196) is the reminder to a project lead; it has no team level (teams is empty and a team PUT with it is a 400). change_request (LAUN-311) tells the assignee that a linked change request was approved, got changes requested, was merged or was closed; chat services do not offer it. project_follow (LAUN-277) is a change in a project the person follows; it has no team level either and chat services do not offer it. pulse_summary (LAUN-296) is the Pulse summary, off by email by default; it has no team level and no issue or project, and chat services do not offer it
          * @enum {string}
          */
-        NotificationEvent: "assigned" | "mention" | "comment" | "state_change" | "new_issue" | "project_update_due";
+        NotificationEvent: "assigned" | "mention" | "comment" | "state_change" | "new_issue" | "project_update_due" | "change_request" | "project_follow" | "pulse_summary";
         /** @enum {string} */
         NotificationValue: "on" | "off";
         /**
@@ -6178,11 +12008,44 @@ export interface components {
             /** @description master email switch; false wins over every event */
             emailEnabled: boolean;
             includeExcerpt: boolean;
+            delivery: components["schemas"]["NotificationDelivery"];
+            /** @description LAUN-295: the local hour of the daily digest; null when none is stored */
+            digestHour: number | null;
+            /** @description LAUN-295: the IANA zone the digest hour and the quiet hours are read in; null when none is set */
+            timeZone: string | null;
+            /** @description LAUN-295: the window with no email, push or personal webhook; null when none */
+            quietHours: components["schemas"]["NotificationQuietHours"] | null;
+            /** @description LAUN-379: a second window with its own weekdays and times (for example weekdays 22:00 to 07:00 and weekends 23:00 to 09:00); null when none. Only set when quietHours is set. Where two windows touch or overlap, the quiet time runs to the end of the later one. */
+            quietHours2: components["schemas"]["NotificationQuietHours"] | null;
             mail: components["schemas"]["NotificationMail"];
             push: components["schemas"]["NotificationPush"];
             /** @description followed team ids */
             follows: string[];
             events: components["schemas"]["NotificationEventSettings"][];
+        };
+        /**
+         * @description LAUN-295 (decisions-T97): how email goes out. `immediate` is one mail per
+         *     issue soon after the change. `hourly` and `daily` batch the updates into ONE
+         *     digest (never empty, never an excerpt) at the start of the local hour, or at
+         *     `digestHour` in `timeZone`. Push, personal webhooks and chat are not batched.
+         * @enum {string}
+         */
+        NotificationDelivery: "immediate" | "hourly" | "daily";
+        /**
+         * @description LAUN-295: no email, push or personal webhook inside the window (the inbox row is
+         *     always made). Held rows go out after it, as one digest. `days` are the weekdays
+         *     (0 Sunday to 6 Saturday) the window STARTS on; an `end` that is not after the
+         *     `start` is on the next day. Needs a `timeZone`.
+         */
+        NotificationQuietHours: {
+            /** @example 22:00 */
+            start: string;
+            /**
+             * @description must differ from start
+             * @example 07:00
+             */
+            end: string;
+            days: number[];
         };
         /**
          * @description An absent column is left as it is; null clears it (inherit). A key
@@ -6230,6 +12093,41 @@ export interface components {
         GitIdentities: {
             items: components["schemas"]["GitIdentity"][];
         };
+        AuditItem: {
+            /** @description a row id (`a` + uuid), a feed row (`e` + seq) or a backup change (`b` + uuid) */
+            id: string;
+            /** @description a fixed action word, for example `token.created` or `team.updated` */
+            action: string;
+            /** Format: uuid */
+            actorId: string | null;
+            /** @description the actor's current username; null for a deleted user */
+            actorUsername: string | null;
+            actorName: string | null;
+            /** @description session, pat, native, system, cli or feed */
+            via: string;
+            subjectType: string | null;
+            /** Format: uuid */
+            subjectId: string | null;
+            /** @description one fixed word, never a value */
+            detail: string | null;
+            /** Format: date-time */
+            at: string;
+        };
+        AuditPage: {
+            items: components["schemas"]["AuditItem"][];
+            nextCursor: string | null;
+        };
+        AuditSettingsInput: {
+            retentionDays: number;
+        };
+        AuditSettings: {
+            /** @description the days in force now */
+            retentionDays: number;
+            /** @description a lowered value that waits for its time; null when none */
+            pendingDays: number | null;
+            /** Format: date-time */
+            pendingEffectiveAt: string | null;
+        };
         ViewPreference: {
             place: string;
             /** @enum {string} */
@@ -6241,12 +12139,38 @@ export interface components {
             /** @description LAUN-163: state names whose board columns are hidden (default none). LAUN-171: for another groupBy the entry is `<groupBy>:<column key>`. */
             hiddenColumns: string[];
             groupBy: components["schemas"]["ViewGroupBy"];
+            /** @description LAUN-365. `null`: no device ever wrote display options for this place (never synced); the web then keeps its own and sends them up. */
+            display: components["schemas"]["ViewDisplay"] | null;
             /**
              * Format: int64
              * @description epoch milliseconds of the choice
              */
             at: number;
         };
+        /**
+         * @description LAUN-365 (decisions-T130): the display options of an issue page. An absent key is the default;
+         *     `{}` is all defaults. A property list that is `null` or absent is the default list; `[]` is a
+         *     real choice (every property off). An unknown key or value is `400 validation_failed`.
+         */
+        ViewDisplay: {
+            /** @enum {string} */
+            order?: "default" | "status" | "dueDate" | "title";
+            reverse?: boolean;
+            /** @enum {string} */
+            group?: "default" | "none" | "team" | "parent" | "cycle" | "milestone";
+            /**
+             * @description LAUN-401: board swimlanes (display only); none is the default
+             * @enum {string}
+             */
+            lanes?: "none" | "team" | "parent" | "cycle" | "assignee" | "priority";
+            hideSubIssues?: boolean;
+            /** @enum {integer} */
+            completedDays?: 0 | 7 | 30 | 90;
+            rowProps?: components["schemas"]["ViewDisplayProp"][] | null;
+            cardProps?: components["schemas"]["ViewDisplayProp"][] | null;
+        };
+        /** @enum {string} */
+        ViewDisplayProp: "id" | "status" | "priority" | "assignee" | "delegate" | "project" | "labels" | "dueDate" | "estimate" | "created" | "updated" | "cycle";
         ViewPreferenceInput: {
             /** @enum {string} */
             view: "list" | "board";
@@ -6257,8 +12181,249 @@ export interface components {
             /** @description LAUN-163. Absent means none. Duplicates are dropped; control characters and commas are refused. */
             hiddenColumns?: string[];
             groupBy?: components["schemas"]["ViewGroupBy"];
+            /** @description LAUN-365. Absent or null keeps the stored display options; `{}` writes the defaults. */
+            display?: components["schemas"]["ViewDisplay"] | null;
             /** Format: int64 */
             at: number;
+        };
+        /**
+         * @description LAUN-253: the versioned blob. `version` is 1 today; the typed filters (LAUN-288) and
+         *     display options (LAUN-289) will add versions. `filters` is an object the web writes
+         *     and reads; the server does not look inside it. A workspace view keeps `version` and
+         *     `filters` only. LAUN-365: `display` (the display options, personal views only) is an optional key
+         *     of version 1.
+         */
+        SavedViewConfig: {
+            /** @enum {integer} */
+            version: 1;
+            filters?: {
+                [key: string]: unknown;
+            };
+            /** @enum {string} */
+            layout?: "list" | "board";
+            /** @enum {string} */
+            sort?: "updated" | "created" | "priority" | "manual";
+            groupBy?: components["schemas"]["ViewGroupBy"];
+            hideEmpty?: boolean;
+            hiddenColumns?: string[];
+            display?: components["schemas"]["ViewDisplay"];
+        };
+        /** @enum {string} */
+        SavedViewScope: "personal" | "workspace";
+        SavedView: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            description: string;
+            scope: components["schemas"]["SavedViewScope"];
+            /** Format: uuid */
+            ownerId: string;
+            config: components["schemas"]["SavedViewConfig"];
+            /** @description Whether the caller may change or delete the view. */
+            canEdit: boolean;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        SavedViewList: {
+            items: components["schemas"]["SavedView"][];
+        };
+        SavedViewInput: {
+            name: string;
+            description?: string;
+            scope?: components["schemas"]["SavedViewScope"];
+            config: components["schemas"]["SavedViewConfig"];
+        };
+        SavedViewPatch: {
+            name?: string;
+            description?: string;
+            scope?: components["schemas"]["SavedViewScope"];
+            config?: components["schemas"]["SavedViewConfig"];
+        };
+        /** @enum {string} */
+        DashboardScope: "personal" | "org" | "team";
+        /** @enum {string} */
+        DashboardWidgetKind: "chart" | "metric" | "table";
+        DashboardWidget: {
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["DashboardWidgetKind"];
+            title: string;
+            /** @description The saved insight: the query string of `GET /insights`, sorted. */
+            query: string;
+            /** @description `query` with the dashboard filters (and the team of a team dashboard) applied: send it to `GET /insights`. */
+            resolvedQuery: string;
+            /** @description True when the dashboard filters cannot be applied to this widget; `resolvedQuery` is then empty and the widget must not run. */
+            resolveError: boolean;
+            position: number;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        Dashboard: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            description: string;
+            scope: components["schemas"]["DashboardScope"];
+            /** Format: uuid */
+            teamId: string | null;
+            /** @description The team key of a team dashboard. */
+            team: string | null;
+            /** Format: uuid */
+            ownerId: string;
+            /** @description Filter parameters (a query string) applied to every widget. */
+            filters: string;
+            widgetCount: number;
+            /** @description Whether the caller may change or delete the dashboard. */
+            canEdit: boolean;
+            /** @description Set by the single read only. */
+            widgets?: components["schemas"]["DashboardWidget"][];
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        DashboardList: {
+            items: components["schemas"]["Dashboard"][];
+        };
+        DashboardInput: {
+            name: string;
+            description?: string;
+            scope?: components["schemas"]["DashboardScope"];
+            /** @description A team key or id; required for `team` scope and only for it. */
+            team?: string;
+            filters?: string;
+        };
+        DashboardPatch: {
+            name?: string;
+            description?: string;
+            scope?: components["schemas"]["DashboardScope"];
+            team?: string;
+            filters?: string;
+            /** @description A username of a human member, or `me`. */
+            owner?: string;
+        };
+        DashboardWidgetInput: {
+            kind: components["schemas"]["DashboardWidgetKind"];
+            title: string;
+            query?: string;
+        };
+        DashboardWidgetPatch: {
+            kind?: components["schemas"]["DashboardWidgetKind"];
+            title?: string;
+            query?: string;
+            position?: number;
+        };
+        DocumentTemplate: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: uuid
+             * @description null: an org template
+             */
+            teamId: string | null;
+            teamKey: string | null;
+            name: string;
+            /** @description the title the web create dialog starts with; the server never takes a title from a template */
+            title: string;
+            content: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        DocumentTemplateList: {
+            items: components["schemas"]["DocumentTemplate"][];
+        };
+        DocumentTemplateInput: {
+            /** @description team key or id; absent: an org template */
+            team?: string;
+            name: string;
+            title?: string;
+            content?: string;
+        };
+        /** @description absent = unchanged */
+        UpdateDocumentTemplateInput: {
+            name?: string;
+            title?: string;
+            content?: string;
+        };
+        IssueTemplate: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: uuid
+             * @description null: an org template
+             */
+            teamId: string | null;
+            teamKey: string | null;
+            name: string;
+            /** @description the title the web create dialog starts with; the server never takes a title from a template */
+            title: string;
+            description: string;
+            priority: number | null;
+            estimate: number | null;
+            /** Format: uuid */
+            assigneeId: string | null;
+            /** Format: uuid */
+            projectId: string | null;
+            /**
+             * Format: uuid
+             * @description a state of the template's team; null on an org template
+             */
+            stateId: string | null;
+            labelIds: string[];
+            /** @description LAUN-360 (decisions-T112): the templates whose issues a create makes as sub-issues, in order. Each is an org template or a template of this template's team, has a title and lists none of its own; a template that is itself a sub lists none (one level) */
+            subTemplateIds: string[];
+            /** @description the team's default template (team templates only) */
+            isDefault: boolean;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        IssueTemplateList: {
+            items: components["schemas"]["IssueTemplate"][];
+        };
+        IssueTemplateInput: {
+            /** @description team key or id; absent: an org template */
+            team?: string;
+            name: string;
+            title?: string;
+            description?: string;
+            priority?: components["schemas"]["Priority"];
+            estimate?: number;
+            /** Format: uuid */
+            assigneeId?: string;
+            /** Format: uuid */
+            projectId?: string;
+            /** Format: uuid */
+            stateId?: string;
+            labelIds?: string[];
+            /** @description LAUN-360 (decisions-T112): the templates whose issues a create makes as sub-issues, in order. Each is an org template or a template of this template's team, has a title and lists none of its own; a template that is itself a sub lists none (one level) */
+            subTemplateIds?: string[];
+            isDefault?: boolean;
+        };
+        /** @description absent = unchanged; null clears a nullable field */
+        UpdateIssueTemplateInput: {
+            name?: string;
+            title?: string;
+            description?: string;
+            priority?: number | null;
+            estimate?: number | null;
+            /** Format: uuid */
+            assigneeId?: string | null;
+            /** Format: uuid */
+            projectId?: string | null;
+            /** Format: uuid */
+            stateId?: string | null;
+            labelIds?: string[] | null;
+            /** @description LAUN-360 (decisions-T112): the templates whose issues a create makes as sub-issues, in order. Each is an org template or a template of this template's team, has a title and lists none of its own; a template that is itself a sub lists none (one level) */
+            subTemplateIds?: string[] | null;
+            isDefault?: boolean;
         };
         /**
          * @description LAUN-235: the look of the web app. `linear` is the default.
@@ -6267,15 +12432,165 @@ export interface components {
         UiTheme: "linear" | "paper" | "terminal";
         UserPreferences: {
             theme: components["schemas"]["UiTheme"];
+            /** @description LAUN-213: id of the newest What's new entry seen; absent when none. */
+            whatsNewSeen?: string;
+            homeView: components["schemas"]["HomeView"];
+            firstDayOfWeek: components["schemas"]["FirstDayOfWeek"];
+            nameDisplay: components["schemas"]["NameDisplay"];
+            submitKey: components["schemas"]["SubmitKey"];
+            /** @description LAUN-297: the new-issue form presets the assignee to the person (the web app applies it; the API does not). */
+            autoAssignNew: boolean;
+            /** @description LAUN-297: the web app assigns the person when they move an unassigned issue to a started state. */
+            autoAssignStart: boolean;
+            fontSize: components["schemas"]["FontSize"];
+            /** @description LAUN-297: underline links in text. */
+            underlineLinks: boolean;
+            /** @description LAUN-297: the hand cursor over buttons and clickable rows. */
+            pointerCursor: boolean;
+            /** @description LAUN-354: the web editors turn a typed text emoticon into an emoji (off by default). */
+            convertEmoticons: boolean;
+            density: components["schemas"]["Density"];
+            dateFormat: components["schemas"]["DateFormat"];
+            timeFormat: components["schemas"]["TimeFormat"];
+            timeZone: components["schemas"]["TimeZoneName"];
+            inboxPrefs?: components["schemas"]["InboxPrefs"];
         };
+        /** @description At least one field; a field left out (or null) is not changed. */
         UserPreferencesInput: {
-            theme: components["schemas"]["UiTheme"];
+            theme?: components["schemas"]["UiTheme"];
+            whatsNewSeen?: string;
+            homeView?: components["schemas"]["HomeView"];
+            firstDayOfWeek?: components["schemas"]["FirstDayOfWeek"];
+            nameDisplay?: components["schemas"]["NameDisplay"];
+            submitKey?: components["schemas"]["SubmitKey"];
+            autoAssignNew?: boolean;
+            autoAssignStart?: boolean;
+            fontSize?: components["schemas"]["FontSize"];
+            underlineLinks?: boolean;
+            pointerCursor?: boolean;
+            convertEmoticons?: boolean;
+            density?: components["schemas"]["Density"];
+            dateFormat?: components["schemas"]["DateFormat"];
+            timeFormat?: components["schemas"]["TimeFormat"];
+            timeZone?: components["schemas"]["TimeZoneName"];
+            inboxPrefs?: components["schemas"]["InboxPrefs"];
         };
+        /** @description LAUN-297: where the web app opens. `issues` is the default; `team:KEY` is a team key (a key the person's org does not have falls back to `issues`). */
+        HomeView: string;
+        /**
+         * @description LAUN-297: 0 Sunday (default, the order the app always had), 1 Monday, 6 Saturday.
+         * @enum {integer}
+         */
+        FirstDayOfWeek: 0 | 1 | 6;
+        /**
+         * @description LAUN-376: how dates read in date fields and day labels: `iso` YYYY-MM-DD (default, the order the app always had), `dmy` DD/MM/YYYY, `mdy` MM/DD/YYYY. The stored and sent value is always YYYY-MM-DD.
+         * @enum {string}
+         */
+        DateFormat: "iso" | "dmy" | "mdy";
+        /**
+         * @description LAUN-297: show people by full name (default) or by username.
+         * @enum {string}
+         */
+        NameDisplay: "full" | "username";
+        /**
+         * @description LAUN-297: send a comment with Cmd or Ctrl plus Enter (default) or with Enter alone (Shift plus Enter is a new line).
+         * @enum {string}
+         */
+        SubmitKey: "mod-enter" | "enter";
+        /**
+         * @description LAUN-297: text size of the web app.
+         * @enum {string}
+         */
+        FontSize: "small" | "default" | "large";
+        /**
+         * @description LAUN-354: row height of the lists in the web app.
+         * @enum {string}
+         */
+        Density: "default" | "compact";
+        /**
+         * @description LAUN-354: `auto` follows the browser.
+         * @enum {string}
+         */
+        TimeFormat: "auto" | "12h" | "24h";
+        /** @description LAUN-354: `auto` (the browser's zone), `UTC` or an IANA zone name such as `Europe/London`; a name the zone database does not know is 400. Dates in the web app use it; server-side sending (digests) does not yet. */
+        TimeZoneName: string;
+        /** @description LAUN-362: the inbox display options of one person, the same in every org and on every device. All fields are required. */
+        InboxPrefs: {
+            /** @enum {string} */
+            scope: "all" | "priority";
+            /** @description The kinds the Priority scope shows. No repeats. */
+            priorityKinds: components["schemas"]["InboxKind"][];
+            unreadFirst: boolean;
+            /** @enum {string} */
+            groupBy: "none" | "issue" | "type" | "day";
+            /** @enum {string} */
+            badge: "count" | "dot" | "off";
+        };
+        /**
+         * @description document_update (LAUN-395) is an edit or a new comment on a document the person subscribed to; it is inbox only and has no setting.
+         * @enum {string}
+         */
+        InboxKind: "assigned" | "state_change" | "comment" | "mention" | "new_issue" | "project_update_due" | "reminder" | "change_request" | "project_follow" | "pulse_summary" | "document_update";
         /**
          * @description LAUN-171: what the board groups its columns by. Absent in a PUT means `state`.
          * @enum {string}
          */
         ViewGroupBy: "state" | "assignee" | "priority" | "label" | "project";
+        CommentDraft: {
+            /** Format: uuid */
+            issueId: string;
+            /** @description the issue identifier */
+            issue: string;
+            issueTitle: string;
+            body: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        CommentDraftList: {
+            items: components["schemas"]["CommentDraft"][];
+        };
+        CommentDraftInput: {
+            body: string;
+        };
+        IssueDraft: {
+            /** Format: uuid */
+            id: string;
+            /** @description the team key */
+            team: string | null;
+            title: string;
+            description: string;
+            /** @description a workflow state name of the team */
+            status: string | null;
+            priority: number;
+            /** @description a username */
+            assignee: string | null;
+            labels: string[];
+            /** Format: date */
+            dueDate: string | null;
+            estimate: number | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        IssueDraftList: {
+            items: components["schemas"]["IssueDraft"][];
+        };
+        IssueDraftInput: {
+            /** @description a team key or id */
+            team?: string | null;
+            title?: string;
+            description?: string;
+            status?: string | null;
+            priority?: number;
+            assignee?: string | null;
+            labels?: string[];
+            /** Format: date */
+            dueDate?: string | null;
+            estimate?: number | null;
+        };
         ViewPreferenceList: {
             items: components["schemas"]["ViewPreference"][];
         };
@@ -6284,6 +12599,16 @@ export interface components {
             emailEnabled?: boolean | null;
             /** @description null resets to false */
             includeExcerpt?: boolean | null;
+            /** @description LAUN-295: null resets to immediate. hourly or daily needs a timeZone (and daily a digestHour), else 400 validation_failed. A change of any of the four fields below makes held mail, push and webhook rows due again. */
+            delivery?: components["schemas"]["NotificationDelivery"] | null;
+            /** @description null clears it */
+            digestHour?: number | null;
+            /** @description an IANA name such as Europe/London; null clears it */
+            timeZone?: string | null;
+            /** @description null removes the window (and quietHours2 with it) */
+            quietHours?: components["schemas"]["NotificationQuietHours"] | null;
+            /** @description LAUN-379: null removes the second window; a window needs quietHours (set or already stored), else 400 validation_failed */
+            quietHours2?: components["schemas"]["NotificationQuietHours"] | null;
             /** @description keyed by event name */
             events?: {
                 [key: string]: components["schemas"]["NotificationEventInput"];
@@ -6303,23 +12628,58 @@ export interface components {
         IssueSubscriptionInput: {
             subscribed: boolean;
         };
+        /**
+         * @description One follow. A project follow notifies (kind `project_follow`) for the
+         *     things the four choices name, in a project the person sees.
+         */
+        ProjectFollow: {
+            /** Format: uuid */
+            projectId: string;
+            projectName: string;
+            /** @description an issue created in the project or moved into it */
+            newIssues: boolean;
+            /** @description an issue of the project completed or canceled */
+            closedIssues: boolean;
+            /** @description the project description changed */
+            descriptionChanges: boolean;
+            /** @description a new project update */
+            updates: boolean;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        /** @description A choice left out keeps its value. */
+        ProjectFollowInput: {
+            newIssues?: boolean;
+            closedIssues?: boolean;
+            descriptionChanges?: boolean;
+            updates?: boolean;
+        };
+        ProjectFollowList: {
+            items: components["schemas"]["ProjectFollow"][];
+        };
         InboxNotification: {
             /** Format: uuid */
             id: string;
-            /** @enum {string} */
-            kind: "assigned" | "state_change" | "comment" | "mention" | "new_issue" | "project_update_due";
+            kind: components["schemas"]["InboxKind"];
             /** Format: date-time */
             createdAt: string;
             /** Format: date-time */
             readAt: string | null;
             /** Format: date-time */
             archivedAt: string | null;
+            /**
+             * Format: date-time
+             * @description set while the row is snoozed
+             */
+            snoozedUntil: string | null;
             /** @description null for a GitLab or system move, or a removed user */
             actor: components["schemas"]["InboxActor"] | null;
-            /** @description null for a project_update_due notification */
+            /** @description null for a project_update_due notification, and for a project_follow notification that names no issue (a project update or a description change) */
             issue: components["schemas"]["InboxIssue"] | null;
-            /** @description set only for a project_update_due notification */
+            /** @description set for a project_update_due notification, a project_follow notification and a project reminder */
             project: components["schemas"]["InboxProject"] | null;
+            /** @description set for a document reminder and a document_update notification */
+            document: components["schemas"]["InboxDocument"] | null;
             data: components["schemas"]["InboxData"];
         };
         InboxActor: {
@@ -6337,12 +12697,25 @@ export interface components {
             title: string;
             teamKey: string;
             stateName: string;
+            /** @description LAUN-362: as on the issue, 0 none to 4 low. */
+            priority: number;
+            /** @description LAUN-362: who holds the issue now; null when nobody. */
+            assignee: components["schemas"]["InboxActor"] | null;
         };
         /** @description The project a reminder is about, as it is now. */
         InboxProject: {
             /** Format: uuid */
             id: string;
             name: string;
+        };
+        /** @description The document a reminder is about, as it is now. */
+        InboxDocument: {
+            /** Format: uuid */
+            id: string;
+            title: string;
+        };
+        DocumentSubscription: {
+            subscribed: boolean;
         };
         /** @description What the cause adds. Never the text of a comment or a description. */
         InboxData: {
@@ -6355,6 +12728,27 @@ export interface components {
             fromStateName?: string;
             /** @description a state change */
             toStateName?: string;
+            /**
+             * @description a change_request notification
+             * @enum {string}
+             */
+            outcome?: "approved" | "changes_requested" | "merged" | "closed";
+            /**
+             * @description a project_follow notification (new_issue, issue_closed, update, description) or a document_update notification (edited, comment)
+             * @enum {string}
+             */
+            what?: "new_issue" | "issue_closed" | "update" | "description" | "edited" | "comment";
+            /**
+             * @description a project_follow notification with what issue_closed
+             * @enum {string}
+             */
+            stateType?: "completed" | "canceled";
+            /** @description a pulse_summary notification, the number of project updates */
+            updates?: number;
+            /** @description a pulse_summary notification, the number of projects */
+            projects?: number;
+            /** @description a pulse_summary notification, true for the weekly summary */
+            weekly?: boolean;
         };
         InboxNotificationList: {
             items: components["schemas"]["InboxNotification"][];
@@ -6364,10 +12758,42 @@ export interface components {
             /** Format: int64 */
             count: number;
         };
-        /** @description At least one of the two. */
+        /** @description At least one of the three. */
         NotificationPatch: {
             read?: boolean;
             archived?: boolean;
+            /**
+             * Format: date-time
+             * @description a time to snooze until; null wakes the row
+             */
+            snoozedUntil?: string | null;
+        };
+        NotificationDeleteReadInput: {
+            /** Format: date-time */
+            before: string;
+        };
+        NotificationDeleteReadResult: {
+            /** Format: int64 */
+            deleted: number;
+        };
+        ReminderInput: {
+            /** Format: date-time */
+            remindAt: string;
+        };
+        Reminder: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            targetType: "issue" | "project" | "document";
+            /** Format: uuid */
+            targetId: string;
+            /** Format: date-time */
+            remindAt: string;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        ReminderList: {
+            items: components["schemas"]["Reminder"][];
         };
         NotificationReadAllInput: {
             /** Format: date-time */
@@ -6514,12 +12940,12 @@ export interface components {
             /** Format: int64 */
             seq: number;
             /**
-             * @description project_status.* have entityType project_status (a reorder has the first id of the new order as entityId and the full order in the payload). org.updated, onboarding.step_changed, agent_guidance.updated, git_identity.removed (LAUN-199; payload userId and integrationId, never the handle) slack.updated (LAUN-198; legacy, no route emits it since LAUN-204, old feed rows keep it), chat_service.updated (LAUN-204; payload action, serviceId, kind, enabled and the event kinds, never the name, host or webhook URL) and push.updated (LAUN-197; payload configured only, never the relay URL or secret) have entityType org and the org id as entityId. member.access_changed (LAUN-225, decisions-T20 #48) has entityType member and the member's user id as entityId; only org admins read it; its payload holds ids and counts only (userId, teamAccess, teamIds, addedTeamIds, lostTeamIds, unassigned). product.updated is also archive and restore; product.teams_changed is a later change of the team set (a create with teams emits product.created only). cycle.created and cycle.completed come from the cycle job and have no actor (a Mark complete has the actor and payload reason manual; cycle.deleted has the actor); project.update_due comes from the update reminder job (LAUN-196), has no actor and holds ids and the due time only; so does the issue.updated of a rollover (payload reason: rollover) and the issue.updated and attachment.created of a GitLab webhook (payload source: gitlab)
+             * @description release.created, release.updated and release.deleted (LAUN-308, decisions-T119) have entityType release and the release id as entityId; the payload holds the release id, teamId, stageId and, on an update, the changed field names (name, version, stage, issues), never the name or the version; they read like the team. A change to the stage list is team.updated with releasePipeline in changes. The issue.updated of a stage move has the caller as the actor and payload source release and releaseId. customer.* (LAUN-287, decisions-T110) have entityType customer; every member reads them; the payload holds the id and the name (a merge adds mergedInto or mergedFrom), never notes. customer_request.* have entityType customer_request; the payload holds ids (id, customerId, issueId, projectId) and the changed field names only, never the text, the requester or the link; they read like the issue's team or the project, and every member when it has neither. dashboard.created, dashboard.updated and dashboard.deleted (LAUN-305, decisions-T120) are emitted for an org or team dashboard only (a personal dashboard emits nothing; a widget change is dashboard.updated), have entityType dashboard and the dashboard id as entityId, hold the dashboard id only, and read like the org (an org dashboard) or the team (a team dashboard). initiative.created, initiative.updated and initiative.deleted (LAUN-271, decisions-T99 #15) have entityType initiative; the payload holds the initiative id and, for updated, the changed field names (name, description, content, status, priority, owner, team, targetDate, emoji, labels, projects, resources, archived, parent) and the version, never a name, a project id, a label or a URL; they read like the initiative's lead team (org when it has none). issue.moved (LAUN-256, decisions-T93 #28) is emitted TWICE per move, once per team: direction out, scoped to the old team, and direction in, scoped to the new one; the payload holds id, identifier (the one in that team), teamId (that team), version and direction only, so a viewer of one team never reads the other team's id; nothing notifies. document_template.created, document_template.updated and document_template.deleted (LAUN-383, decisions-T144) have entityType document_template and the template id as entityId; the payload holds the template id and its team id (null for an org template) only, never the name or text; a team template reads like its team, an org template is org-wide, and nothing notifies. issue_template.created, issue_template.updated and issue_template.deleted (LAUN-255, decisions-T79) have entityType issue_template and the template id as entityId; the payload holds the template id and its team id (null for an org template) only, never the name or text; a team template reads like its team, an org template is org-wide, and nothing notifies. project_template.created, project_template.updated and project_template.deleted (LAUN-278, decisions-T98) have entityType project_template and the template id as entityId; the payload holds the template id and its team ids only, never the name or text; a viewer must see every team of the template, an org template is org-wide, and nothing notifies. project_dependency.created and project_dependency.deleted (LAUN-274, decisions-T76) have entityType project_dependency and the edge id as entityId; the payload holds the edge id, blockerId and blockedId only; only a viewer who sees every team of both projects reads them. project_resource.created, project_resource.updated and project_resource.deleted (LAUN-276, decisions-T69) have entityType project_resource and the resource id as entityId; project_resource.reordered has entityType project and the project id; the payload holds ids only (id, projectId), never the label or URL; all read like their project. view.created, view.updated and view.deleted (LAUN-253, decisions-T58) are emitted for a workspace view only (a personal view emits nothing), have entityType view and the view id as entityId, hold the view id only, and every member reads them. reaction.added and reaction.removed (LAUN-260, decisions-T48) have entityType reaction and the reaction id as entityId; the payload holds the reaction id, targetType (issue, comment or project_update), targetId and the emoji only, never text; they read like their target (an issue's team, a comment's issue or document, a project update's project), and nothing notifies. project_status.* have entityType project_status (a reorder has the first id of the new order as entityId and the full order in the payload). org.updated, onboarding.step_changed, agent_guidance.updated, git_identity.removed (LAUN-199; payload userId and integrationId, never the handle) slack.updated (LAUN-198; legacy, no route emits it since LAUN-204, old feed rows keep it), chat_service.updated (LAUN-204; payload action, serviceId, kind, enabled and the event kinds, never the name, host or webhook URL) and push.updated (LAUN-197; payload configured only, never the relay URL or secret) have entityType org and the org id as entityId. webhook.updated (LAUN-312, decisions-T90 #23) has entityType org and the org id as entityId; only org admins read it; its payload holds the action (created, updated, rotated, deleted), webhookId, teamId, enabled and the resource types, never the name, host, URL or secret. member.access_changed (LAUN-225, decisions-T20 #48) has entityType member and the member's user id as entityId; only org admins read it; its payload holds ids and counts only (userId, teamAccess, teamIds, addedTeamIds, lostTeamIds, unassigned). product.updated is also archive and restore; product.teams_changed is a later change of the team set (a create with teams emits product.created only). cycle.created and cycle.completed come from the cycle job and have no actor (a Mark complete has the actor and payload reason manual; cycle.deleted has the actor); pulse.due (LAUN-296, decisions-T87) comes from the Pulse job once per weekday 08:00 in the org time zone, has entityType org, the org id as entityId, no actor, org scope, and holds times only (dueAt, dailySince, and on a Monday weeklySince); project.update_due comes from the update reminder job (LAUN-196), has no actor and holds ids and the due time only; so does the issue.updated of a rollover (payload reason: rollover) and the issue.updated of a team automation (LAUN-257, decisions-T80; payload reason auto_close, with source system, or auto_archive, with changes archivedAt; nothing notifies; a manual archive or restore has the actor and reason archive or restore) and the issue.updated and attachment.created of a GitLab webhook (payload source: gitlab)
              * @enum {string}
              */
-            type: "issue.created" | "issue.updated" | "issue.deleted" | "comment.created" | "comment.updated" | "comment.deleted" | "relation.created" | "relation.deleted" | "label.created" | "team.created" | "team.updated" | "project.created" | "project.updated" | "project.deleted" | "team.deleted" | "cycle.deleted" | "milestone.created" | "milestone.updated" | "project_update.created" | "project.update_due" | "project_status.created" | "project_status.updated" | "project_status.deleted" | "project_status.reordered" | "document.created" | "document.updated" | "cycle.created" | "cycle.updated" | "cycle.completed" | "attachment.created" | "product.created" | "product.updated" | "product.deleted" | "product.teams_changed" | "project_label.created" | "project_label.updated" | "project_label.deleted" | "org.updated" | "onboarding.step_changed" | "agent_guidance.updated" | "slack.updated" | "chat_service.updated" | "push.updated" | "git_identity.removed" | "member.access_changed";
+            type: "issue.created" | "issue.updated" | "issue.deleted" | "issue.moved" | "comment.created" | "comment.updated" | "comment.deleted" | "relation.created" | "relation.deleted" | "label.created" | "label.updated" | "label.deleted" | "team.created" | "team.updated" | "project.created" | "project.updated" | "project.deleted" | "team.deleted" | "cycle.deleted" | "milestone.created" | "milestone.updated" | "milestone.deleted" | "milestone.converted" | "project_update.created" | "project_update.updated" | "project_update.deleted" | "project.update_due" | "project_status.created" | "project_status.updated" | "project_status.deleted" | "project_status.reordered" | "document.created" | "document.updated" | "cycle.created" | "cycle.updated" | "cycle.completed" | "attachment.created" | "attachment.deleted" | "product.created" | "product.updated" | "product.deleted" | "product.teams_changed" | "project_label.created" | "project_label.updated" | "project_label.deleted" | "org.updated" | "onboarding.step_changed" | "agent_guidance.updated" | "slack.updated" | "chat_service.updated" | "push.updated" | "git_identity.removed" | "member.access_changed" | "webhook.updated" | "reaction.added" | "reaction.removed" | "project.member_added" | "project.member_removed" | "view.created" | "view.updated" | "view.deleted" | "project_resource.created" | "project_resource.updated" | "project_resource.deleted" | "project_resource.reordered" | "project_dependency.created" | "project_dependency.deleted" | "issue_template.created" | "issue_template.updated" | "issue_template.deleted" | "document_template.created" | "document_template.updated" | "document_template.deleted" | "project_template.created" | "project_template.updated" | "project_template.deleted" | "initiative.created" | "initiative.updated" | "initiative.deleted" | "initiative_update.created" | "initiative_update.updated" | "initiative_update.deleted" | "pulse.due" | "dashboard.created" | "dashboard.updated" | "dashboard.deleted" | "customer.created" | "customer.updated" | "customer.deleted" | "customer_request.created" | "customer_request.updated" | "customer_request.deleted" | "release.created" | "release.updated" | "release.deleted";
             /** @enum {string} */
-            entityType: "issue" | "comment" | "relation" | "label" | "team" | "project" | "project_update" | "project_label" | "milestone" | "document" | "cycle" | "attachment" | "product" | "org" | "project_status" | "member";
+            entityType: "issue" | "comment" | "relation" | "label" | "team" | "project" | "project_update" | "project_label" | "milestone" | "document" | "cycle" | "attachment" | "product" | "org" | "project_status" | "member" | "reaction" | "view" | "project_member" | "project_resource" | "project_dependency" | "issue_template" | "document_template" | "project_template" | "dashboard" | "customer" | "customer_request" | "initiative" | "initiative_update" | "release";
             /** Format: uuid */
             entityId: string;
             actor: components["schemas"]["UserRef"] | null;
@@ -6608,11 +13034,18 @@ export interface components {
             /** Format: date-time */
             archivedAt: string | null;
             updateSchedule: components["schemas"]["ProjectUpdateSchedule"];
+            /** @description true when the project has a schedule, is open, and no update was posted since the previous due time (LAUN-280, decisions-T71) */
+            updateOverdue: boolean;
             /** @description the logo on the API (`GET .../projects/{project}/avatar?v=<version>`), or null (LAUN-22) */
             avatarUrl: string | null;
             /** @description one emoji as the project icon, or null (LAUN-232). Show the logo first, then the emoji, then a letter tile */
             emoji: string | null;
+            /** @description 1 urgent, 2 high, 3 medium, 4 low; null means none (LAUN-275). Not the issue's 0 for none */
+            priority: number | null;
+            /** @enum {string} */
+            priorityLabel: "Urgent" | "High" | "Medium" | "Low" | "No priority";
             issueCounts: components["schemas"]["ProjectIssueCounts"];
+            dependencies: components["schemas"]["ProjectDependencySummary"];
         };
         /** @description When the lead is reminded to post a project update (LAUN-196). Weekly: every `weekday` at `hour`; biweekly: every second week; monthly: the first `weekday` of the month. `hour` is in the org's time zone. With frequency none nothing is sent. */
         ProjectUpdateSchedule: {
@@ -6628,6 +13061,50 @@ export interface components {
             frequency?: "none" | "weekly" | "biweekly" | "monthly";
             weekday?: number;
             hour?: number;
+        };
+        /** @description The dependency edges of a project the caller sees (LAUN-274). An edge to a hidden project is not counted. `violated` counts the violated edges on either side. */
+        ProjectDependencySummary: {
+            /** @description projects this one blocks */
+            blocks: number;
+            /** @description projects that block this one */
+            blockedBy: number;
+            violated: number;
+        };
+        ProjectDependencyRef: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            state: components["schemas"]["ProjectState"];
+            emoji: string | null;
+            /** Format: date */
+            startDate: string | null;
+            /** Format: date */
+            targetDate: string | null;
+        };
+        /** @description One edge as the project in the path sees it. `violated` is true while both projects are open (not completed or canceled), both dates are set, and the blocked project starts before the blocking project's target date. */
+        ProjectDependency: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * @description blocks: the project in the path blocks `project`; blockedBy: `project` blocks it
+             * @enum {string}
+             */
+            type: "blocks" | "blockedBy";
+            project: components["schemas"]["ProjectDependencyRef"];
+            violated: boolean;
+            /** Format: date-time */
+            createdAt: string;
+            createdBy: components["schemas"]["UserRef"] | null;
+        };
+        ProjectDependencies: {
+            blocks: components["schemas"]["ProjectDependency"][];
+            blockedBy: components["schemas"]["ProjectDependency"][];
+        };
+        CreateProjectDependencyInput: {
+            /** @enum {string} */
+            type: "blocks" | "blockedBy";
+            /** Format: uuid */
+            projectId: string;
         };
         /** @description Live issue counts of a project (LAUN-170), by state type. Archived issues are not counted; sub-issues are. Only issues of teams the caller can see are counted (decisions-T20 #37). Progress is done / scope. */
         ProjectIssueCounts: {
@@ -6672,6 +13149,136 @@ export interface components {
             labelIds?: string[];
             /** @description one emoji as the icon (one emoji sequence, no control character); maxLength counts characters, the server limit is 32 BYTES of UTF-8; empty means none; anything else is 400 validation_failed (LAUN-232) */
             emoji?: string;
+            /** @description 1 urgent to 4 low; 0 or null means none (LAUN-275) */
+            priority?: number | null;
+            /**
+             * Format: uuid
+             * @description a project template the caller can read (LAUN-278, decisions-T98). Every field this request leaves out takes the template's value: description, content, emoji, status, lead, teams, labelIds (`[]` clears) and, when neither date is sent, the dates as offsets from today. The name is never taken. The preset milestones and issues are made too. An unknown, hidden or other-org template is 400
+             */
+            templateId?: string | null;
+        };
+        ProjectTemplateMilestone: {
+            name: string;
+            description: string;
+            /** @description days after the day the project is made */
+            targetOffsetDays?: number | null;
+        };
+        ProjectTemplateSubIssue: {
+            /**
+             * Format: uuid
+             * @description one of the template's teams
+             */
+            teamId: string;
+            title: string;
+            description: string;
+            priority?: number | null;
+            estimate?: number | null;
+            /**
+             * Format: uuid
+             * @description a state of teamId; a deleted or archived one falls back to the team default
+             */
+            stateId?: string | null;
+            /** Format: uuid */
+            assigneeId?: string | null;
+            labelIds?: string[] | null;
+            dueOffsetDays?: number | null;
+        };
+        ProjectTemplateIssue: {
+            /**
+             * Format: uuid
+             * @description one of the template's teams
+             */
+            teamId: string;
+            title: string;
+            description: string;
+            priority?: number | null;
+            estimate?: number | null;
+            /**
+             * Format: uuid
+             * @description a state of teamId; a deleted or archived one falls back to the team default
+             */
+            stateId?: string | null;
+            /** Format: uuid */
+            assigneeId?: string | null;
+            labelIds?: string[] | null;
+            /** @description the position in the template's milestones */
+            milestoneIndex?: number | null;
+            dueOffsetDays?: number | null;
+            /** @description one level; they take their parent's milestone */
+            subIssues?: components["schemas"]["ProjectTemplateSubIssue"][] | null;
+        };
+        ProjectTemplate: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: uuid
+             * @description the scope team; null: an org template
+             */
+            teamId: string | null;
+            teamKey: string | null;
+            name: string;
+            description: string;
+            content: string;
+            emoji: string | null;
+            /** Format: uuid */
+            statusId: string | null;
+            /** Format: uuid */
+            leadId: string | null;
+            startOffsetDays: number | null;
+            /** @description not before startOffsetDays */
+            targetOffsetDays: number | null;
+            teamIds: string[];
+            /** @description project labels */
+            labelIds: string[];
+            milestones: components["schemas"]["ProjectTemplateMilestone"][];
+            issues: components["schemas"]["ProjectTemplateIssue"][];
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        ProjectTemplateList: {
+            items: components["schemas"]["ProjectTemplate"][];
+        };
+        SaveProjectAsTemplateInput: {
+            /** @description team key or id; absent: an org template */
+            team?: string;
+            name: string;
+        };
+        ProjectTemplateInput: {
+            /** @description team key or id; absent: an org template */
+            team?: string;
+            name: string;
+            description?: string;
+            content?: string;
+            emoji?: string;
+            /** Format: uuid */
+            statusId?: string;
+            /** Format: uuid */
+            leadId?: string;
+            startOffsetDays?: number;
+            targetOffsetDays?: number;
+            teamIds?: string[];
+            labelIds?: string[];
+            milestones?: components["schemas"]["ProjectTemplateMilestone"][];
+            issues?: components["schemas"]["ProjectTemplateIssue"][];
+        };
+        /** @description absent = unchanged; null clears a nullable field or empties a set */
+        UpdateProjectTemplateInput: {
+            name?: string;
+            description?: string;
+            content?: string;
+            emoji?: string | null;
+            /** Format: uuid */
+            statusId?: string | null;
+            /** Format: uuid */
+            leadId?: string | null;
+            startOffsetDays?: number | null;
+            targetOffsetDays?: number | null;
+            teamIds?: string[] | null;
+            labelIds?: string[] | null;
+            milestones?: components["schemas"]["ProjectTemplateMilestone"][] | null;
+            issues?: components["schemas"]["ProjectTemplateIssue"][] | null;
         };
         /** @description absent = unchanged; null clears a nullable field */
         UpdateProjectInput: {
@@ -6700,6 +13307,8 @@ export interface components {
             labelIds?: string[] | null;
             /** @description one emoji as the icon (one emoji sequence, no control character); maxLength counts characters, the server limit is 32 BYTES of UTF-8; empty or null clears; anything else is 400 validation_failed. Emits project.updated with "emoji" in changes (LAUN-232) */
             emoji?: string | null;
+            /** @description 1 urgent to 4 low; 0 or null clears. Emits project.updated with "priority" in changes, never the value (LAUN-275) */
+            priority?: number | null;
         };
         ProjectLabelRef: {
             /** Format: uuid */
@@ -6746,7 +13355,259 @@ export interface components {
             nextCursor: components["schemas"]["NextCursor"];
         };
         /** @enum {string} */
+        InitiativeStatus: "proposed" | "planned" | "active" | "completed" | "canceled";
+        /** @description Computed over the non-archived projects the caller can see that are linked to the initiative or to a sub-initiative the caller sees (not archived); a hidden project or sub-initiative is never counted and a project linked twice counts once (decisions-T99 #13, #20, decisions-T145 #5, #6). Issue counts add the projects that are not canceled, over issues of teams the caller sees. Progress is done / scope. */
+        InitiativeRollup: {
+            projectCount: number;
+            /** @description the part of projectCount linked to this initiative itself */
+            directProjectCount: number;
+            states: {
+                backlog: number;
+                planned: number;
+                started: number;
+                paused: number;
+                completed: number;
+                canceled: number;
+            };
+            issueCounts: components["schemas"]["ProjectIssueCounts"];
+            /** @description The ACTIVE (started) visible projects by the health of their latest project update; `none` is no update yet (gray). Hidden projects are never counted (decisions-T136 #5). */
+            projectHealth: {
+                onTrack: number;
+                atRisk: number;
+                offTrack: number;
+                none: number;
+            };
+        };
+        Initiative: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            description: string;
+            /** @description markdown; cut to 400 characters in lists unless full=true */
+            content: string;
+            contentTruncated: boolean;
+            status: components["schemas"]["InitiativeStatus"];
+            /** @description 1 urgent to 4 low; null means none */
+            priority: number | null;
+            /** @enum {string} */
+            priorityLabel: "Urgent" | "High" | "Medium" | "Low" | "No priority";
+            owner: components["schemas"]["UserRef"] | null;
+            /** @description the lead team and the access boundary; null means org-level (visible to every member) */
+            team: components["schemas"]["TeamRef"] | null;
+            /** Format: date */
+            targetDate: string | null;
+            /** @description one emoji as the icon, or null */
+            emoji: string | null;
+            /** @description the health of the latest update; null when none was posted (LAUN-272, decisions-T136 #4) */
+            health: components["schemas"]["ProjectUpdateHealth"] | null;
+            /**
+             * Format: date-time
+             * @description when that update was posted
+             */
+            healthUpdatedAt: string | null;
+            /** @description the org-wide project labels (decisions-T28) on the initiative */
+            labels: components["schemas"]["ProjectLabelRef"][];
+            /**
+             * Format: uuid
+             * @description the parent initiative; null for a root, and also null when the parent is hidden from the caller (a hidden parent is never named; LAUN-273, decisions-T145 #5)
+             */
+            parentId: string | null;
+            /** @description the direct sub-initiatives the caller sees that are not archived */
+            childCount: number;
+            rollup: components["schemas"]["InitiativeRollup"];
+            /** @description send back as `version` on PATCH for compare-and-swap */
+            version: number;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            /** Format: date-time */
+            archivedAt: string | null;
+        };
+        InitiativeList: {
+            items: components["schemas"]["Initiative"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        CreateInitiativeInput: {
+            name: string;
+            description?: string;
+            content?: string;
+            status?: components["schemas"]["InitiativeStatus"];
+            /** @description 1 urgent to 4 low; 0 or null means none */
+            priority?: number | null;
+            /** @description username or `me`; must be a member of the org */
+            owner?: string;
+            /** @description the lead team: a key or id of a team of this org */
+            team?: string;
+            /** Format: date */
+            targetDate?: string;
+            /** @description one emoji as the icon; the server limit is 32 BYTES of UTF-8; empty means none */
+            emoji?: string;
+            /** @description project label ids of this org; an unknown id is 400 */
+            labelIds?: string[];
+            /** @description projects to link; an unknown or other-org id is 400 */
+            projectIds?: string[];
+            /**
+             * Format: uuid
+             * @description the parent initiative (LAUN-273); an unknown or other-org id is 400, a tree deeper than 5 levels is 409
+             */
+            parentId?: string;
+        };
+        /** @description absent = unchanged; null clears a nullable field */
+        UpdateInitiativeInput: {
+            /** @description compare-and-swap: 409 version_conflict when stale */
+            version?: number;
+            name?: string;
+            description?: string | null;
+            content?: string | null;
+            status?: components["schemas"]["InitiativeStatus"];
+            priority?: number | null;
+            /** @description username or `me`; null clears */
+            owner?: string | null;
+            /** @description the lead team; null makes the initiative org-level */
+            team?: string | null;
+            /** Format: date */
+            targetDate?: string | null;
+            emoji?: string | null;
+            /** @description replaces the set; null or [] clears */
+            labelIds?: string[] | null;
+            /**
+             * Format: uuid
+             * @description moves the initiative under another one; null makes it a root (LAUN-273). A parent that is the initiative itself or one of its own sub-initiatives, or that makes the tree deeper than 5 levels, is 409 conflict; an unknown or other-org id is 400. Emits `initiative.updated` with `parent` in `changes`.
+             */
+            parentId?: string | null;
+            addProjectIds?: string[];
+            removeProjectIds?: string[];
+            /** @description true archives (sets archivedAt), false restores */
+            archived?: boolean;
+        };
+        InitiativeResource: {
+            /** Format: uuid */
+            id: string;
+            label: string;
+            /** @description an absolute http or https URL of a link resource; the server never fetches it */
+            url: string | null;
+            document: {
+                /** Format: uuid */
+                id: string;
+                slug: string;
+                title: string;
+            } | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        InitiativeResourceList: {
+            items: components["schemas"]["InitiativeResource"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        /** @description exactly one of url and documentId */
+        CreateInitiativeResourceInput: {
+            /** @description required with url; defaults to the document title */
+            label?: string;
+            /** @description an absolute http or https URL with a host, no user info, no whitespace */
+            url?: string;
+            /** Format: uuid */
+            documentId?: string;
+        };
+        UpdateInitiativeResourceInput: {
+            label?: string;
+            /** @description link resources only */
+            url?: string;
+        };
+        /** @enum {string} */
         ProjectUpdateHealth: "on_track" | "at_risk" | "off_track";
+        ProjectMember: {
+            /** Format: uuid */
+            id: string;
+            username: string;
+            name: string;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        ProjectMemberList: {
+            items: components["schemas"]["ProjectMember"][];
+        };
+        AddProjectMemberInput: {
+            /** @description a username or `me` */
+            user: string;
+        };
+        ProjectGraph: {
+            /** Format: uuid */
+            projectId: string;
+            /** Format: date */
+            startDate: string | null;
+            /** Format: date */
+            targetDate: string | null;
+            points: components["schemas"]["GraphPoint"][];
+            weeks: components["schemas"]["GraphWeek"][];
+            breakdown: components["schemas"]["GraphBreakdown"];
+            prediction: components["schemas"]["Prediction"];
+        };
+        GraphPoint: {
+            /** Format: date */
+            date: string;
+            /** Format: int64 */
+            scopePoints: number;
+            /** Format: int64 */
+            startedPoints: number;
+            /** Format: int64 */
+            completedPoints: number;
+            /** Format: int64 */
+            scopeCount: number;
+            /** Format: int64 */
+            startedCount: number;
+            /** Format: int64 */
+            completedCount: number;
+            /**
+             * Format: int64
+             * @description Points that left scope since the previous point
+             */
+            scopeDrop: number;
+        };
+        GraphWeek: {
+            /**
+             * Format: date
+             * @description The Monday of the week
+             */
+            weekStart: string;
+            /** Format: int64 */
+            completedPoints: number;
+        };
+        BreakdownRow: {
+            /**
+             * Format: uuid
+             * @description The user or label id; null for no assignee or no label
+             */
+            id: string | null;
+            name: string;
+            username: string | null;
+            color: string | null;
+            /** Format: int32 */
+            scope: number;
+            /** Format: int32 */
+            completed: number;
+            /** Format: int32 */
+            percent: number;
+        };
+        GraphBreakdown: {
+            assignees: components["schemas"]["BreakdownRow"][];
+            labels: components["schemas"]["BreakdownRow"][];
+        };
+        Prediction: {
+            /** @enum {string} */
+            status: "ready" | "not_enough_data" | "no_velocity" | "complete" | "inactive";
+            /** @description Completed points per week; recent weeks weigh more */
+            velocity: number | null;
+            remainingPoints: number | null;
+            /** Format: date */
+            optimistic: string | null;
+            /** Format: date */
+            expected: string | null;
+            /** Format: date */
+            pessimistic: string | null;
+        };
         ProjectUpdate: {
             /** Format: uuid */
             id: string;
@@ -6757,15 +13618,147 @@ export interface components {
             body: string;
             /** Format: date-time */
             createdAt: string;
+            /**
+             * Format: date-time
+             * @description time of the last edit; null when never edited (LAUN-280)
+             */
+            editedAt: string | null;
+            /** @description true once an edit changed the health word (LAUN-280, decisions-T71) */
+            editedHealthChanged: boolean;
+            reactions: components["schemas"]["ReactionGroups"];
+        };
+        InitiativeUpdate: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            initiativeId: string;
+            author: components["schemas"]["UserRef"] | null;
+            health: components["schemas"]["ProjectUpdateHealth"];
+            /** @description markdown */
+            body: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            editedAt: string | null;
+            editedHealthChanged: boolean;
+        };
+        CreateInitiativeUpdateInput: {
+            health: components["schemas"]["ProjectUpdateHealth"];
+            body?: string;
+        };
+        EditInitiativeUpdateInput: {
+            health?: components["schemas"]["ProjectUpdateHealth"];
+            body?: string;
+        };
+        InitiativeUpdateList: {
+            items: components["schemas"]["InitiativeUpdate"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        EditProjectUpdateInput: {
+            health?: components["schemas"]["ProjectUpdateHealth"];
+            body?: string;
         };
         ProjectUpdateList: {
             items: components["schemas"]["ProjectUpdate"][];
             nextCursor: components["schemas"]["NextCursor"];
         };
+        /**
+         * @description A project update (`kind` project: `projectId` and `project` are set) or
+         *     an initiative update (`kind` initiative: `initiativeId` and
+         *     `initiative` are set, `reactions` is empty). Only items of projects and
+         *     initiatives the caller sees (LAUN-367).
+         */
+        PulseItem: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "project" | "initiative";
+            /** Format: uuid */
+            projectId?: string;
+            project?: components["schemas"]["PulseProject"];
+            /** Format: uuid */
+            initiativeId?: string;
+            initiative?: components["schemas"]["PulseInitiative"];
+            author: components["schemas"]["UserRef"] | null;
+            health: components["schemas"]["ProjectUpdateHealth"];
+            body: string;
+            /** Format: date-time */
+            createdAt: string;
+            reactions: components["schemas"]["ReactionGroups"];
+        };
+        PulseProject: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        PulseInitiative: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        PulseList: {
+            items: components["schemas"]["PulseItem"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        /** @enum {string} */
+        PulseCadence: "never" | "weekdays" | "mondays";
+        PulseSettings: {
+            /** @description the caller's own choice; null follows the org default */
+            cadence: components["schemas"]["PulseCadence"] | null;
+            effectiveCadence: components["schemas"]["PulseCadence"];
+            orgDefault: components["schemas"]["PulseCadence"];
+            /** @description the org's summary hour, wall clock in the org time zone */
+            dueHour: number;
+            /**
+             * @description always shows the sidebar entry; badge shows it only with an unseen count; never hides it
+             * @enum {string}
+             */
+            sidebar: "always" | "badge" | "never";
+            /** @description updates of projects the caller leads, follows or is a member of, and of initiatives the caller owns, by other people, since the seen mark (no mark: the last 7 days) */
+            unseen: number;
+        };
+        PutPulseSettingsInput: {
+            cadence?: components["schemas"]["PulseCadence"] | null;
+            /** @enum {string} */
+            sidebar?: "always" | "badge" | "never";
+        };
+        PutPulseDefaultInput: {
+            cadence?: components["schemas"]["PulseCadence"];
+            dueHour?: number;
+        };
         CreateProjectUpdateInput: {
             health: components["schemas"]["ProjectUpdateHealth"];
             /** @description text body, shown as plain text by the web app; agents may write markdown */
             body?: string;
+        };
+        ProjectResource: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            projectId: string;
+            label: string;
+            /** @description absolute http or https URL; shown as a plain link, never fetched */
+            url: string;
+            sortOrder: number;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        ProjectResourceList: {
+            items: components["schemas"]["ProjectResource"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        CreateProjectResourceInput: {
+            label: string;
+            url: string;
+        };
+        UpdateProjectResourceInput: {
+            label?: string;
+            url?: string;
+        };
+        ReorderProjectResourcesInput: {
+            ids: string[];
         };
         Milestone: {
             /** Format: uuid */
@@ -6783,6 +13776,8 @@ export interface components {
             updatedAt: string;
             /** Format: date-time */
             archivedAt: string | null;
+            /** @description live counts of the milestone's issues (LAUN-279), as a project's: progress is done / scope */
+            issueCounts: components["schemas"]["ProjectIssueCounts"];
         };
         MilestoneList: {
             items: components["schemas"]["Milestone"][];
@@ -6851,6 +13846,23 @@ export interface components {
             /** @description RFC 3339 time or YYYY-MM-DD team day; only for a cycle that has not ended */
             endsAt?: string;
         };
+        CycleCapacity: {
+            /** Format: uuid */
+            cycleId: string;
+            /** @enum {string} */
+            status: "upcoming" | "active" | "completed";
+            /** @enum {string} */
+            unit: "points" | "issues";
+            /** Format: int64 */
+            planned: number;
+            /** @description average completed load of the last historyCycles completed cycles; null with none */
+            velocity: number | null;
+            historyCycles: number;
+            /** @description velocity minus planned; negative when over; null with no velocity */
+            remaining: number | null;
+            /** @enum {string} */
+            verdict: "fits" | "over" | "unknown";
+        };
         /**
          * @description One day of a burn-up: the issues in the cycle (not archived) when the
          *     row was last written, counted by state type. scopeCount and
@@ -6888,6 +13900,69 @@ export interface components {
             items: components["schemas"]["CycleSnapshot"][];
             nextCursor: components["schemas"]["NextCursor"];
         };
+        SearchSegment: {
+            text: string;
+            match: boolean;
+        };
+        SearchHit: {
+            /** @enum {string} */
+            type: "issue" | "project" | "document";
+            /** Format: uuid */
+            id: string;
+            /** @description issues: ORB-12 */
+            identifier: string | null;
+            /** @description documents */
+            slug: string | null;
+            /** @description issue title, project name, document title */
+            title: string;
+            /** @description issue state name; project state */
+            state: string | null;
+            /** @description issue state type */
+            stateType: string | null;
+            /** @description issues */
+            teamKey: string | null;
+            archived: boolean;
+            /** @enum {string} */
+            matchedIn: "identifier" | "title" | "description" | "comment";
+            /** @description plain-text segments of the text named by `matchedIn`; empty when `matchedIn` is `title` */
+            snippet: components["schemas"]["SearchSegment"][];
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        SearchPage: {
+            items: components["schemas"]["SearchHit"][];
+            nextCursor: components["schemas"]["NextCursor"];
+        };
+        RecentQuery: {
+            query: string;
+            /** Format: date-time */
+            usedAt: string;
+        };
+        RecentIssue: {
+            /** Format: uuid */
+            id: string;
+            identifier: string;
+            title: string;
+            state: string;
+            stateType: string;
+            stateColor: string;
+            teamKey: string;
+            /** Format: date-time */
+            usedAt: string;
+        };
+        Recents: {
+            queries: components["schemas"]["RecentQuery"][];
+            issues: components["schemas"]["RecentIssue"][];
+        };
+        RecentInput: {
+            /** @enum {string} */
+            kind: "query" | "issue";
+            query?: string;
+            /** Format: uuid */
+            issueId?: string;
+        };
         Document: {
             /** Format: uuid */
             id: string;
@@ -6897,8 +13972,31 @@ export interface components {
             contentTruncated: boolean;
             /** @description stable: made once from the first title; GET accepts it in place of the id */
             slug: string;
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description the parent project; at most one of projectId, teamId, issueId, cycleId and initiativeId is set
+             */
             projectId: string | null;
+            /**
+             * Format: uuid
+             * @description the parent team
+             */
+            teamId: string | null;
+            /**
+             * Format: uuid
+             * @description the parent issue (the document is visible to those who see the issue's team)
+             */
+            issueId: string | null;
+            /**
+             * Format: uuid
+             * @description the parent cycle (visible to those who see the cycle's team)
+             */
+            cycleId: string | null;
+            /**
+             * Format: uuid
+             * @description the parent initiative (visible when it has no lead team or the caller sees the lead team, LAUN-382)
+             */
+            initiativeId: string | null;
             creator: components["schemas"]["UserRef"] | null;
             /** @description send back as `version` on PATCH for compare-and-swap */
             version: number;
@@ -6921,6 +14019,31 @@ export interface components {
              * @description a project of this org
              */
             projectId?: string;
+            /**
+             * Format: uuid
+             * @description a team of this org that the caller sees; at most one parent in all
+             */
+            teamId?: string;
+            /**
+             * Format: uuid
+             * @description an issue of this org that the caller sees
+             */
+            issueId?: string;
+            /**
+             * Format: uuid
+             * @description a cycle of this org that the caller sees
+             */
+            cycleId?: string;
+            /**
+             * Format: uuid
+             * @description an initiative of this org that the caller sees (no lead team, or a visible one)
+             */
+            initiativeId?: string;
+            /**
+             * Format: uuid
+             * @description LAUN-383 (decisions-T144): a document template; its content fills an empty `content` (an explicit content wins; the title is never taken). An unknown, hidden or other-org template is 400
+             */
+            templateId?: string;
         };
         /** @description absent = unchanged; null clears a nullable field */
         UpdateDocumentInput: {
@@ -6930,6 +14053,17 @@ export interface components {
             content?: string | null;
             /** Format: uuid */
             projectId?: string | null;
+            /** Format: uuid */
+            teamId?: string | null;
+            /** Format: uuid */
+            issueId?: string | null;
+            /**
+             * Format: uuid
+             * @description the five parent fields: two set after the change is a 400; to move a document send the new parent and null for the old one
+             */
+            cycleId?: string | null;
+            /** Format: uuid */
+            initiativeId?: string | null;
         };
         Token: {
             /** Format: uuid */
@@ -6949,6 +14083,8 @@ export interface components {
             lastUsedAt: string | null;
             /** Format: date-time */
             revokedAt: string | null;
+            /** @description team keys the token is limited to (sorted), or null for no limit (LAUN-300, decisions-T67). The token sees the teams of its owner that are also listed; everything else is 404, as for a member without that team. Fixed at creation. An empty list is a limited token whose teams were all deleted: it sees no team. */
+            teams: string[] | null;
         };
         Session: {
             /** Format: uuid */
@@ -6989,11 +14125,19 @@ export interface components {
             /** @description keys or ids of teams of this org; required and non-empty for selected, refused for all */
             teams?: string[];
         };
+        AgentPatch: {
+            /** @description display name, trimmed */
+            name?: string;
+            /** @description false deactivates (tokens refused), true reactivates */
+            active?: boolean;
+        };
         TokenInput: {
             name: string;
             scopes: components["schemas"]["Scope"][];
             /** @description the caller's username or an agent user's (403 for another human); default the caller. admin scope needs an org admin, and is refused (403) from a web session. */
             user?: string;
+            /** @description limit the token to these teams (keys or ids of teams the caller sees; 400 for an unknown or hidden team). Leave it out for no limit. A limited token sees the teams of its owner that are also listed here, never more, and cannot have the admin scope (400). It cannot be edited: make a new token (LAUN-300, decisions-T67). */
+            teams?: string[];
             /** @description REQUIRED (1-365) for an agent user and for any request from a web session; optional (1-3650) for a human from a bearer token. Cut to a bearer caller token's own expiry. */
             expiresInDays?: number;
         };
@@ -7796,6 +14940,35 @@ export interface components {
             email: string;
             code: string;
         };
+        EmailChangeStatus: {
+            pending: boolean;
+            newEmail?: string;
+            /** Format: date-time */
+            expiresAt?: string;
+            newAddressConfirmed?: boolean;
+            oldAddressApproved?: boolean;
+        };
+        EmailChangeRequest: {
+            email: string;
+        };
+        EmailChangeConfirmRequest: {
+            code: string;
+        };
+        EmailChangeConfirmResponse: {
+            /** @enum {string} */
+            status: "applied" | "waiting_for_old_address";
+        };
+        EmailChangeOldAddressRequest: {
+            token: string;
+            /** @enum {string} */
+            action: "show" | "approve" | "cancel";
+        };
+        EmailChangeOldAddressResponse: {
+            /** @enum {string} */
+            status: "pending" | "approved" | "applied" | "cancelled";
+            /** @description Only for action show: the new address with its local part masked (j***@example.com). */
+            newEmailMasked?: string;
+        };
         /** @enum {string} */
         SignupRequestStatus: "pending" | "approved" | "rejected" | "expired";
         /**
@@ -8123,7 +15296,7 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description conflict, destination_busy, version_conflict, stale_placement, idempotency_key_reused, idempotency_in_progress, idempotency_outcome_unknown, integration_limit, encryption_unavailable, public_url_required, integration_exists, secret_in_use, secret_hash_only, repos_mapped, integration_changed, team_in_use, cycle_conflict, cycle_in_use, status_in_use or status_last_of_kind */
+        /** @description conflict, destination_busy, version_conflict, stale_placement, idempotency_key_reused, idempotency_in_progress, idempotency_outcome_unknown, integration_limit, encryption_unavailable, public_url_required, integration_exists, secret_in_use, secret_hash_only, repos_mapped, integration_changed, team_in_use, cycle_conflict, cycle_in_use, status_in_use, status_last_of_kind, state_in_use or state_last_of_type */
         Conflict: {
             headers: {
                 [name: string]: unknown;
@@ -8134,8 +15307,12 @@ export interface components {
         };
     };
     parameters: {
+        /** @description outbound webhook id (uuid) */
+        OutboundWebhook: string;
         /** @description chat service id (uuid) */
         ChatService: string;
+        /** @description favorite id (uuid) */
+        Favorite: string;
         /** @description personal webhook id (uuid) */
         PersonalWebhook: string;
         /** @description org slug */
@@ -8144,6 +15321,8 @@ export interface components {
         Team: string;
         /** @description product slug (lower case) or its canonical 36-character id; no Linear id resolves */
         Product: string;
+        /** @description customer id (uuid) */
+        Customer: string;
         /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
         Issue: string;
         /** @description document id or slug */
@@ -8382,12 +15561,6 @@ export interface operations {
         requestBody: {
             content: {
                 "application/octet-stream": string;
-                "multipart/form-data": {
-                    /** @description must be the FIRST part when sent */
-                    passphrase?: string;
-                    /** Format: binary */
-                    file: string;
-                };
             };
         };
         responses: {
@@ -8515,6 +15688,217 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+        };
+    };
+    getMyEmailChange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmailChangeStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    requestEmailChange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "email": "ann@new.example.com"
+                 *     }
+                 */
+                "application/json": components["schemas"]["EmailChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            /** @description login_unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    cancelMyEmailChange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    resendMyEmailChangeLink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
+            /** @description login_unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    confirmMyEmailChange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "code": "123456"
+                 *     }
+                 */
+                "application/json": components["schemas"]["EmailChangeConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Confirmed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmailChangeConfirmResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            /** @description invalid_code, or no valid credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
+            /** @description login_unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    decideEmailChangeOldAddress: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EmailChangeOldAddressRequest"];
+            };
+        };
+        responses: {
+            /** @description Done */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmailChangeOldAddressResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            /** @description invalid_code */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description unsupported_media_type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            429: components["responses"]["TooManyRequests"];
         };
     };
     getMyPreferences: {
@@ -8735,6 +16119,60 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+        };
+    };
+    exportOrgData: {
+        parameters: {
+            query?: {
+                format?: "json" | "csv";
+                /**
+                 * @description A team key or id: only that team's issues, comments and cycles, and the
+                 *     projects that have it. A hidden or unknown team is `400 validation_failed`.
+                 */
+                team?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The file (`Content-Disposition: attachment`) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        org: string;
+                        /** Format: date-time */
+                        exportedAt: string;
+                        issues: {
+                            [key: string]: unknown;
+                        }[];
+                        comments: {
+                            [key: string]: unknown;
+                        }[];
+                        projects: {
+                            [key: string]: unknown;
+                        }[];
+                        cycles: {
+                            [key: string]: unknown;
+                        }[];
+                    };
+                    "application/zip": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["Error"];
         };
     };
     getAgentGuidance: {
@@ -9036,6 +16474,305 @@ export interface operations {
             };
         };
     };
+    listWebhooks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The webhooks, oldest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebhookCreate"];
+            };
+        };
+        responses: {
+            /** @description The webhook and its signing secret (shown once) */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookCreated"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description unsupported_media_type (the body must be application/json) */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    getWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The webhook */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Webhook"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebhookPatch"];
+            };
+        };
+        responses: {
+            /** @description The webhook after the write */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Webhook"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description unsupported_media_type (the body must be application/json) */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    rotateWebhookSecret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The webhook and its new secret (shown once) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookCreated"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listWebhookDeliveries: {
+        parameters: {
+            query?: {
+                limit?: number;
+                state?: "pending" | "sending" | "sent" | "skipped" | "dead";
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The deliveries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookDeliveryList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    redeliverWebhookDelivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+                /** @description delivery id (uuid) */
+                delivery: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The delivery, now pending */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookDelivery"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    testWebhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description outbound webhook id (uuid) */
+                webhook: components["parameters"]["OutboundWebhook"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Delivered */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatTestResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            /** @description chat_send_failed: the receiver refused or could not be reached; the message holds a fixed word */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     getPush: {
         parameters: {
             query?: never;
@@ -9243,6 +16980,148 @@ export interface operations {
                 org: components["parameters"]["Org"];
                 /** @description a UUID the app chose and keeps */
                 device: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listFavorites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The favorites */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FavoriteList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addFavorite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FavoriteInput"];
+            };
+        };
+        responses: {
+            /** @description Already a favorite */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Favorite"];
+                };
+            };
+            /** @description The new favorite */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Favorite"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description unsupported_media_type (the body must be application/json) */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    orderFavorites: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FavoriteOrderInput"];
+            };
+        };
+        responses: {
+            /** @description The favorites, in the new order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FavoriteList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description unsupported_media_type (the body must be application/json) */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    deleteFavorite: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description favorite id (uuid) */
+                favorite: components["parameters"]["Favorite"];
             };
             cookie?: never;
         };
@@ -9643,6 +17522,8 @@ export interface operations {
             /** @description Deleted */
             204: {
                 headers: {
+                    /** @description how many old identifiers stopped resolving with the team */
+                    "Launchpad-Old-Identifiers-Ended"?: number;
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -9689,7 +17570,10 @@ export interface operations {
     };
     listTeamStates: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description true also lists archived states (with `archivedAt`) */
+                includeArchived?: boolean;
+            };
             header?: never;
             path: {
                 /** @description org slug */
@@ -9712,6 +17596,156 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    createTeamState: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateWorkflowStateInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowState"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    reorderTeamStates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReorderWorkflowStatesInput"];
+            };
+        };
+        responses: {
+            /** @description States in the new order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowStateList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteTeamState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                state: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    updateTeamState: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                state: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateWorkflowStateInput"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowState"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     listTeamProducts: {
@@ -9797,6 +17831,811 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listRecurringIssues: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The schedules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringIssueList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createRecurringIssue: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRecurringIssueInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringIssue"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteRecurringIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                /** @description the recurring issue id */
+                recurring: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateRecurringIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                /** @description the recurring issue id */
+                recurring: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRecurringIssueInput"];
+            };
+        };
+        responses: {
+            /** @description The schedule after the write */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringIssue"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getTriageRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageRules"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putTriageRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriageRulesInput"];
+            };
+        };
+        responses: {
+            /** @description The rules after the write */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageRules"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    previewTriageRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriagePreviewInput"];
+            };
+        };
+        responses: {
+            /** @description The dry-run result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriagePreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getTriageSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageSettings"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putTriageSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriageSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description The settings after the write */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageSettings"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listInboundHooks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The hooks */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboundHookList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createInboundHook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboundHookInput"];
+            };
+        };
+        responses: {
+            /** @description The hook and its secret */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboundHookSecret"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteInboundHook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                hook: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    patchInboundHook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                hook: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboundHookPatch"];
+            };
+        };
+        responses: {
+            /** @description The hook (with `secret` when it was rotated) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboundHook"] | components["schemas"]["InboundHookSecret"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getReleasePipeline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The stages */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleasePipeline"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putReleasePipeline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReleasePipelineInput"];
+            };
+        };
+        responses: {
+            /** @description The stages after the write */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleasePipeline"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listReleases: {
+        parameters: {
+            query?: {
+                stageId?: string;
+                /** @description more than 200 is 400 validation_failed */
+                limit?: number;
+                /** @description opaque; take it from `nextCursor` of the page before, with the same `stageId`. Not a cursor of another list: `400 validation_failed` */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The releases; nextCursor is set while more remain (keyset on created_at and id); a malformed cursor is 400 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createRelease: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateReleaseInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Release"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    syncRelease: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SyncReleaseInput"];
+            };
+        };
+        responses: {
+            /** @description The release existed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncReleaseResult"];
+                };
+            };
+            /** @description The release is new */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncReleaseResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getRelease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                release: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The release */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseDetail"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteRelease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                release: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateRelease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                release: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateReleaseInput"];
+            };
+        };
+        responses: {
+            /** @description The release after the write */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseDetail"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    linkReleaseIssues: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                release: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReleaseIssuesInput"];
+            };
+        };
+        responses: {
+            /** @description The release after the write */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReleaseDetail"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    unlinkReleaseIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description team key (any case), id, or the Linear id of an imported team */
+                team: components["parameters"]["Team"];
+                release: string;
+                /** @description an identifier of this team, like ORB-12 */
+                issue: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unlinked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -10141,6 +18980,229 @@ export interface operations {
             409: components["responses"]["Conflict"];
         };
     };
+    deleteLabel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                label: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateLabel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                label: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateLabelInput"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Label"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listProjectTemplates: {
+        parameters: {
+            query?: {
+                team?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Templates, org templates first, then by team and name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectTemplateList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createProjectTemplate: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectTemplateInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectTemplate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getProjectTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The template */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectTemplate"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteProjectTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateProjectTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProjectTemplateInput"];
+            };
+        };
+        responses: {
+            /** @description The template */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectTemplate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
     listProjectLabels: {
         parameters: {
             query?: never;
@@ -10276,11 +19338,557 @@ export interface operations {
             409: components["responses"]["Conflict"];
         };
     };
+    listInitiatives: {
+        parameters: {
+            query?: {
+                /** @description comma-separated: proposed, planned, active, completed, canceled */
+                status?: string;
+                /** @description username, `me`, or `none` */
+                owner?: string;
+                /** @description the lead team: key or id */
+                team?: string;
+                /** @description a project label id or name; a group matches the labels in it too */
+                label?: string;
+                /** @description only initiatives that hold this project (LAUN-387); a project the caller cannot see, or a made-up id, matches none */
+                project?: string;
+                /** @description an initiative id: its direct sub-initiatives; or `none`: the initiatives that show no parent (roots, and children of a parent the caller cannot see). A hidden or made-up parent id matches none (LAUN-273) */
+                parent?: string;
+                /** @description substring of the name */
+                query?: string;
+                includeArchived?: boolean;
+                full?: boolean;
+                limit?: components["parameters"]["Limit"];
+                /** @description opaque; take it from `nextCursor`. Only valid with the same `orderBy`. */
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitiativeList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createInitiative: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateInitiativeInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Initiative"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getInitiative: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The initiative */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Initiative"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteInitiative: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    updateInitiative: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateInitiativeInput"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Initiative"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listInitiativeProjects: {
+        parameters: {
+            query?: {
+                /** @description only the projects linked to this initiative itself, not to its sub-initiatives */
+                initiativeDirect?: boolean;
+                state?: string;
+                lead?: string;
+                team?: string;
+                label?: string;
+                priority?: string;
+                query?: string;
+                includeArchived?: boolean;
+                full?: boolean;
+                limit?: components["parameters"]["Limit"];
+                /** @description opaque; take it from `nextCursor`. Only valid with the same `orderBy`. */
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listInitiativeResources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The resources */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitiativeResourceList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createInitiativeResource: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateInitiativeResourceInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitiativeResource"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deleteInitiativeResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+                resource: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateInitiativeResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+                resource: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateInitiativeResourceInput"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitiativeResource"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listInitiativeUpdates: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["Limit"];
+                /** @description opaque; take it from `nextCursor`. Only valid with the same `orderBy`. */
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitiativeUpdateList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createInitiativeUpdate: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateInitiativeUpdateInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitiativeUpdate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getInitiativeUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Initiative update */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitiativeUpdate"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteInitiativeUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    editInitiativeUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                initiative: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EditInitiativeUpdateInput"];
+            };
+        };
+        responses: {
+            /** @description The updated initiative update */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InitiativeUpdate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
     listIssues: {
         parameters: {
             query?: {
-                /** @description username, `me`, or `none` */
+                /** @description username, `me`, or `none`. `me` from an agent token also matches the issues delegated to the agent (LAUN-265) */
                 assignee?: string;
+                /** @description agent username, `me`, or `none` (LAUN-265) */
+                delegate?: string;
+                /** @description username or `me`: the issues the caller (or that user) created, by hand or through an integration (LAUN-292) */
+                createdBy?: string;
+                /** @description `me`: the issues the caller holds a stored `subscribed` row for (a muted row, or the implicit creator, assignee and commenter reasons, do not count). An agent has no rows, so it gets none (LAUN-292) */
+                subscriber?: "me";
+                /** @description `me`: the issues assigned to the caller now, that the caller commented on, where the caller is mentioned (a stored `mentioned` subscription), or whose change request the caller's linked git handle wrote (a claim that picks rows only, T57 #1). Use with `orderBy=updatedAt` for the Activity list (LAUN-292) */
+                involved?: "me";
+                /** @description `hide`: leave out the issues the caller has an active triage snooze on; `only`: list just those (LAUN-281). An agent token with this parameter is `403` */
+                triageSnoozed?: "hide" | "only";
+                /** @description `true`: the issues with an open blocker (a `blocks` relation from an issue that is not completed, canceled or archived) in a team the caller sees; `false`: the others (LAUN-292) */
+                blocked?: boolean;
                 /** @description state names or ids, comma-separated */
                 state?: string;
                 /** @description comma-separated */
@@ -10293,6 +19901,8 @@ export interface operations {
                 label?: string;
                 /** @description project id or name, or `none` for the issues in no project (a project named none: use its id) */
                 project?: string;
+                /** @description milestone id, or `none` for the issues in no milestone (LAUN-279). Another value is 400. The id of a milestone the caller cannot see, or of no milestone, gives the empty list */
+                milestone?: string;
                 /** @description cycle number, `active`, a cycle id, or the Linear id of an imported cycle */
                 cycle?: string;
                 /** @description parent identifier or id */
@@ -10304,16 +19914,25 @@ export interface operations {
                 createdAt?: string;
                 /** @description lower bound: ISO-8601 duration (`-P1D`) or timestamp */
                 updatedAt?: string;
+                /** @description LAUN-257: upper bound on updatedAt (exclusive): ISO-8601 duration or timestamp. The automation warning counts with it. */
+                updatedBefore?: string;
                 /**
                  * @description `manual` is the stored board order: ascending `sortOrder`, then id. Ranks are per column
                  *     (team + state), so use it with one `team` and one `state` (a list over several columns
-                 *     interleaves them by rank). `updatedAt` and `createdAt` are newest first.
+                 *     interleaves them by rank). `updatedAt` and `createdAt` are newest first. `customerRequests` (the number of requests attached to the issue) and `customerRevenue` (the summed revenue of the distinct customers of those requests) are largest first, then by id (LAUN-394, T143); only requests of issues the caller sees count.
                  */
-                orderBy?: "updatedAt" | "createdAt" | "manual";
+                orderBy?: "updatedAt" | "createdAt" | "manual" | "archivedAt" | "customerRequests" | "customerRevenue";
                 /** @description `manual` is the same as `orderBy=manual`; no other value */
                 sort?: "manual";
                 includeArchived?: boolean;
+                /** @description LAUN-257: only archived issues (the archive view); wins over includeArchived */
+                archived?: boolean;
                 full?: boolean;
+                /**
+                 * @description LAUN-288: the typed filter (`IssueFilter`) as JSON text (a string; the schema is `IssueFilter`). It narrows the other
+                 *     parameters (AND). Up to 16 KiB; use `POST .../issues/search` for a longer one.
+                 */
+                filter?: string;
                 limit?: components["parameters"]["Limit"];
                 /** @description opaque; take it from `nextCursor`. Only valid with the same `orderBy`. */
                 cursor?: components["parameters"]["Cursor"];
@@ -10390,6 +20009,293 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getInsights: {
+        parameters: {
+            query?: {
+                /** @description `estimate` is the sum of estimates (issues with none are left out); `cycleTime` is started to completed; `leadTime` is created to completed; `triageTime` is created to the first leaving of a Triage-type state; `age` is now minus created for issues that are not completed or canceled. Times are in seconds. */
+                measure?: "count" | "estimate" | "cycleTime" | "leadTime" | "triageTime" | "age";
+                /** @description the x axis. `label`: an issue in two labels counts in both groups (the total counts it once). `state` groups by lower-cased state name across teams; use `stateType` to compare teams. `created` and `completed` are periods; `completed` leaves out issues that are not completed. */
+                slice?: "none" | "team" | "state" | "stateType" | "assignee" | "creator" | "label" | "project" | "milestone" | "cycle" | "priority" | "created" | "completed";
+                /** @description the colour; the same set as `slice`, and it must differ from it. At most 20 segments (the most populated). */
+                segment?: "none" | "team" | "state" | "stateType" | "assignee" | "creator" | "label" | "project" | "milestone" | "cycle" | "priority" | "created" | "completed";
+                /** @description the period of `created` and `completed`; weeks start on Monday; in the org time zone, or in `timeZone` */
+                bucket?: "day" | "week" | "month";
+                /** @description running totals over a `created` or `completed` slice */
+                cumulative?: boolean;
+                /** @description also return one point per issue (needs `cycleTime`, `leadTime`, `triageTime` or `age`) */
+                points?: boolean;
+                /** @description LAUN-426: an IANA zone for the periods of `created` and `completed` (a person's own zone). The default is the org zone. An unknown name is `400`. The answer's `timeZone` names the zone used. It changes the period keys only: team access and every filter are the same. */
+                timeZone?: string;
+                /** @description created at or after: ISO-8601 duration, timestamp or date (UTC) */
+                createdFrom?: string;
+                /** @description created before (exclusive); must be after createdFrom */
+                createdTo?: string;
+                /** @description completed at or after; leaves out issues that are not completed */
+                completedFrom?: string;
+                /** @description completed before (exclusive) */
+                completedTo?: string;
+                /** @description as `listIssues` */
+                assignee?: string;
+                /** @description as `listIssues` */
+                createdBy?: string;
+                /** @description as `listIssues` */
+                subscriber?: "me";
+                /** @description as `listIssues` */
+                involved?: "me";
+                /** @description as `listIssues` */
+                blocked?: boolean;
+                /** @description as `listIssues` */
+                state?: string;
+                /** @description comma-separated; works across teams whose states have other names */
+                stateType?: string;
+                /** @description as `listIssues` */
+                team?: string;
+                /** @description as `listIssues` */
+                product?: string;
+                /** @description label names, comma-separated (any of) */
+                label?: string;
+                /** @description as `listIssues` */
+                project?: string;
+                /** @description as `listIssues` */
+                cycle?: string;
+                /** @description as `listIssues` */
+                parent?: string;
+                priority?: number;
+                /** @description as `listIssues` */
+                query?: string;
+                /** @description lower bound, as `listIssues` */
+                createdAt?: string;
+                /** @description lower bound, as `listIssues` */
+                updatedAt?: string;
+                /** @description upper bound, as `listIssues` */
+                updatedBefore?: string;
+                includeArchived?: boolean;
+                /** @description only archived issues */
+                archived?: boolean;
+                /**
+                 * @description LAUN-426: `csv` answers the table of the page as `text/csv` (an attachment): a `Total` row, a row per group and a
+                 *     row per group and segment, with the columns `slice_by`, `segment_by`, `group`, `segment`, `count`, `sum`, `avg`,
+                 *     `min`, `p25`, `p50`, `p75`, `p90`, `p95`, `max`, `unit` (times in seconds). It is built from the same result,
+                 *     so team access, caps and every check of the JSON answer apply; it holds group names and numbers only (no points,
+                 *     no issue text), and a group name that starts with `=`, `+`, `-`, `@` or `|` gets a leading apostrophe.
+                 *     `points` is ignored. `json` is the default.
+                 */
+                format?: "json" | "csv";
+                /**
+                 * @description LAUN-388: the typed filter (`IssueFilter`, T81) as JSON text. It narrows the other parameters (AND) and joins
+                 *     the same WHERE as the flat filters, after the team scope, so it never reaches a hidden row. Up to 16 KiB.
+                 */
+                filter?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The numbers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Insights"];
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Overloaded"];
+        };
+    };
+    searchIssues: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueSearchInput"];
+            };
+        };
+        responses: {
+            /** @description One page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    bulkUpdateIssues: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkUpdateIssuesInput"];
+            };
+        };
+        responses: {
+            /** @description One result per issue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkUpdateIssuesResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    bulkCreateIssues: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkCreateIssuesInput"];
+            };
+        };
+        responses: {
+            /** @description The new issues */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkCreateIssuesResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    bulkMoveIssues: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkMoveIssuesInput"];
+            };
+        };
+        responses: {
+            /** @description One result per issue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkMoveIssuesResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             409: components["responses"]["Conflict"];
         };
     };
@@ -10485,6 +20391,258 @@ export interface operations {
             409: components["responses"]["Conflict"];
         };
     };
+    moveIssue: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveIssueInput"];
+            };
+        };
+        responses: {
+            /** @description The moved issue and what the move dropped */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MoveIssueResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    archiveIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The issue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Issue"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    unarchiveIssue: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The issue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Issue"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    triageIssue: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriageInput"];
+            };
+        };
+        responses: {
+            /** @description The issue after the move */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Issue"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    putTriageSnooze: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TriageSnoozeInput"];
+            };
+        };
+        responses: {
+            /** @description The snooze */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageSnooze"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deleteTriageSnooze: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listTriageCounts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["TriageCount"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
     listIssueActivity: {
         parameters: {
             query?: {
@@ -10514,6 +20672,169 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listIssueDescriptionVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Versions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DescriptionVersionList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    clearIssueDescriptionVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cleared */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    purgeDescriptionHistory: {
+        parameters: {
+            query?: {
+                dryRun?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PurgeDescriptionHistoryInput"];
+            };
+        };
+        responses: {
+            /** @description The counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PurgeDescriptionHistoryResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getIssueDescriptionVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The version */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DescriptionVersion"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    restoreIssueDescriptionVersion: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The issue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Issue"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
         };
     };
@@ -10649,6 +20970,374 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Comment"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addIssueReaction: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReactionInput"];
+            };
+        };
+        responses: {
+            /** @description The reactions of the target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReactionGroups"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    removeIssueReaction: {
+        parameters: {
+            query: {
+                /** @description the emoji to remove (the same check as the POST) */
+                emoji: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The reactions of the target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReactionGroups"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listIssueSuggestions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The open hints */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageSuggestions"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    acceptIssueSuggestion: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuggestionDecisionInput"];
+            };
+        };
+        responses: {
+            /** @description The open hints after the accept */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageSuggestions"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    dismissIssueSuggestion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SuggestionDecisionInput"];
+            };
+        };
+        responses: {
+            /** @description The open hints after the dismissal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageSuggestions"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addCommentReaction: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReactionInput"];
+            };
+        };
+        responses: {
+            /** @description The reactions of the target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReactionGroups"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    removeCommentReaction: {
+        parameters: {
+            query: {
+                /** @description the emoji to remove (the same check as the POST) */
+                emoji: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The reactions of the target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReactionGroups"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addProjectUpdateReaction: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReactionInput"];
+            };
+        };
+        responses: {
+            /** @description The reactions of the target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReactionGroups"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    removeProjectUpdateReaction: {
+        parameters: {
+            query: {
+                /** @description the emoji to remove (the same check as the POST) */
+                emoji: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The reactions of the target */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReactionGroups"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -10944,6 +21633,32 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    deleteAttachment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                attachment: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["AttachmentsUnavailable"];
+        };
+    };
     downloadAttachment: {
         parameters: {
             query?: never;
@@ -10970,6 +21685,39 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
             503: components["responses"]["AttachmentsUnavailable"];
+        };
+    };
+    getChangeRequestDiff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+                /** @description the change request id (`ChangeRequest.id`) */
+                link: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The files of the request */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequestDiff"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            502: components["responses"]["ProviderError"];
+            503: components["responses"]["ProviderRateLimited"];
         };
     };
     listRelations: {
@@ -11091,8 +21839,20 @@ export interface operations {
                 team?: string;
                 /** @description a project label id or name; a group matches the labels in it too (LAUN-194) */
                 label?: string;
+                /** @description comma-separated priorities, 0 (none) and 1 (urgent) to 4 (low); a project matches any (LAUN-275) */
+                priority?: string;
+                /** @description username or `me`: only projects this person is a member of (LAUN-357); an unknown username matches none */
+                member?: string;
+                /** @description only projects linked to this initiative or to a sub-initiative of it the caller sees (LAUN-387, LAUN-273); an initiative the caller cannot see, or a made-up id, matches none */
+                initiative?: string;
+                /** @description with `initiative`: only the projects linked to that initiative itself (LAUN-273) */
+                initiativeDirect?: boolean;
+                /** @description comma-separated: `any`, `blocks`, `blockedBy`, `violated`; a project matches any of them. Only edges whose other project the caller sees count (LAUN-274) */
+                dependency?: string;
                 /** @description substring of the name */
                 query?: string;
+                /** @description only projects whose update is overdue (`updateOverdue`; LAUN-280) */
+                staleUpdates?: boolean;
                 includeArchived?: boolean;
                 full?: boolean;
                 limit?: components["parameters"]["Limit"];
@@ -11172,6 +21932,486 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+        };
+    };
+    listCustomers: {
+        parameters: {
+            query?: {
+                /** @description text in the name or a domain */
+                q?: string;
+                status?: components["schemas"]["CustomerStatus"];
+                /** @description exact tier, ignoring case */
+                tier?: string;
+                /** @description owner username or `me` */
+                owner?: string;
+                limit?: number;
+                /** @description opaque; take it from `nextCursor` */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The customers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createCustomer: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomerInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Customer"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getCustomer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The customer */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Customer"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteCustomer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateCustomer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateCustomerInput"];
+            };
+        };
+        responses: {
+            /** @description The customer */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Customer"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    mergeCustomers: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomerMergeInput"];
+            };
+        };
+        responses: {
+            /** @description The merged customer */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Customer"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listCustomerRequests: {
+        parameters: {
+            query?: {
+                limit?: number;
+                /** @description opaque; take it from `nextCursor` */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerRequestList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createCustomerRequest: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description customer id (uuid) */
+                customer: components["parameters"]["Customer"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomerRequestInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    exportCustomerRequests: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A CSV file */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getCustomerRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                request: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerRequest"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteCustomerRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                request: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateCustomerRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                request: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateCustomerRequestInput"];
+            };
+        };
+        responses: {
+            /** @description The request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listIssueCustomerRequests: {
+        parameters: {
+            query?: {
+                limit?: number;
+                /** @description opaque; take it from `nextCursor` */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerRequestList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listProjectCustomerRequests: {
+        parameters: {
+            query?: {
+                limit?: number;
+                /** @description opaque; take it from `nextCursor` */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomerRequestList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
         };
     };
     listProjectStatuses: {
@@ -11427,6 +22667,59 @@ export interface operations {
             409: components["responses"]["Conflict"];
         };
     };
+    saveProjectAsTemplate: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SaveProjectAsTemplateInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectTemplate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
     prepareProjectAvatar: {
         parameters: {
             query?: never;
@@ -11569,6 +22862,254 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    listProjectMembers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The members */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectMemberList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addProjectMember: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddProjectMemberInput"];
+            };
+        };
+        responses: {
+            /** @description Already a member */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectMember"];
+                };
+            };
+            /** @description Added */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectMember"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    removeProjectMember: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                /** @description a user id, a username or `me` */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed (or not a member) */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getProjectGraph: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The graph */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectGraph"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listProjectDependencies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The edges */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectDependencies"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createProjectDependency: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProjectDependencyInput"];
+            };
+        };
+        responses: {
+            /** @description Created, as seen from the project in the path */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectDependency"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    deleteProjectDependency: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                dependency: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     listProjectUpdates: {
         parameters: {
             query?: {
@@ -11677,6 +23218,235 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteProjectUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    editProjectUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                update: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EditProjectUpdateInput"];
+            };
+        };
+        responses: {
+            /** @description The updated project update */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectUpdate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listProjectResources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The links */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectResourceList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createProjectResource: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProjectResourceInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectResource"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    reorderProjectResources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReorderProjectResourcesInput"];
+            };
+        };
+        responses: {
+            /** @description The links in the new order */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectResourceList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteProjectResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                resource: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateProjectResource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+                resource: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateProjectResourceInput"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectResource"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
         };
     };
@@ -11791,6 +23561,31 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    deleteMilestone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                milestone: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     updateMilestone: {
         parameters: {
             query?: never;
@@ -11823,6 +23618,55 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    convertMilestone: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                milestone: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The new project */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
     listCycles: {
         parameters: {
             query?: {
@@ -11853,6 +23697,108 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getMyCalendarFeed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarFeed"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putMyCalendarFeed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The feed, with its URL */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CalendarFeed"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteMyCalendarFeed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    downloadCyclesCalendar: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The calendar */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/calendar": string;
+                };
+            };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
         };
@@ -12023,11 +23969,175 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    search: {
+        parameters: {
+            query: {
+                q: string;
+                /** @description comma list of issue, project, document (default all) */
+                type?: string;
+                /** @description team key or id; a hidden or unknown team is a 400 */
+                team?: string;
+                /** @description an issue state name or state type (LAUN-372); narrows the search to issues */
+                state?: string;
+                /** @description a username, `me` or `none` (LAUN-372); narrows the search to issues; an unknown username matches nothing */
+                assignee?: string;
+                sort?: "relevance" | "updated" | "created";
+                limit?: number;
+                /** @description opaque; take it from `nextCursor`. Send the same `q`, `type`, `team`, `state`, `assignee` and `sort`. The window ends at the 500th hit. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description Too many searches are running at once (3 for a person, 12 for an org); retry after `Retry-After` seconds (LAUN-372) */
+            429: {
+                headers: {
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            503: components["responses"]["Overloaded"];
+        };
+    };
+    listSearchRecents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The two lists */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Recents"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addSearchRecent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecentInput"];
+            };
+        };
+        responses: {
+            /** @description Remembered */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    clearSearchRecents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cleared */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getCycleCapacity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description cycle id, or the Linear id of an imported cycle */
+                cycle: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Capacity */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CycleCapacity"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     listDocuments: {
         parameters: {
             query?: {
                 /** @description project id; one of another org is a 400 */
                 project?: string;
+                /** @description team id: the documents attached to that team; a hidden or other-org team is a 400 */
+                team?: string;
+                /** @description issue id: the documents attached to that issue; a hidden or other-org issue is a 400 */
+                issue?: string;
+                /** @description cycle id: the documents attached to that cycle; a hidden or other-org cycle is a 400 */
+                cycle?: string;
+                /** @description initiative id: the documents attached to that initiative; a hidden (lead team the caller cannot see) or other-org initiative is a 400 */
+                initiative?: string;
                 /** @description substring of the title or the content */
                 query?: string;
                 includeArchived?: boolean;
@@ -12253,6 +24363,251 @@ export interface operations {
             409: components["responses"]["Conflict"];
         };
     };
+    listDocumentVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Versions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentVersionList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    clearDocumentVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cleared */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getDocumentVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The version */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentVersion"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    restoreDocumentVersion: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+                version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The document */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Document"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    resolveComment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The comment */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Comment"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    unresolveComment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The comment */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Comment"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createIssueFromComment: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                comment: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @default false */
+                    asSubIssue?: boolean;
+                    /** @description replaces the generated title */
+                    title?: string;
+                    /** @description replaces the generated description */
+                    description?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Issue"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     listUsers: {
         parameters: {
             query?: never;
@@ -12276,6 +24631,106 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    removeMember: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description a member's user id or username */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    leaveOrg: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Left */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    setMemberRole: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description a member's user id or username */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "role": "admin"
+                 *     }
+                 */
+                "application/json": components["schemas"]["MemberRoleInput"];
+            };
+        };
+        responses: {
+            /** @description The role after the call */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemberRoleResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description unsupported_media_type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     setTeamAccess: {
@@ -12552,6 +25007,971 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    listIssueDrafts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Drafts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueDraftList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putIssueDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description The draft id, a UUID the client makes. */
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueDraftInput"];
+            };
+        };
+        responses: {
+            /** @description The stored draft */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueDraft"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteIssueDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description The draft id, a UUID the client makes. */
+                draft: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listCommentDrafts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Comment drafts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommentDraftList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putCommentDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description The issue identifier (`ORB-12`) or id. */
+                issue: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommentDraftInput"];
+            };
+        };
+        responses: {
+            /** @description The stored draft */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommentDraft"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteCommentDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description The issue identifier (`ORB-12`) or id. */
+                issue: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listMyReviews: {
+        parameters: {
+            query: {
+                role: "reviewer" | "author";
+                state?: "opened" | "merged" | "closed";
+                /** @description a team key or id */
+                team?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Change requests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Reviews"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listDocumentTemplates: {
+        parameters: {
+            query?: {
+                team?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Templates, org templates first, then by team and name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentTemplateList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createDocumentTemplate: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocumentTemplateInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentTemplate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getDocumentTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The template */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentTemplate"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteDocumentTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateDocumentTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateDocumentTemplateInput"];
+            };
+        };
+        responses: {
+            /** @description The template */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentTemplate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listIssueTemplates: {
+        parameters: {
+            query?: {
+                team?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Templates, org templates first, then by team and name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueTemplateList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createIssueTemplate: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IssueTemplateInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueTemplate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    getIssueTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The template */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueTemplate"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteIssueTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateIssueTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                template: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateIssueTemplateInput"];
+            };
+        };
+        responses: {
+            /** @description The template */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssueTemplate"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+        };
+    };
+    listSavedViews: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Views, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedViewList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createSavedView: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SavedViewInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedView"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getSavedView: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                view: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The view */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteSavedView: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                view: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateSavedView: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                view: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SavedViewPatch"];
+            };
+        };
+        responses: {
+            /** @description The view */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedView"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listDashboards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dashboards, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DashboardList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createDashboard: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DashboardInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dashboard"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getDashboard: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The dashboard */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dashboard"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteDashboard: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateDashboard: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DashboardPatch"];
+            };
+        };
+        responses: {
+            /** @description The dashboard */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dashboard"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    addDashboardWidget: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DashboardWidgetInput"];
+            };
+        };
+        responses: {
+            /** @description The dashboard with the new widget last */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dashboard"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteDashboardWidget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+                widget: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    updateDashboardWidget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                dashboard: string;
+                widget: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DashboardWidgetPatch"];
+            };
+        };
+        responses: {
+            /** @description The dashboard */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Dashboard"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     listMyGitAccounts: {
         parameters: {
             query?: never;
@@ -12779,6 +26199,307 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    listProjectFollows: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The follows */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFollowList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    followProject: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ProjectFollowInput"];
+            };
+        };
+        responses: {
+            /** @description The follow */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectFollow"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    unfollowProject: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Not following */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listPulse: {
+        parameters: {
+            query?: {
+                tab?: "for_me" | "popular" | "recent";
+                limit?: components["parameters"]["Limit"];
+                /** @description opaque; take it from `nextCursor`. Only valid with the same `orderBy`. */
+                cursor?: components["parameters"]["Cursor"];
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PulseList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    putPulseDefault: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutPulseDefaultInput"];
+            };
+        };
+        responses: {
+            /** @description The caller's settings, with the new default */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PulseSettings"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getPulseSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PulseSettings"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    putPulseSettings: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutPulseSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description The settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PulseSettings"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    markPulseSeen: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Marked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
     getIssueSubscription: {
         parameters: {
             query?: never;
@@ -12906,12 +26627,144 @@ export interface operations {
             404: components["responses"]["NotFound"];
         };
     };
+    getDocumentSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Subscription */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentSubscription"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putDocumentSubscription: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Subscription */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentSubscription"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteDocumentSubscription: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     listNotifications: {
         parameters: {
             query?: {
                 /** @description `unread` lists only unread rows; `all` (default) lists read and unread. */
                 state?: "unread" | "all";
                 archived?: boolean;
+                snoozed?: boolean;
+                /** @description LAUN-362: a comma-separated list of kinds; only rows of these kinds are listed. Absent: every kind. */
+                kinds?: string;
+                /**
+                 * @description LAUN-362: search words (at most 8 words, 200 bytes). A row is listed when every word
+                 *     is found, in any case, in one of: the issue title, identifier, team key, state name,
+                 *     priority word (urgent, high, medium, low; an issue with no priority has none), assignee name or username, the project name,
+                 *     the kind, the actor name or username.
+                 */
+                q?: string;
                 limit?: number;
                 /** @description opaque; take it from `nextCursor`. Only valid with the same `orderBy`. */
                 cursor?: components["parameters"]["Cursor"];
@@ -12989,6 +26842,246 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NotificationReadAllResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteReadNotifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationDeleteReadInput"];
+            };
+        };
+        responses: {
+            /** @description How many rows this call deleted (a repeat deletes 0) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDeleteReadResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listReminders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The reminders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReminderList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    deleteReminder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                reminder: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putIssueReminder: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description identifier (`ORB-123`, any case), issue id, or an imported Linear id */
+                issue: components["parameters"]["Issue"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReminderInput"];
+            };
+        };
+        responses: {
+            /** @description The reminder */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Reminder"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putProjectReminder: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                project: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReminderInput"];
+            };
+        };
+        responses: {
+            /** @description The reminder */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Reminder"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putDocumentReminder: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description 1-255 printable ASCII characters, per user, kept 24 hours.
+                 *     - 2xx and 4xx responses (except 401 and 403) are stored for 24 hours.
+                 *       A retry with the same request replays the stored response (header
+                 *       `Idempotent-Replayed: true`). 5xx, 401 and 403 are not stored.
+                 *     - The request hash covers the method, the path and the RAW body
+                 *       bytes, so a retry must resend exactly the same bytes. The same key
+                 *       with any other bytes (even equal JSON with other spacing or key
+                 *       order) is `409 idempotency_key_reused`.
+                 *     - While the first request runs, a retry is `409
+                 *       idempotency_in_progress`. A claim that never committed and is older
+                 *       than 60 seconds counts as abandoned, and a retry may take it over
+                 *       and run.
+                 *     - `409 idempotency_outcome_unknown`: the first request's write
+                 *       committed but its response was not stored. It is never re-run; read
+                 *       the resource instead.
+                 *     - Not accepted on POST /tokens (400).
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description document id or slug */
+                document: components["parameters"]["Document"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReminderInput"];
+            };
+        };
+        responses: {
+            /** @description The reminder */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Reminder"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -13084,6 +27177,82 @@ export interface operations {
             429: components["responses"]["TooManyRequests"];
         };
     };
+    getCycleCalendarFeed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The feed token and `.ics`, as the `url` of `PUT /me/calendar-feed` holds it. */
+                file: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The calendar */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/calendar": string;
+                };
+            };
+            /** @description Not modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
+            /** @description Busy; retry after the time in `Retry-After` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    headCycleCalendarFeed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The feed token and `.ics`, as the `url` of `PUT /me/calendar-feed` holds it. */
+                file: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The headers of the calendar */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: components["responses"]["NotFound"];
+            /** @description Busy; retry after the time in `Retry-After` */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     createAgent: {
         parameters: {
             query?: never;
@@ -13150,6 +27319,177 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+        };
+    };
+    updateAgent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+                /** @description an agent's user id or username */
+                user: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentPatch"];
+            };
+        };
+        responses: {
+            /** @description The agent after the change */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Member"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description unsupported_media_type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    listAuditLog: {
+        parameters: {
+            query?: {
+                /** @description a user id or the username of a member of the org (an unknown name is `400`; a removed member no longer resolves by name) */
+                actor?: string;
+                /** @description one action word, for example `token.created` (an unknown word is `400`) */
+                action?: string;
+                /** @description RFC 3339, inclusive */
+                from?: string;
+                /** @description RFC 3339, exclusive */
+                to?: string;
+                /** @description opaque; take it from `nextCursor`. Only valid with the same `orderBy`. */
+                cursor?: components["parameters"]["Cursor"];
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    exportAuditLog: {
+        parameters: {
+            query?: {
+                actor?: string;
+                action?: string;
+                from?: string;
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description CSV */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getAuditSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The setting */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditSettings"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putAuditSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuditSettingsInput"];
+            };
+        };
+        responses: {
+            /** @description The setting */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditSettings"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
         };
     };
     listTokens: {
@@ -13380,6 +27720,48 @@ export interface operations {
             413: components["responses"]["PayloadTooLarge"];
             500: components["responses"]["Error"];
             503: components["responses"]["Overloaded"];
+        };
+    };
+    receiveInboundHook: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description the hook's secret, as shown once at create or rotate */
+                "X-Launchpad-Hook-Secret": string;
+            };
+            path: {
+                hook: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Ignored (a body that makes no issue) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboundResult"];
+                };
+            };
+            /** @description The issue was made */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboundResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            413: components["responses"]["PayloadTooLarge"];
+            500: components["responses"]["Error"];
         };
     };
     listGitIntegrations: {
@@ -15322,6 +29704,38 @@ export interface operations {
             409: components["responses"]["Conflict"];
         };
     };
+    listPlatformAuditLog: {
+        parameters: {
+            query?: {
+                /** @description a user id or a username */
+                actor?: string;
+                action?: string;
+                from?: string;
+                to?: string;
+                /** @description opaque; take it from `nextCursor`. Only valid with the same `orderBy`. */
+                cursor?: components["parameters"]["Cursor"];
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
     listPlatformAdmins: {
         parameters: {
             query?: never;
@@ -15409,6 +29823,43 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+        };
+    };
+    importFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description org slug */
+                org: components["parameters"]["Org"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    options: components["schemas"]["ImportFileOptions"];
+                    /** Format: binary */
+                    file: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The result of the chosen mode */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportFileResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            503: components["responses"]["Overloaded"];
         };
     };
     startImportSession: {

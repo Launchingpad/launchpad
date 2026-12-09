@@ -62,11 +62,11 @@ func (s *PersonalWebhookSender) Run(ctx context.Context, interval time.Duration)
 			s.log.ErrorContext(ctx, "personal webhook sender failed; retrying on the next tick", "err", err)
 		}
 		attrs := []any{"sent", res.Sent, "skipped", res.Skipped, "retry", res.Retried, "dead", res.Dead,
-			"expired", res.Expired, "recovered", res.Recovered}
+			"expired", res.Expired, "recovered", res.Recovered, "held", res.Held}
 		switch {
 		case res.Retried+res.Dead > 0:
 			s.log.WarnContext(ctx, "personal webhook sender: some posts failed", attrs...)
-		case res.Sent+res.Skipped+res.Expired+res.Recovered > 0:
+		case res.Sent+res.Skipped+res.Expired+res.Recovered+res.Held > 0:
 			s.log.InfoContext(ctx, "personal webhook sender", attrs...)
 		}
 	}
@@ -233,6 +233,16 @@ func (s *PersonalWebhookSender) sendRow(ctx context.Context, r dbq.ListDuePerson
 	}
 	if !sees {
 		return skip("access_removed")
+	}
+	// Quiet hours (T97 #21): hold the post until the window ends. No attempt counts.
+	sched, err := loadSchedule(ctx, s.q, r.OrgID, hook.UserID)
+	if err != nil {
+		return err
+	}
+	if end, quiet := sched.InQuiet(now); quiet {
+		n, err := s.q.DeferPersonalWebhookOutbox(rctx, dbq.DeferPersonalWebhookOutboxParams{OrgID: r.OrgID, ID: r.ID, Until: end})
+		res.Held += int(n)
+		return err
 	}
 	since := now.Add(-ChatRateWindow)
 	sent, err := s.q.CountRecentPersonalWebhookPosts(ctx, dbq.CountRecentPersonalWebhookPostsParams{OrgID: r.OrgID, WebhookID: r.WebhookID, Since: &since})

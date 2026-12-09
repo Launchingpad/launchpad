@@ -271,7 +271,11 @@ fi
 # Email addresses: only example domains and the project's own noreply are fine.
 # pw@hooks.slack.com is the user-info case of the chat URL tests
 # (https://user:pw@hooks.slack.com/...), not an address.
-emails="$(tgrep -oE -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | sed -E 's/^[^:]*://' |
+# The userinfo of two parser tests (u:p@host with the real host the test must
+# reject it on) reads as an address. Each is allowed in its ONE file only (path
+# AND value); the same value anywhere else is a hit (scripts/test-audit.sh).
+email_fixture='^(server/internal/notify/chat_teams_unit_test\.go:p@prod-1\.westus\.logic\.azure\.com|server/internal/scm/webhost_test\.go:p@bitbucket\.org):?$'
+emails="$(tgrep -oE -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | grep -aEv "$email_fixture" | sed -E 's/^[^:]*://' |
 	grep -aviE '@([a-z0-9.-]*\.)?(example\.(com|org|net|test)[a-z]*|example\.co\.uk|example|openssh\.com|e\.com|b\.co|e\.mail\.co|test|invalid|localhost|anthropic\.com|users\.noreply\.github\.com|github\.com|apache\.org|contributor-covenant\.org)$' |
 	grep -avxF 'pw@hooks.slack.com' |
 	sort -u || true)"
@@ -361,7 +365,7 @@ fi
 # Files that must not ship, at any depth, in any letter case. The Claude Code
 # plugin's own .mcp.json is the one allowed MCP config: it may hold only
 # ${...} placeholders, never a URL, a host or a token.
-noship="$(find . -path ./.git -prune -o \( -iname CLAUDE.local.md -o -iname .gitlab-ci.yml -o -iname .mcp.json -o -iname .npmrc -o -iname '.yarnrc*' \) -print 2>/dev/null |
+noship="$(find . -path ./.git -prune -o \( -iname CLAUDE.local.md -o -iname .gitlab-ci.yml -o -iname .circleci -o -iname .mcp.json -o -iname .npmrc -o -iname '.yarnrc*' \) -print 2>/dev/null |
 	grep -avxF './plugins/launchpad/.mcp.json' || true)"
 if [[ -n "$noship" ]]; then
 	echo "== HIT: files that must not ship"

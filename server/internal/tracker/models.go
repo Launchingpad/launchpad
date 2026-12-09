@@ -66,6 +66,8 @@ type Org struct {
 	DefaultTeam *string `json:"defaultTeam"`
 	// AvatarURL is the logo's URL on the API, or null (LAUN-22).
 	AvatarURL *string `json:"avatarUrl"`
+	// InitiativesEnabled says the web shows the Initiatives sidebar entry (LAUN-271).
+	InitiativesEnabled bool `json:"initiativesEnabled"`
 }
 
 // TeamRef is a team as embedded in an issue.
@@ -93,11 +95,45 @@ type Team struct {
 	CycleStartTime    string `json:"cycleStartTime"`
 	CycleTimezone     string `json:"cycleTimezone"`
 	CycleRollover     bool   `json:"cycleRollover"`
+	// CycleMeasure is the unit of the cycle graph and success score (LAUN-307,
+	// decisions-T83): "issues" or "points".
+	CycleMeasure string `json:"cycleMeasure"`
+	// DefaultEstimate is the points an unestimated issue counts in the cycle
+	// snapshots (null: 0). CycleLateHours is the grace in which a rolled-over
+	// issue that completes counts in the old cycle (0: off). CycleWeekendDays
+	// are the weekday numbers (0 Sunday to 6 Saturday) the cycle graph target
+	// line skips (LAUN-363, decisions-T132).
+	DefaultEstimate  *int32  `json:"defaultEstimate"`
+	CycleLateHours   int32   `json:"cycleLateHours"`
+	CycleWeekendDays []int32 `json:"cycleWeekendDays"`
+
+	// Sub-issue automation (LAUN-259, decisions-T74), both off by default.
+	AutoCloseParent   bool `json:"autoCloseParent"`
+	AutoCloseChildren bool `json:"autoCloseChildren"`
+	// LAUN-268 (decisions-T70): days between cycles, how many upcoming cycles
+	// the job keeps, and whether a started or completed issue with no cycle
+	// joins the current one.
+	CycleCooldownDays  int32 `json:"cycleCooldownDays"`
+	CycleUpcomingCount int32 `json:"cycleUpcomingCount"`
+	CycleAutoAdd       bool  `json:"cycleAutoAdd"`
+	// The team automations (LAUN-257, decisions-T80): null is off. Close
+	// stale issues after this many days; archive closed issues after this many
+	// months.
+	AutoCloseDays     *int32 `json:"autoCloseDays"`
+	AutoArchiveMonths *int32 `json:"autoArchiveMonths"`
+	// Triage settings (LAUN-283, decisions-T106): is Triage in use, and must an
+	// issue have a priority to leave it. The mode, the rotation and the people
+	// on duty are read and written by /teams/{team}/triage.
+	TriageEnabled         bool `json:"triageEnabled"`
+	TriageRequirePriority bool `json:"triageRequirePriority"`
 	// ProductIDs are the team's NON-archived products (T18 #9); an empty
 	// array, never null, when there are none.
 	ProductIDs []uuid.UUID `json:"productIds"`
-	CreatedAt  time.Time   `json:"createdAt"`
-	UpdatedAt  time.Time   `json:"updatedAt"`
+	// OldIdentifierCount is how many old identifiers (LAUN-256, issues moved out
+	// of this team) point here; deleting the team ends them (decisions-T93 #37).
+	OldIdentifierCount int       `json:"oldIdentifierCount"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
 }
 
 // StateRef is a workflow state as embedded in an issue.
@@ -117,6 +153,8 @@ type WorkflowState struct {
 	Description string    `json:"description"`
 	Position    float64   `json:"position"`
 	TeamID      uuid.UUID `json:"teamId"`
+	// ArchivedAt is set only on an archived state (listed with ?includeArchived=true).
+	ArchivedAt *time.Time `json:"archivedAt,omitempty"`
 }
 
 // LabelRef is a label as embedded in an issue.
@@ -153,26 +191,31 @@ type IssueRef struct {
 // Issue is the issue resource. The include= fields are omitted unless asked
 // for; when asked for they are always arrays (possibly empty).
 type Issue struct {
-	ID                   uuid.UUID  `json:"id"`
-	Identifier           string     `json:"identifier"`
-	Number               int32      `json:"number"`
-	Title                string     `json:"title"`
-	Description          string     `json:"description"`
-	DescriptionTruncated bool       `json:"descriptionTruncated"`
-	Priority             int16      `json:"priority"`
-	PriorityLabel        string     `json:"priorityLabel"`
-	Estimate             *int32     `json:"estimate"`
-	Team                 TeamRef    `json:"team"`
-	State                StateRef   `json:"state"`
-	Assignee             *UserRef   `json:"assignee"`
-	Creator              *UserRef   `json:"creator"`
-	Labels               []LabelRef `json:"labels"`
-	Parent               *IssueRef  `json:"parent"`
-	ProjectID            *uuid.UUID `json:"projectId"`
-	MilestoneID          *uuid.UUID `json:"milestoneId"`
-	CycleID              *uuid.UUID `json:"cycleId"`
-	DueDate              *string    `json:"dueDate"`
-	SortOrder            float64    `json:"sortOrder"`
+	ID                   uuid.UUID `json:"id"`
+	Identifier           string    `json:"identifier"`
+	Number               int32     `json:"number"`
+	Title                string    `json:"title"`
+	Description          string    `json:"description"`
+	DescriptionTruncated bool      `json:"descriptionTruncated"`
+	Priority             int16     `json:"priority"`
+	PriorityLabel        string    `json:"priorityLabel"`
+	Estimate             *int32    `json:"estimate"`
+	Team                 TeamRef   `json:"team"`
+	State                StateRef  `json:"state"`
+	Assignee             *UserRef  `json:"assignee"`
+	// Delegate is an agent user that works on the issue while the assignee stays a person (LAUN-265).
+	Delegate    *UserRef   `json:"delegate"`
+	Creator     *UserRef   `json:"creator"`
+	Labels      []LabelRef `json:"labels"`
+	Parent      *IssueRef  `json:"parent"`
+	ProjectID   *uuid.UUID `json:"projectId"`
+	MilestoneID *uuid.UUID `json:"milestoneId"`
+	CycleID     *uuid.UUID `json:"cycleId"`
+	DueDate     *string    `json:"dueDate"`
+	SortOrder   float64    `json:"sortOrder"`
+	// SourceComment is the comment the issue was made from, when it was made
+	// by "create issue from comment" (LAUN-261).
+	SourceComment *SourceCommentRef `json:"sourceComment"`
 	// Rebalanced is only on a PATCH response: the placement renumbered the
 	// destination column, so the other cards' sortOrder changed.
 	Rebalanced    bool       `json:"rebalanced,omitempty"`
@@ -192,6 +235,9 @@ type Issue struct {
 	// ChangeRequests are the merge and pull requests linked to the issue
 	// (only with include=changeRequests, and only when there is one).
 	ChangeRequests []ChangeRequest `json:"changeRequests,omitzero"`
+	// Reactions are the emoji reactions on the issue (LAUN-260); set on a
+	// single read, absent from a list.
+	Reactions []ReactionGroup `json:"reactions,omitzero"`
 }
 
 // Relation is one edge, seen from the issue it is listed under.
@@ -238,6 +284,21 @@ type Comment struct {
 	CreatedAt  time.Time  `json:"createdAt"`
 	UpdatedAt  time.Time  `json:"updatedAt"`
 	EditedAt   *time.Time `json:"editedAt"`
+	// Quote is the passage of the document the comment was made on (LAUN-303);
+	// it keeps the text of the moment the comment was made. ResolvedAt and
+	// ResolvedBy are set while the thread is resolved. Document comments only.
+	Quote      *string    `json:"quote,omitempty"`
+	ResolvedAt *time.Time `json:"resolvedAt,omitempty"`
+	ResolvedBy *UserRef   `json:"resolvedBy,omitempty"`
+	// Reactions are the emoji reactions on the comment (LAUN-260); never nil.
+	Reactions []ReactionGroup `json:"reactions"`
+}
+
+// SourceCommentRef is the comment an issue was made from (LAUN-261). It is
+// null when the comment is gone or its issue is in a team the viewer cannot see.
+type SourceCommentRef struct {
+	ID    uuid.UUID `json:"id"`
+	Issue IssueRef  `json:"issue"`
 }
 
 // Attachment is a link or a file on an issue. URL is set for a
@@ -282,6 +343,10 @@ type Token struct {
 	ExpiresAt  *time.Time `json:"expiresAt"`
 	LastUsedAt *time.Time `json:"lastUsedAt"`
 	RevokedAt  *time.Time `json:"revokedAt"`
+	// Teams are the keys of the teams the token is limited to (LAUN-300,
+	// T67), sorted; null when the token has no limit. An empty list is a
+	// limited token whose teams were all deleted: it sees no team.
+	Teams []string `json:"teams"`
 }
 
 // CreatedToken is returned once, at creation. Secret is the only copy.
@@ -328,12 +393,20 @@ type Project struct {
 	ArchivedAt  *time.Time        `json:"archivedAt"`
 	// UpdateSchedule is when the lead is reminded to post an update (LAUN-196).
 	UpdateSchedule UpdateSchedule `json:"updateSchedule"`
+	// UpdateOverdue is true when the project has a schedule, is open, and no
+	// update was posted since the previous due time (LAUN-280, decisions-T71).
+	UpdateOverdue bool `json:"updateOverdue"`
 	// AvatarURL is the logo's URL on the API, or null (LAUN-22).
 	AvatarURL *string `json:"avatarUrl"`
 	// Emoji is one emoji as the icon, or null (LAUN-232). The web shows the
 	// logo first, then the emoji, then a letter tile.
-	Emoji         *string     `json:"emoji"`
+	Emoji *string `json:"emoji"`
+	// Priority is 1 urgent to 4 low, or null for none (LAUN-275); PriorityLabel names it.
+	Priority      *int16      `json:"priority"`
+	PriorityLabel string      `json:"priorityLabel"`
 	IssueCounts   IssueCounts `json:"issueCounts"`
+	// Dependencies counts the project's dependency edges the caller sees (LAUN-274).
+	Dependencies  DependencySummary `json:"dependencies"`
 	avatarVersion int32
 	hasAvatar     bool
 }
@@ -349,6 +422,8 @@ type Milestone struct {
 	CreatedAt   time.Time  `json:"createdAt"`
 	UpdatedAt   time.Time  `json:"updatedAt"`
 	ArchivedAt  *time.Time `json:"archivedAt"`
+	// IssueCounts are the live counts of the milestone's issues (LAUN-279), as a project's.
+	IssueCounts IssueCounts `json:"issueCounts"`
 }
 
 // Cycle is one team cycle. The server creates cycles itself (the cycle job);
@@ -384,7 +459,8 @@ type CycleSnapshot struct {
 	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
-// Document is a markdown document, optionally in a project.
+// Document is a markdown document with at most one parent: a project, a team,
+// an issue or a cycle (decisions-T100).
 type Document struct {
 	ID               uuid.UUID  `json:"id"`
 	Title            string     `json:"title"`
@@ -392,6 +468,10 @@ type Document struct {
 	ContentTruncated bool       `json:"contentTruncated"`
 	Slug             string     `json:"slug"`
 	ProjectID        *uuid.UUID `json:"projectId"`
+	TeamID           *uuid.UUID `json:"teamId"`
+	IssueID          *uuid.UUID `json:"issueId"`
+	CycleID          *uuid.UUID `json:"cycleId"`
+	InitiativeID     *uuid.UUID `json:"initiativeId"`
 	Creator          *UserRef   `json:"creator"`
 	Version          int32      `json:"version"`
 	CreatedAt        time.Time  `json:"createdAt"`

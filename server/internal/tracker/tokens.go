@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"devops/internal/audit"
 	"devops/internal/auth"
 	"devops/internal/database"
 	"devops/internal/dbq"
@@ -31,7 +32,14 @@ type TokenInput struct {
 	Scopes        []string `json:"scopes"`
 	User          string   `json:"user"`          // username of the caller or an agent; default: the caller
 	ExpiresInDays *int     `json:"expiresInDays"` // 1-365 and required for an agent; optional 1-3650 for a human
+	// Teams limits the token to these teams (keys or ids; LAUN-300, T67). Absent
+	// is no limit. The token sees the teams of its owner that are also listed
+	// here; a limit never widens, and it cannot be edited (make a new token).
+	Teams []string `json:"teams"`
 }
+
+// maxTokenTeams caps the team list of one token.
+const maxTokenTeams = 50
 
 // Token lifetime limits (decisions-T6a #18-19, decisions-T11).
 const (
@@ -41,10 +49,17 @@ const (
 	maxSessionTokenDays = 365
 )
 
-func toToken(r dbq.ListOrgTokensRow) Token {
-	return Token{ID: r.ID, Kind: r.Kind, Name: r.Name, Prefix: r.Prefix, Scopes: r.Scopes,
+func toToken(r dbq.ListOrgTokensRow, teams map[uuid.UUID][]string) Token {
+	t := Token{ID: r.ID, Kind: r.Kind, Name: r.Name, Prefix: r.Prefix, Scopes: r.Scopes,
 		User:      UserRef{ID: r.UserID, Username: r.Username, Name: r.UserName},
 		CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt, LastUsedAt: r.LastUsedAt, RevokedAt: r.RevokedAt}
+	if r.TeamLimited {
+		t.Teams = teams[r.ID]
+		if t.Teams == nil {
+			t.Teams = []string{}
+		}
+	}
+	return t
 }
 
 // ListTokens lists the tokens pinned to the org, newest first.
@@ -53,9 +68,17 @@ func (s *Service) ListTokens(ctx context.Context, org *auth.Org) ([]Token, error
 	if err != nil {
 		return nil, fmt.Errorf("list tokens: %w", err)
 	}
+	keys, err := s.q.ListOrgTokenTeamKeys(ctx, org.ID)
+	if err != nil {
+		return nil, fmt.Errorf("list token teams: %w", err)
+	}
+	teams := map[uuid.UUID][]string{}
+	for _, k := range keys {
+		teams[k.TokenID] = append(teams[k.TokenID], k.Key)
+	}
 	out := make([]Token, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, toToken(r))
+		out = append(out, toToken(r, teams))
 	}
 	return out, nil
 }
@@ -98,7 +121,43 @@ func (s *Service) CreateToken(ctx context.Context, org *auth.Org, p *auth.Princi
 		t := *p.ExpiresAt
 		expires = &t
 	}
-	return s.insertPAT(ctx, org.ID, target, name, strScopes, &p.UserID, expires)
+	// The teams are resolved with the caller's own access: a team the caller
+	// cannot see is "unknown team", as in every other body (T20 #10).
+	teams, err := resolveTokenTeams(ctx, s.q, org, in.Teams)
+	if err != nil {
+		return CreatedToken{}, err
+	}
+	// The audit row commits with the token (decisions-T89 #6).
+	aud := &audit.Entry{OrgID: &org.ID, Action: audit.TokenCreated, ActorID: &p.UserID, Via: audit.ViaFromKind(p.TokenKind),
+		SubjectType: audit.SubjectToken}
+	return s.insertPAT(ctx, org.ID, target, name, strScopes, &p.UserID, expires, teams, aud)
+}
+
+// resolveTokenTeams resolves the teams of a team-limited token (T67). nil in
+// is no limit and gives nil; an empty list is refused (it would mean "no
+// limit" to a careless client, or "no team" to a careful one). Each team must
+// be one the caller sees; duplicates collapse; at most 50.
+func resolveTokenTeams(ctx context.Context, q *dbq.Queries, org *auth.Org, refs []string) ([]dbq.Team, error) {
+	if refs == nil {
+		return nil, nil
+	}
+	if len(refs) == 0 {
+		return nil, httpx.Invalid("teams must name at least one team; leave it out for a token with no limit")
+	}
+	if len(refs) > maxTokenTeams {
+		return nil, httpx.Invalid("at most %d teams", maxTokenTeams)
+	}
+	out := make([]dbq.Team, 0, len(refs))
+	for _, r := range refs {
+		t, err := resolveTeam(ctx, q, org, strings.TrimSpace(r))
+		if err != nil {
+			return nil, invalidRef(err, "unknown team %q", r)
+		}
+		if !slices.ContainsFunc(out, func(x dbq.Team) bool { return x.ID == t.ID }) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
 }
 
 // tokenRules are the POST /tokens checks that do not depend on who mints:
@@ -120,6 +179,9 @@ func (s *Service) tokenRules(in TokenInput, targetRole string, targetIsAgent, fr
 	if fromSession && slices.Contains(scopes, auth.ScopeAdmin) {
 		return "", nil, nil, httpx.Errorf(http.StatusForbidden, httpx.CodeForbidden,
 			"a web session cannot make a token with the admin scope; use a personal access token or the server command")
+	}
+	if in.Teams != nil && slices.Contains(scopes, auth.ScopeAdmin) {
+		return "", nil, nil, httpx.Invalid("a team-limited token cannot have the admin scope: admin routes act on the whole org")
 	}
 	if slices.Contains(scopes, auth.ScopeAdmin) && targetRole != "admin" {
 		return "", nil, nil, httpx.Invalid("the admin scope needs a user with the org admin role")
@@ -157,29 +219,66 @@ func (s *Service) tokenRules(in TokenInput, targetRole string, targetIsAgent, fr
 
 // insertPAT stores a new org-pinned PAT for target: only sha256 of the
 // secret and its 12-character prefix are stored. The secret is returned once.
+//
+// teams (T67) limits the token: nil is no limit. The token row and its team
+// rows are one transaction.
 func (s *Service) insertPAT(ctx context.Context, orgID uuid.UUID, target UserRef, name string, scopes []string,
-	createdBy *uuid.UUID, expires *time.Time) (CreatedToken, error) {
+	createdBy *uuid.UUID, expires *time.Time, teams []dbq.Team, aud *audit.Entry) (CreatedToken, error) {
 	nt, err := auth.GenerateToken()
 	if err != nil {
 		return CreatedToken{}, err
 	}
-	row, err := s.q.InsertAPIToken(ctx, dbq.InsertAPITokenParams{
-		UserID: target.ID, OrgID: &orgID, Kind: auth.KindPAT, Name: name, TokenHash: nt.Hash,
-		Prefix: nt.Prefix, Scopes: scopes, CreatedBy: createdBy, ExpiresAt: expires,
+	var row dbq.ApiToken
+	err = database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		q := dbq.New(tx)
+		var err error
+		row, err = q.InsertAPIToken(ctx, dbq.InsertAPITokenParams{
+			UserID: target.ID, OrgID: &orgID, Kind: auth.KindPAT, Name: name, TokenHash: nt.Hash,
+			Prefix: nt.Prefix, Scopes: scopes, CreatedBy: createdBy, ExpiresAt: expires, TeamLimited: teams != nil,
+		})
+		if err != nil {
+			return err
+		}
+		if teams != nil {
+			ids := make([]uuid.UUID, len(teams))
+			for i, t := range teams {
+				ids[i] = t.ID
+			}
+			if err := q.InsertTokenTeams(ctx, dbq.InsertTokenTeamsParams{OrgID: orgID, TokenID: row.ID, TeamIds: ids}); err != nil {
+				return err
+			}
+		}
+		if aud == nil {
+			return nil
+		}
+		e := *aud
+		e.SubjectID = &row.ID
+		return audit.Write(ctx, q, e)
 	})
 	var pg *pgconn.PgError
-	if errors.As(err, &pg) && pg.Code == database.CodeForeignKeyViolation && pg.ConstraintName == "api_tokens_user_id_fkey" {
-		// The user was deleted (DELETE /agents/{user}, decisions-T47) after the lookup: not found.
-		return CreatedToken{}, httpx.NotFound("user")
+	if errors.As(err, &pg) && pg.Code == database.CodeForeignKeyViolation {
+		switch pg.ConstraintName {
+		case "api_tokens_user_id_fkey":
+			// The user was deleted (DELETE /agents/{user}, decisions-T47) after the lookup: not found.
+			return CreatedToken{}, httpx.NotFound("user")
+		case "token_teams_org_id_team_id_fkey":
+			// A listed team was deleted after the lookup.
+			return CreatedToken{}, httpx.Invalid("unknown team")
+		}
 	}
 	if err != nil {
 		return CreatedToken{}, fmt.Errorf("insert token: %w", err)
 	}
-	return CreatedToken{
-		Token: Token{ID: row.ID, Kind: row.Kind, Name: row.Name, Prefix: row.Prefix, Scopes: row.Scopes, User: target,
-			CreatedAt: row.CreatedAt, ExpiresAt: row.ExpiresAt},
-		Secret: nt.Plaintext,
-	}, nil
+	t := Token{ID: row.ID, Kind: row.Kind, Name: row.Name, Prefix: row.Prefix, Scopes: row.Scopes, User: target,
+		CreatedAt: row.CreatedAt, ExpiresAt: row.ExpiresAt}
+	if teams != nil {
+		t.Teams = make([]string, len(teams))
+		for i, tm := range teams {
+			t.Teams[i] = tm.Key
+		}
+		slices.Sort(t.Teams)
+	}
+	return CreatedToken{Token: t, Secret: nt.Plaintext}, nil
 }
 
 // ErrMintNotFound is MintOperatorToken's answer for an unknown org, or a
@@ -212,7 +311,16 @@ func (s *Service) MintOperatorToken(ctx context.Context, orgSlug string, in Toke
 	if err != nil {
 		return CreatedToken{}, err
 	}
-	return s.insertPAT(ctx, org.ID, UserRef{ID: m.ID, Username: m.Username, Name: m.Name}, name, scopes, nil, expires)
+	// The operator can reach the whole install: every team of the org is one
+	// it may name.
+	teams, err := resolveTokenTeams(ctx, s.q, &auth.Org{ID: org.ID, Slug: org.Slug, Role: "admin", Access: auth.TeamAccess{All: true}}, in.Teams)
+	if err != nil {
+		return CreatedToken{}, err
+	}
+	return s.insertPAT(ctx, org.ID, UserRef{ID: m.ID, Username: m.Username, Name: m.Name}, name, scopes, nil, expires, teams,
+		// Host access: no actor (an operator has no account), via "cli"
+		// (decisions-T126 #2).
+		&audit.Entry{OrgID: &org.ID, Action: audit.TokenCreated, Via: audit.ViaCLI, SubjectType: audit.SubjectToken})
 }
 
 // RevokedToken is what RevokeToken tells the audit line. Never the secret.
@@ -228,12 +336,23 @@ type RevokedToken struct {
 
 // RevokeToken revokes a token pinned to org. Revoking twice is a no-op
 // (Newly is false the second time).
-func (s *Service) RevokeToken(ctx context.Context, org *auth.Org, id uuid.UUID) (RevokedToken, error) {
-	r, err := s.q.RevokeOrgToken(ctx, dbq.RevokeOrgTokenParams{OrgID: &org.ID, ID: id})
-	if err != nil {
-		return RevokedToken{}, notFound(err, "token")
-	}
-	return RevokedToken{ID: r.ID, Name: r.Name, Owner: r.OwnerUsername, Scopes: r.Scopes, ExpiresAt: r.ExpiresAt, Newly: r.NewlyRevoked}, nil
+// The audit row commits with the revoke (a repeat writes none).
+func (s *Service) RevokeToken(ctx context.Context, org *auth.Org, p *auth.Principal, id uuid.UUID) (RevokedToken, error) {
+	var out RevokedToken
+	err := database.InTx(ctx, s.pool, func(tx pgx.Tx) error {
+		q := dbq.New(tx)
+		r, err := q.RevokeOrgToken(ctx, dbq.RevokeOrgTokenParams{OrgID: &org.ID, ID: id})
+		if err != nil {
+			return notFound(err, "token")
+		}
+		out = RevokedToken{ID: r.ID, Name: r.Name, Owner: r.OwnerUsername, Scopes: r.Scopes, ExpiresAt: r.ExpiresAt, Newly: r.NewlyRevoked}
+		if !r.NewlyRevoked {
+			return nil
+		}
+		return audit.Write(ctx, q, audit.Entry{OrgID: &org.ID, Action: audit.TokenRevoked, ActorID: &p.UserID,
+			Via: audit.ViaFromKind(p.TokenKind), SubjectType: audit.SubjectToken, SubjectID: &r.ID})
+	})
+	return out, err
 }
 
 // Standing is a member's role and team access as read now.
@@ -276,7 +395,17 @@ func (s *Service) StillAuthorized(ctx context.Context, p *auth.Principal, orgID 
 			return Standing{}, false, fmt.Errorf("team access: %w", err)
 		}
 	}
-	return Standing{Role: m.Role, Access: auth.NewTeamAccess(m.Role, m.TeamAccess, ids)}, true, nil
+	st2 := Standing{Role: m.Role, Access: auth.NewTeamAccess(m.Role, m.TeamAccess, ids)}
+	if p.TeamLimited {
+		// The same narrowing as the auth middleware (T67), read again here so
+		// a stream follows a change of the owner's access.
+		tids, err := s.q.ListTokenTeamIDs(ctx, dbq.ListTokenTeamIDsParams{OrgID: orgID, TokenID: p.TokenID})
+		if err != nil {
+			return Standing{}, false, fmt.Errorf("token teams: %w", err)
+		}
+		st2.Role, st2.Access = auth.LimitedRole, st2.Access.Narrow(tids)
+	}
+	return st2, true, nil
 }
 
 // ListEvents reads the caller's feed after seq, oldest first (T20 #55): an

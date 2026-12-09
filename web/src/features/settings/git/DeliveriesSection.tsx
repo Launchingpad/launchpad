@@ -1,6 +1,6 @@
 import { useGitDeliveries } from '../../../api/gitIntegrations';
 import type { GitIntegration } from '../../../api/types';
-import { fullDate } from '../../../lib/time';
+import { fullDate, useDisplayFormats } from '../../../lib/time';
 import { EmptyState, SkeletonRows } from '../../../ui/States';
 import { FixedError } from '../FixedError';
 import { SettingsCard, SettingsSection } from '../SettingsParts';
@@ -15,6 +15,7 @@ import ui from '../../../styles/ui.module.css';
  * A row of no integration (a wrong secret) is listed on each integration of the provider and says so.
  */
 export function DeliveriesSection({ integration }: { integration: Pick<GitIntegration, 'id'> }) {
+  useDisplayFormats(); // LAUN-354: draw again when the date formats change
   const q = useGitDeliveries(integration.id);
   return (
     <SettingsSection

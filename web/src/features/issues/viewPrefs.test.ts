@@ -281,6 +281,25 @@ describe('sending the push-back (LAUN-141)', () => {
   });
 });
 
+describe('the device-only groups (LAUN-389)', () => {
+  it('never sends groupBy delegate or milestone to the server', async () => {
+    document.cookie = 'odt_csrf=csrf-test; path=/';
+    const bodies: Record<string, unknown>[] = [];
+    mockApi({
+      'PUT /api/v1/orgs/:org/me/views/:place': (req) => {
+        bodies.push(req.body as Record<string, unknown>);
+        return { json: {} };
+      },
+    });
+    await sendViews('orbit', [
+      { place: 'a', view: 'board', sort: 'manual', groupBy: 'delegate', at: 1 },
+      { place: 'b', view: 'board', sort: 'manual', groupBy: 'milestone', at: 2 },
+      { place: 'c', view: 'board', sort: 'manual', groupBy: 'assignee', at: 3 },
+    ] as Parameters<typeof sendViews>[1]);
+    expect(bodies.map((b) => b['groupBy']).sort()).toEqual(['assignee', 'state', 'state']);
+  });
+});
+
 describe('saveStored keeps the columns (LAUN-163)', () => {
   it('a change of layout or sort alone keeps hideEmpty and hidden', () => {
     localStorage.clear();

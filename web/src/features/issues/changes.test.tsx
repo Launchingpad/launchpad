@@ -181,6 +181,20 @@ describe('the Changes block', () => {
     ).toEqual(['/orbit/settings/integrations/int-1']);
   });
 
+  it('a request with no web URL (its host was not the connection host, LAUN-243) shows a plain text title', async () => {
+    setup(makeIssue(1), {
+      changes: [cr({ title: 'Fix login redirect', url: '', provider: 'gitlab', number: 9 })],
+    });
+    renderApp('/orbit/issue/ORB-1');
+    const block = await screen.findByRole('region', { name: 'Changes' });
+    expect(block).toHaveTextContent('!9 Fix login redirect');
+    expect(
+      within(block)
+        .getAllByRole('link')
+        .map((a) => a.getAttribute('href')),
+    ).toEqual(['/orbit/settings/integrations/int-1']);
+  });
+
   it('merged and draft requests say so', async () => {
     setup(makeIssue(1), {
       changes: [cr({ id: 'a', state: 'merged' }), cr({ id: 'b', number: 5, state: 'draft' })],

@@ -43,3 +43,13 @@ description = "fake relay secret of push_integration_test.go"
 condition = "AND"
 paths = ['''(^|/)server/internal/api/push_integration_test\.go$''']
 regexes = ['''^APIRELAYSECRET-8842$''']
+
+# The localStorage key of the initiatives list (a plain storage name, not a
+# secret; the default generic-api-key rule matches its shape). Allowed in that
+# ONE file only (path AND value); the same value elsewhere is a finding
+# (scripts/test-audit.sh). Added to the same rule as the push entry above.
+[[rules.allowlists]]
+description = "storage key of initiativeText.ts"
+condition = "AND"
+paths = ['''(^|/)web/src/features/initiatives/initiativeText\.ts$''']
+regexes = ['''^launchpad\.initiatives\.collapsed\.v1$''']

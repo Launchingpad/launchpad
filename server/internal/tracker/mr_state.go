@@ -113,6 +113,45 @@ type mrLinkRow struct {
 	Draft                             bool
 	HeadSHA, Review, Author, RepoPath string
 	ProviderUpdatedAt                 *time.Time
+	// Reviewers are the requested reviewer handles, lower case (LAUN-309).
+	Reviewers []string
+}
+
+// maxMRReviewers is the most reviewers a link keeps (migration 0050).
+const maxMRReviewers = 50
+
+// asciiLower lower-cases the ASCII letters only and reports a handle with any
+// other byte. strings.ToLower would fold U+212A (Kelvin sign) to 'k' and U+0130
+// to 'i', so a look-alike login could match an ASCII claim (as ListIssueMRLinks).
+func asciiLower(s string) (string, bool) {
+	b := []byte(s)
+	for i, c := range b {
+		switch {
+		case c >= 0x80:
+			return "", false
+		case c >= 'A' && c <= 'Z':
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b), true
+}
+
+// cleanReviewers cleans and cuts a reviewer list to what the column accepts:
+// ASCII handles only, lower case; no empty or repeated handle, at most
+// maxMRReviewers. A handle with a non-ASCII character is dropped: the claims it
+// is compared with (git_identities) are ASCII (decisions-T34 #4).
+func cleanReviewers(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, h := range in {
+		h, ok := asciiLower(cleanText(h, maxMRAuthorRunes))
+		if !ok || h == "" || slices.Contains(out, h) {
+			continue
+		}
+		if out = append(out, h); len(out) == maxMRReviewers {
+			break
+		}
+	}
+	return out
 }
 
 func timePtr(t time.Time) *time.Time {
@@ -158,6 +197,9 @@ func withEventFields(cur mrLinkRow, ev scm.Event) (next mrLinkRow, resetChecks b
 	if ev.ReviewRead {
 		next.Review = reviewOrNone(ev.Review) // the host's own answer (the backfill, LAUN-96)
 	}
+	if ev.ReviewersRead {
+		next.Reviewers = cleanReviewers(ev.Reviewers) // the whole list replaces the stored one (LAUN-309)
+	}
 	if h := cleanText(ev.HeadSHA, maxMRHeadSHARunes); h != "" {
 		next.HeadSHA = h
 		resetChecks = cur.HeadSHA != h
@@ -174,16 +216,24 @@ func withEventFields(cur mrLinkRow, ev scm.Event) (next mrLinkRow, resetChecks b
 	return next, resetChecks
 }
 
+func nonNilReviewers(r []string) []string {
+	if r == nil {
+		return []string{}
+	}
+	return r
+}
+
 func sameLink(a, b mrLinkRow) bool {
 	return a.State == b.State && a.URL == b.URL && a.Title == b.Title && a.Branch == b.Branch && a.Draft == b.Draft &&
-		a.HeadSHA == b.HeadSHA && a.Review == b.Review && a.Author == b.Author && a.RepoPath == b.RepoPath
+		a.HeadSHA == b.HeadSHA && a.Review == b.Review && a.Author == b.Author && a.RepoPath == b.RepoPath &&
+		slices.Equal(a.Reviewers, b.Reviewers)
 }
 
 func writeLink(ctx context.Context, q *dbq.Queries, orgID uuid.UUID, l mrLinkRow, reset bool) error {
 	if err := q.ApplyMRLink(ctx, dbq.ApplyMRLinkParams{
 		OrgID: orgID, ID: l.ID, Url: l.URL, Title: l.Title, SourceBranch: l.Branch, State: l.State, Draft: l.Draft,
 		HeadSha: l.HeadSHA, Review: l.Review, Author: l.Author, RepoPath: l.RepoPath,
-		ProviderUpdatedAt: l.ProviderUpdatedAt, ResetChecks: reset,
+		ProviderUpdatedAt: l.ProviderUpdatedAt, ResetChecks: reset, RequestedReviewers: nonNilReviewers(l.Reviewers),
 	}); err != nil {
 		return fmt.Errorf("update mr link: %w", err)
 	}
@@ -219,14 +269,39 @@ func stateActivity(from, to string, snap mrSnap) []activityRow {
 // mrEvent is the issue.updated event of a link change that did not move the
 // issue (a moved issue carries "changeRequests" in the event of its move). Its
 // scope is the issue's team (T20 #54).
-func mrEvent(issueID uuid.UUID, identifier, source string, teamID uuid.UUID, assignee *uuid.UUID, mr map[string]any) events.Scoped {
+func mrEvent(issueID uuid.UUID, identifier, source string, teamID uuid.UUID, assignee *uuid.UUID, mr map[string]any, outcome string) events.Scoped {
+	p := map[string]any{
+		"id": issueID, "identifier": identifier, "changes": []string{"changeRequests"}, "source": source,
+		"mergeRequest": mr, "teamId": teamID, "assigneeId": assignee,
+	}
+	if outcome != "" {
+		p["mrOutcome"] = outcome
+	}
 	return events.Event{
-		Type: events.IssueUpdated, EntityType: "issue", EntityID: issueID,
-		Payload: map[string]any{
-			"id": issueID, "identifier": identifier, "changes": []string{"changeRequests"}, "source": source,
-			"mergeRequest": mr, "teamId": teamID, "assigneeId": assignee,
-		},
+		Type: events.IssueUpdated, EntityType: "issue", EntityID: issueID, Payload: p,
 	}.In(events.ScopeTeams(teamID))
+}
+
+// mrOutcome is the outcome word of a link change that the issue's assignee is
+// told about (LAUN-311, decisions-T68): "merged" or "closed" when the state
+// of the link changed to it, else "approved" or "changes_requested" when the
+// review changed to it, else "". A merge wins over a review in the same
+// event. It is a fixed word: no handle, no title and no text of the host.
+func mrOutcome(cur, next mrLinkRow) string {
+	if next.State != cur.State && (next.State == "merged" || next.State == "closed") {
+		return next.State
+	}
+	if next.Review != cur.Review && (next.Review == "approved" || next.Review == "changes_requested") {
+		return next.Review
+	}
+	return ""
+}
+
+// setOutcome marks a move event with the outcome of the link change it carries.
+func setOutcome(e *events.Event, outcome string) {
+	if p, ok := e.Payload.(map[string]any); ok && outcome != "" {
+		p["mrOutcome"] = outcome
+	}
 }
 
 // addChange marks a move event as also changing the change requests.
@@ -295,11 +370,25 @@ func (s *Service) updateLinks(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 	// A close moves an issue only under a team rule (decisions-T44), and only
 	// an issue the event names in its branch or title (decisions-T5 #21).
 	var movable map[scm.Ref]bool
+	aliasMovable := map[uuid.UUID]bool{}
 	ruleCache := gitRuleCache{}
 	if plan.CloseLinks {
+		// An issue may be named by its current identifier or by one it had
+		// before a team move (LAUN-256, decisions-T93 #25).
 		keys := map[string]bool{}
+		ids := make([]uuid.UUID, 0, len(rows))
 		for _, r := range rows {
 			keys[r.TeamKey] = true
+			ids = append(ids, r.IssueID)
+		}
+		var aliases []dbq.ListIssueAliasRefsRow
+		if len(ids) > 0 {
+			if aliases, err = q.ListIssueAliasRefs(ctx, dbq.ListIssueAliasRefsParams{OrgID: hook.OrgID, IssueIds: ids}); err != nil {
+				return nil, 0, fmt.Errorf("issue aliases: %w", err)
+			}
+		}
+		for _, a := range aliases {
+			keys[a.TeamKey] = true
 		}
 		movable = map[scm.Ref]bool{}
 		for _, ref := range scm.MRRefs(func(k string) bool { return keys[k] }, ev.SourceBranch, ev.Title, ev.Description) {
@@ -307,11 +396,17 @@ func (s *Service) updateLinks(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 				movable[ref.Ref] = true
 			}
 		}
+		for _, a := range aliases {
+			if movable[scm.Ref{Key: a.TeamKey, Number: a.Number}] {
+				aliasMovable[a.IssueID] = true
+			}
+		}
 	}
 	var out []events.Scoped
 	for _, r := range rows {
 		cur := mrLinkRow{ID: r.ID, State: r.State, URL: r.Url, Title: r.Title, Branch: r.SourceBranch, Draft: r.Draft,
-			HeadSHA: r.HeadSha, Review: r.Review, Author: r.Author, RepoPath: r.RepoPath, ProviderUpdatedAt: r.ProviderUpdatedAt}
+			HeadSHA: r.HeadSha, Review: r.Review, Author: r.Author, RepoPath: r.RepoPath, ProviderUpdatedAt: r.ProviderUpdatedAt,
+			Reviewers: r.RequestedReviewers}
 		if cur.State == "merged" || eventOlder(ev, cur) {
 			continue
 		}
@@ -332,6 +427,9 @@ func (s *Service) updateLinks(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 		case plan.SetReview:
 			next = cur
 			next.Review = string(ev.ReviewValue())
+			if ev.ReviewersRead {
+				next.Reviewers = cleanReviewers(ev.Reviewers)
+			}
 			if t := timePtr(ev.OccurredAt); t != nil {
 				next.ProviderUpdatedAt = t
 			}
@@ -346,7 +444,8 @@ func (s *Service) updateLinks(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 		}
 		identifier := Identifier(r.TeamKey, r.IssueNumber)
 		var moved *events.Event
-		if plan.CloseLinks && next.State != cur.State && movable[scm.Ref{Key: r.TeamKey, Number: r.IssueNumber}] {
+		var cascaded []events.Event
+		if plan.CloseLinks && next.State != cur.State && (movable[scm.Ref{Key: r.TeamKey, Number: r.IssueNumber}] || aliasMovable[r.IssueID]) {
 			rules, err := ruleCache.get(ctx, q, hook.OrgID, r.TeamID)
 			if err != nil {
 				return nil, 0, err
@@ -357,7 +456,7 @@ func (s *Service) updateLinks(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 				if err != nil {
 					return nil, 0, fmt.Errorf("lock issue: %w", err)
 				}
-				if moved, err = s.moveByRule(ctx, q, hook.OrgID, issue, mv, identifier, ev.Provider, mr); err != nil {
+				if moved, cascaded, err = s.moveByRule(ctx, q, hook.OrgID, issue, mv, identifier, ev.Provider, mr, nil); err != nil {
 					return nil, 0, err
 				}
 			}
@@ -365,9 +464,13 @@ func (s *Service) updateLinks(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 		switch {
 		case moved != nil:
 			addChange(moved, "changeRequests")
+			setOutcome(moved, mrOutcome(cur, next))
 			out = append(out, moved.In(events.ScopeTeams(r.TeamID)))
+			for _, ce := range cascaded {
+				out = append(out, ce.In(events.ScopeTeams(r.TeamID)))
+			}
 		case !sameLink(cur, next) || reset:
-			out = append(out, mrEvent(r.IssueID, identifier, ev.Provider, r.TeamID, r.AssigneeID, mr))
+			out = append(out, mrEvent(r.IssueID, identifier, ev.Provider, r.TeamID, r.AssigneeID, mr, mrOutcome(cur, next)))
 		}
 	}
 	return out, len(rows), nil
@@ -455,18 +558,21 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 	if err != nil {
 		return nil, fmt.Errorf("list teams: %w", err)
 	}
-	byKey := make(map[string]dbq.Team, len(teams))
+	orgKeys := make(map[string]bool, len(teams))
 	byID := make(map[uuid.UUID]dbq.Team, len(teams))
 	for _, t := range teams {
+		// Any team key of the org can be NAMED: an issue that moved to another
+		// team is named by its old key (LAUN-256, decisions-T93 #25). The
+		// issue's CURRENT team must still be the repository's team (byID).
+		orgKeys[t.Key] = true
 		if onlyTeam != nil && t.ID != *onlyTeam {
 			continue
 		}
-		byKey[t.Key] = t
 		byID[t.ID] = t
 	}
 	// Only issues named in the branch or the title may move; an issue named
 	// only in the description is linked and keeps its state (decisions-T5).
-	refs := scm.MRRefs(func(k string) bool { _, ok := byKey[k]; return ok },
+	refs := scm.MRRefs(func(k string) bool { return orgKeys[k] },
 		ev.SourceBranch, ev.Title, ev.Description)
 	if len(refs) == 0 {
 		return nil, nil
@@ -478,10 +584,33 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 		keys = append(keys, r.Key)
 		numbers = append(numbers, r.Number)
 	}
-	cands, err := q.FindIssuesByKeyNumber(ctx, dbq.FindIssuesByKeyNumberParams{OrgID: hook.OrgID, Keys: keys, Numbers: numbers})
+	found, err := q.FindIssuesByKeyNumber(ctx, dbq.FindIssuesByKeyNumberParams{OrgID: hook.OrgID, Keys: keys, Numbers: numbers})
 	if err != nil {
 		return nil, fmt.Errorf("find linked issues: %w", err)
 	}
+	// One candidate per issue: an issue named by both its new and an old
+	// identifier is handled once, and may move when ANY name allows it
+	// (LAUN-256). cands stays in id order.
+	type cand struct {
+		ID      uuid.UUID
+		TeamID  uuid.UUID
+		TeamKey string
+		Number  int32
+		MayMove bool
+	}
+	var uniq []cand
+	for _, c := range found {
+		mayMove, named := want[scm.Ref{Key: c.RefKey, Number: c.RefNumber}]
+		if !named {
+			continue
+		}
+		if n := len(uniq); n > 0 && uniq[n-1].ID == c.ID {
+			uniq[n-1].MayMove = uniq[n-1].MayMove || mayMove
+			continue
+		}
+		uniq = append(uniq, cand{ID: c.ID, TeamID: c.TeamID, TeamKey: c.TeamKey, Number: c.Number, MayMove: mayMove})
+	}
+	cands := uniq
 
 	title := cleanText(ev.Title, maxMRTextRunes)
 	attTitle := cleanText(fmt.Sprintf("%s: %s", changeLabel(ev), title), maxTitleRunes)
@@ -494,7 +623,7 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 	// held one of them first could deadlock with it (decisions-T14 #10).
 	var teamIDs []uuid.UUID
 	for _, c := range cands {
-		if _, named := want[scm.Ref{Key: c.TeamKey, Number: c.Number}]; named && !slices.Contains(teamIDs, c.TeamID) {
+		if !slices.Contains(teamIDs, c.TeamID) {
 			if _, ok := byID[c.TeamID]; ok {
 				teamIDs = append(teamIDs, c.TeamID)
 			}
@@ -514,19 +643,25 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 	// cands is ORDER BY id: the rows are locked in id order, so two events
 	// naming the same issues cannot deadlock (supabase lock-deadlock-prevention).
 	for _, c := range cands {
-		ref := scm.Ref{Key: c.TeamKey, Number: c.Number}
-		mayMove, named := want[ref]
+		mayMove := c.MayMove
 		team, ok := byID[c.TeamID]
-		if !named || !ok {
+		if !ok {
 			continue
 		}
 		cur, err := q.LockIssue(ctx, dbq.LockIssueParams{OrgID: hook.OrgID, ID: c.ID})
 		if err != nil {
 			return nil, fmt.Errorf("lock issue: %w", err)
 		}
+		// A move (LAUN-256) can commit between the candidate read and this lock.
+		// The rank lock held is the OLD team's, and the repository may not map the
+		// new team: skip, like autoCloseIssue (decisions-T93 #36).
+		if cur.TeamID != c.TeamID {
+			continue
+		}
 		identifier := Identifier(team.Key, cur.Number)
 
 		stale, changed := false, false
+		outcome := "" // the link change the assignee is told about (decisions-T68)
 		// transitioned: this event made the link or changed its state (or made a
 		// draft ready). A team rule moves an issue only then, so an event that
 		// changes nothing on the link (a second merge, an open the backfill reads
@@ -535,7 +670,8 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 		_, err = q.InsertMRLink(ctx, dbq.InsertMRLinkParams{OrgID: hook.OrgID, IssueID: cur.ID, IntegrationID: hook.IntegrationID,
 			RepoKey: repoKey, Number: number, Url: incoming.URL, Title: incoming.Title, State: incoming.State, SourceBranch: incoming.Branch,
 			Draft: incoming.Draft, HeadSha: incoming.HeadSHA, Review: incoming.Review, Author: incoming.Author,
-			RepoPath: incoming.RepoPath, ProviderUpdatedAt: incoming.ProviderUpdatedAt})
+			RepoPath: incoming.RepoPath, ProviderUpdatedAt: incoming.ProviderUpdatedAt,
+			RequestedReviewers: nonNilReviewers(incoming.Reviewers)})
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			// Linked before: refresh it, no second attachment, not "linked"
@@ -546,7 +682,8 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 				return nil, fmt.Errorf("lock mr link: %w", err)
 			}
 			link := mrLinkRow{ID: row.ID, State: row.State, URL: row.Url, Title: row.Title, Branch: row.SourceBranch, Draft: row.Draft,
-				HeadSHA: row.HeadSha, Review: row.Review, Author: row.Author, RepoPath: row.RepoPath, ProviderUpdatedAt: row.ProviderUpdatedAt}
+				HeadSHA: row.HeadSha, Review: row.Review, Author: row.Author, RepoPath: row.RepoPath, ProviderUpdatedAt: row.ProviderUpdatedAt,
+				Reviewers: row.RequestedReviewers}
 			next, reset, st := nextLinkForLinkPlan(link, ev, plan)
 			stale = st
 			if next != nil {
@@ -554,6 +691,7 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 					return nil, err
 				}
 				changed = !sameLink(link, *next) || reset
+				outcome = mrOutcome(link, *next)
 				transitioned = next.State != link.State || (link.Draft && !next.Draft)
 				if next.State != link.State {
 					if err := insertActivity(ctx, q, hook.OrgID, cur.ID, nil, ev.Provider, stateActivity(link.State, next.State, snapMR(ev.Provider, *next, number))...); err != nil {
@@ -574,21 +712,24 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 			if err := insertActivity(ctx, q, hook.OrgID, cur.ID, nil, ev.Provider, rows...); err != nil {
 				return nil, err
 			}
-			row, err := linkAttachmentParams(cur.ID, ev.URL, attTitle)
-			if err != nil {
-				return nil, err
+			// No URL (its host was not the connection's, LAUN-243): no attachment.
+			if ev.URL != "" {
+				row, err := linkAttachmentParams(cur.ID, ev.URL, attTitle)
+				if err != nil {
+					return nil, err
+				}
+				// No creator: the git host made the link, not a user (the column is
+				// nullable; the API path sets the caller).
+				row.OrgID, row.Subtitle, row.CreatorID = hook.OrgID, attSubtitle, nil
+				att, err := q.InsertAttachment(ctx, row)
+				if err != nil {
+					return nil, fmt.Errorf("insert mr link attachment: %w", err)
+				}
+				out = append(out, events.Event{
+					Type: events.AttachmentCreated, EntityType: "attachment", EntityID: att.ID,
+					Payload: map[string]any{"id": att.ID, "issueId": cur.ID, "kind": "link", "source": ev.Provider},
+				}.In(events.ScopeTeams(cur.TeamID)))
 			}
-			// No creator: the git host made the link, not a user (the column is
-			// nullable; the API path sets the caller).
-			row.OrgID, row.Subtitle, row.CreatorID = hook.OrgID, attSubtitle, nil
-			att, err := q.InsertAttachment(ctx, row)
-			if err != nil {
-				return nil, fmt.Errorf("insert mr link attachment: %w", err)
-			}
-			out = append(out, events.Event{
-				Type: events.AttachmentCreated, EntityType: "attachment", EntityID: att.ID,
-				Payload: map[string]any{"id": att.ID, "issueId": cur.ID, "kind": "link", "source": ev.Provider},
-			}.In(events.ScopeTeams(cur.TeamID)))
 		}
 
 		var mv gitMove
@@ -602,7 +743,7 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 				mv = gitMove{}
 			}
 		}
-		e, err := s.moveByRule(ctx, q, hook.OrgID, cur, mv, identifier, ev.Provider, mr)
+		e, cascaded, err := s.moveByRule(ctx, q, hook.OrgID, cur, mv, identifier, ev.Provider, mr, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -611,10 +752,14 @@ func (s *Service) linkAndMove(ctx context.Context, tx pgx.Tx, q *dbq.Queries, ho
 			res.moved++
 			if changed {
 				addChange(e, "changeRequests")
+				setOutcome(e, outcome)
 			}
 			out = append(out, e.In(events.ScopeTeams(cur.TeamID)))
+			for _, ce := range cascaded {
+				out = append(out, ce.In(events.ScopeTeams(cur.TeamID)))
+			}
 		case changed:
-			out = append(out, mrEvent(cur.ID, identifier, ev.Provider, cur.TeamID, cur.AssigneeID, mr))
+			out = append(out, mrEvent(cur.ID, identifier, ev.Provider, cur.TeamID, cur.AssigneeID, mr, outcome))
 		}
 	}
 	return out, nil

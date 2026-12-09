@@ -38,6 +38,24 @@ func (q *Queries) AttachmentKeyHeldSystem(ctx context.Context, arg AttachmentKey
 	return held, err
 }
 
+const deleteAttachment = `-- name: DeleteAttachment :execrows
+DELETE FROM attachments WHERE org_id = $1 AND id = $2
+`
+
+type DeleteAttachmentParams struct {
+	OrgID uuid.UUID
+	ID    uuid.UUID
+}
+
+// scope: resolved
+func (q *Queries) DeleteAttachment(ctx context.Context, arg DeleteAttachmentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteAttachment, arg.OrgID, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getAttachment = `-- name: GetAttachment :one
 SELECT a.id, a.issue_id, a.kind, a.title, a.subtitle, a.url, a.object_key, a.filename,
        a.content_type, a.size_bytes, a.creator_id, a.created_at,
@@ -224,4 +242,49 @@ func (q *Queries) ListIssueAttachments(ctx context.Context, arg ListIssueAttachm
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockAttachment = `-- name: LockAttachment :one
+SELECT a.id, a.issue_id, a.kind, a.object_key, a.creator_id
+FROM attachments a
+JOIN issues i ON i.org_id = a.org_id AND i.id = a.issue_id
+WHERE a.org_id = $1 AND a.id = $2
+  AND ($3::bool OR i.team_id = ANY($4::uuid[]))
+FOR UPDATE OF a
+`
+
+type LockAttachmentParams struct {
+	OrgID    uuid.UUID
+	ID       uuid.UUID
+	AllTeams bool
+	TeamIds  []uuid.UUID
+}
+
+type LockAttachmentRow struct {
+	ID        uuid.UUID
+	IssueID   uuid.UUID
+	Kind      string
+	ObjectKey *string
+	CreatorID *uuid.UUID
+}
+
+// scope: team
+// The delete path (LAUN-331, T49): the row locked, team scoped by its issue
+// like GetAttachment, so a hidden attachment is not found.
+func (q *Queries) LockAttachment(ctx context.Context, arg LockAttachmentParams) (LockAttachmentRow, error) {
+	row := q.db.QueryRow(ctx, lockAttachment,
+		arg.OrgID,
+		arg.ID,
+		arg.AllTeams,
+		arg.TeamIds,
+	)
+	var i LockAttachmentRow
+	err := row.Scan(
+		&i.ID,
+		&i.IssueID,
+		&i.Kind,
+		&i.ObjectKey,
+		&i.CreatorID,
+	)
+	return i, err
 }

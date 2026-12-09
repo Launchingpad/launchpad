@@ -35,6 +35,9 @@ const (
 	KindComment     = "comment"
 	KindStateChange = "state_change"
 	KindNewIssue    = "new_issue"
+	// KindChangeRequest (LAUN-311): a change request linked to the issue was
+	// approved, got changes requested, was merged or was closed.
+	KindChangeRequest = "change_request"
 )
 
 // Item is one change in the mail.
@@ -44,6 +47,7 @@ type Item struct {
 	FromState string // state_change only; empty when unknown
 	ToState   string
 	Excerpt   string // empty unless the person asked for excerpts
+	Outcome   string // change_request only: approved, changes_requested, merged or closed
 }
 
 // Input is everything a mail needs. Items are in the order to show. Primary
@@ -129,6 +133,8 @@ func shortReason(kind string) string {
 		return "State changed"
 	case KindNewIssue:
 		return "New issue"
+	case KindChangeRequest:
+		return "Change request update"
 	}
 	return "Update"
 }
@@ -141,6 +147,8 @@ func why(kind, team string) string {
 		return "you were mentioned"
 	case KindNewIssue:
 		return "you follow the team " + team
+	case KindChangeRequest:
+		return "a change request is linked to an issue assigned to you"
 	default:
 		return "you are the creator, the assignee or a commenter of this issue, or you subscribed to it"
 	}
@@ -177,6 +185,19 @@ func line(it Item, team string) string {
 		return withActor(s, actor)
 	case KindNewIssue:
 		return withActor("New issue in team "+team, actor)
+	case KindChangeRequest:
+		// A fixed sentence per outcome: no title, no handle, no host text.
+		switch it.Outcome {
+		case "approved":
+			return "A linked change request was approved"
+		case "changes_requested":
+			return "Changes were requested on a linked change request"
+		case "merged":
+			return "A linked change request was merged"
+		case "closed":
+			return "A linked change request was closed"
+		}
+		return "A linked change request was updated"
 	}
 	return withActor("Update", actor)
 }
@@ -274,4 +295,127 @@ func moreHTML(m string) string {
 		return ""
 	}
 	return "<p>" + htmltemplate.HTMLEscapeString(m) + "</p>\n"
+}
+
+// KindProjectFollow is a change in a project the person follows (LAUN-277).
+const KindProjectFollow = "project_follow"
+
+// ProjectFollowEvent is one thing that happened: What is new_issue,
+// issue_closed, update or description; StateType is completed or canceled for
+// issue_closed.
+type ProjectFollowEvent struct {
+	What      string
+	StateType string
+}
+
+// ProjectFollowInput is everything the follow mail needs. It holds the project
+// name, an issue identifier and links only: no title, no text, no address.
+type ProjectFollowInput struct {
+	ProjectName string
+	ProjectURL  string
+	// IssueIdent and IssueURL are empty for an event that names no issue.
+	IssueIdent     string
+	IssueURL       string
+	SettingsURL    string
+	UnsubscribeURL string
+	Events         []ProjectFollowEvent
+	NotEmailed     int
+}
+
+func followSentence(e ProjectFollowEvent, name string) (sentence, short string) {
+	switch e.What {
+	case "new_issue":
+		return "A new issue was added to " + name + ".", "New issue"
+	case "issue_closed":
+		if e.StateType == "canceled" {
+			return "An issue in " + name + " was canceled.", "Issue canceled"
+		}
+		return "An issue in " + name + " was completed.", "Issue completed"
+	case "update":
+		return "A new project update was posted for " + name + ".", "New update"
+	case "description":
+		return "The description of " + name + " changed.", "Description changed"
+	}
+	return "Something changed in " + name + ".", "Update"
+}
+
+// BuildProjectFollow renders the mail of one project follow: fixed sentences
+// built from the project name and an issue identifier.
+func BuildProjectFollow(in ProjectFollowInput) Rendered {
+	name := Cut(OneLine(in.ProjectName), MaxTitle)
+	more := ""
+	switch {
+	case in.NotEmailed == 1:
+		more = "1 more update was not emailed. See your inbox."
+	case in.NotEmailed > 1:
+		more = fmt.Sprintf("%d more updates were not emailed. See your inbox.", in.NotEmailed)
+	}
+	esc := htmltemplate.HTMLEscapeString
+	var text, html, subject string
+	for i, e := range in.Events {
+		sentence, short := followSentence(e, name)
+		if i == 0 {
+			subject = name + ": " + short
+		}
+		text += sentence + "\n"
+		html += "<p>" + esc(sentence) + "</p>\n"
+	}
+	text += "\n"
+	if in.IssueIdent != "" {
+		text += "Issue " + in.IssueIdent + ": " + in.IssueURL + "\n"
+		html += "<p><a href=\"" + esc(in.IssueURL) + "\">Open " + esc(in.IssueIdent) + "</a></p>\n"
+	}
+	text += "Project: " + in.ProjectURL + "\n\n" + moreText(more) +
+		"--\nYou get this email because you follow this project.\n" +
+		"Notification settings: " + in.SettingsURL + "\n" +
+		"Stop this kind of email: " + in.UnsubscribeURL + "\n"
+	html += "<p><a href=\"" + esc(in.ProjectURL) + "\">Open the project</a></p>\n" + moreHTML(more) +
+		"<hr>\n<p style=\"color: #555; font-size: 12px;\">You get this email because you follow this project.<br>\n" +
+		"<a href=\"" + esc(in.SettingsURL) + "\">Notification settings</a> &middot; " +
+		"<a href=\"" + esc(in.UnsubscribeURL) + "\">Stop this kind of email</a></p>\n"
+	return Rendered{Subject: subject, Text: text, HTML: html}
+}
+
+// KindPulseSummary is the Pulse summary (LAUN-296).
+const KindPulseSummary = "pulse_summary"
+
+// PulseSummaryInput is everything the summary mail needs: two counts and
+// links. No project name, no update text, no address.
+type PulseSummaryInput struct {
+	Updates        int
+	Projects       int
+	Weekly         bool
+	PulseURL       string
+	SettingsURL    string
+	UnsubscribeURL string
+}
+
+// BuildPulseSummary renders the Pulse summary mail.
+func BuildPulseSummary(in PulseSummaryInput) Rendered {
+	// A weekday summary covers the time since the last one (a Monday covers the
+	// weekend too), so it does not say "today".
+	period := "since the last summary"
+	subject := "Pulse: your daily summary"
+	if in.Weekly {
+		period, subject = "this week", "Pulse: your weekly summary"
+	}
+	upd := fmt.Sprintf("%d project updates", in.Updates)
+	if in.Updates == 1 {
+		upd = "1 project update"
+	}
+	prj := fmt.Sprintf("%d projects", in.Projects)
+	if in.Projects == 1 {
+		prj = "1 project"
+	}
+	sentence := fmt.Sprintf("There %s %s %s from %s you follow or lead.", map[bool]string{true: "was", false: "were"}[in.Updates == 1], upd, period, prj)
+	esc := htmltemplate.HTMLEscapeString
+	text := sentence + "\n\nPulse: " + in.PulseURL + "\n\n" +
+		"--\nYou get this email because you turned on the Pulse summary.\n" +
+		"Notification settings: " + in.SettingsURL + "\n" +
+		"Stop this kind of email: " + in.UnsubscribeURL + "\n"
+	html := "<p>" + esc(sentence) + "</p>\n<p><a href=\"" + esc(in.PulseURL) + "\">Open Pulse</a></p>\n" +
+		"<hr>\n<p style=\"color: #555; font-size: 12px;\">You get this email because you turned on the Pulse summary.<br>\n" +
+		"<a href=\"" + esc(in.SettingsURL) + "\">Notification settings</a> &middot; " +
+		"<a href=\"" + esc(in.UnsubscribeURL) + "\">Stop this kind of email</a></p>\n"
+	return Rendered{Subject: subject, Text: text, HTML: html}
 }

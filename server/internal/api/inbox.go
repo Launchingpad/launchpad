@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -40,6 +41,18 @@ func (s *Server) listInbox(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.fail(w, r, httpx.Invalid("archived must be true or false"))
 		return
+	}
+	switch q.Get("snoozed") {
+	case "", "false":
+	case "true":
+		in.Snoozed = true
+	default:
+		s.fail(w, r, httpx.Invalid("snoozed must be true or false"))
+		return
+	}
+	in.Search = q.Get("q")
+	if k := q.Get("kinds"); k != "" {
+		in.Kinds = strings.Split(k, ",")
 	}
 	if l := q.Get("limit"); l != "" {
 		n, err := strconv.Atoi(l)
@@ -111,6 +124,25 @@ func (s *Server) readAllInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.Marked > 0 {
+		s.wakeInbox(r, o.ID)
+	}
+	httpx.WriteJSON(w, http.StatusOK, res)
+}
+
+// deleteReadInbox: POST .../notifications/delete-read (LAUN-293, T86 #14).
+func (s *Server) deleteReadInbox(w http.ResponseWriter, r *http.Request) {
+	o, p := ctxOrgPrincipal(r)
+	var in notify.DeleteReadInput
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	res, err := s.notify.DeleteRead(r.Context(), o, p.UserID, in)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if res.Deleted > 0 {
 		s.wakeInbox(r, o.ID)
 	}
 	httpx.WriteJSON(w, http.StatusOK, res)

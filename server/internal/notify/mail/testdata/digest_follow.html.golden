@@ -1,0 +1,13 @@
+<p><strong>Needs your attention</strong></p>
+<ul>
+<li><a href="https://launchpad.example.com/orbit/issue/ORB-1">[ORB-1] First issue</a>: Alice assigned this to you</li>
+</ul>
+<p><strong>Updates</strong></p>
+<ul>
+<li><a href="https://launchpad.example.com/orbit/issue/ORB-7">Apollo &lt;i&gt; [ORB-7]</a>: An issue in Apollo &lt;i&gt; was canceled.</li>
+<li><a href="https://launchpad.example.com/orbit/projects/p1">Apollo &lt;i&gt;</a>: A new project update was posted for Apollo &lt;i&gt;.</li>
+<li><a href="https://launchpad.example.com/orbit/issue/ORB-8">Apollo &lt;i&gt; [ORB-8]</a>: 3 updates</li>
+</ul>
+<hr>
+<p style="color: #555; font-size: 12px;">You get this email because your delivery or quiet hours setting groups updates into a digest. The stop link turns off email only for the kinds of update listed here. Your digest and quiet hours settings stay.<br>
+<a href="https://launchpad.example.com/orbit/settings/notifications">Notification settings</a> &middot; <a href="https://launchpad.example.com/unsubscribe/TOKEN">Stop these kinds of email</a></p>

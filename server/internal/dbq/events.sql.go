@@ -120,7 +120,12 @@ func (q *Queries) BackfillCycleTeams(ctx context.Context, arg BackfillCycleTeams
 }
 
 const backfillDocumentProjects = `-- name: BackfillDocumentProjects :many
-SELECT id, project_id FROM documents WHERE org_id = $1 AND id = ANY($2::uuid[])
+SELECT d.id, d.project_id, d.team_id, di.team_id AS issue_team_id, dc.team_id AS cycle_team_id, dini.team_id AS initiative_team_id
+FROM documents d
+LEFT JOIN issues di ON di.org_id = d.org_id AND di.id = d.issue_id
+LEFT JOIN cycles dc ON dc.org_id = d.org_id AND dc.id = d.cycle_id
+LEFT JOIN initiatives dini ON dini.org_id = d.org_id AND dini.id = d.initiative_id
+WHERE d.org_id = $1 AND d.id = ANY($2::uuid[])
 `
 
 type BackfillDocumentProjectsParams struct {
@@ -129,12 +134,17 @@ type BackfillDocumentProjectsParams struct {
 }
 
 type BackfillDocumentProjectsRow struct {
-	ID        uuid.UUID
-	ProjectID *uuid.UUID
+	ID               uuid.UUID
+	ProjectID        *uuid.UUID
+	TeamID           *uuid.UUID
+	IssueTeamID      *uuid.UUID
+	CycleTeamID      *uuid.UUID
+	InitiativeTeamID *uuid.UUID
 }
 
 // scope: system
-// project_id NULL: an org-level document (#38).
+// project_id NULL and team_id NULL: an org-level document (#38). team_id is the
+// resolved team of a team, issue or cycle parent (T100 #5, #7).
 func (q *Queries) BackfillDocumentProjects(ctx context.Context, arg BackfillDocumentProjectsParams) ([]BackfillDocumentProjectsRow, error) {
 	rows, err := q.db.Query(ctx, backfillDocumentProjects, arg.OrgID, arg.Ids)
 	if err != nil {
@@ -144,7 +154,14 @@ func (q *Queries) BackfillDocumentProjects(ctx context.Context, arg BackfillDocu
 	items := []BackfillDocumentProjectsRow{}
 	for rows.Next() {
 		var i BackfillDocumentProjectsRow
-		if err := rows.Scan(&i.ID, &i.ProjectID); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProjectID,
+			&i.TeamID,
+			&i.IssueTeamID,
+			&i.CycleTeamID,
+			&i.InitiativeTeamID,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -445,23 +462,43 @@ func (q *Queries) BackfillTeams(ctx context.Context, arg BackfillTeamsParams) ([
 	return items, nil
 }
 
-const getDocumentProjectIDSystem = `-- name: GetDocumentProjectIDSystem :one
-SELECT project_id FROM documents WHERE org_id = $1 AND id = $2
+const getDocumentParentSystem = `-- name: GetDocumentParentSystem :one
+SELECT d.project_id, d.team_id, di.team_id AS issue_team_id, dc.team_id AS cycle_team_id, dini.team_id AS initiative_team_id
+FROM documents d
+LEFT JOIN issues di ON di.org_id = d.org_id AND di.id = d.issue_id
+LEFT JOIN cycles dc ON dc.org_id = d.org_id AND dc.id = d.cycle_id
+LEFT JOIN initiatives dini ON dini.org_id = d.org_id AND dini.id = d.initiative_id
+WHERE d.org_id = $1 AND d.id = $2
 `
 
-type GetDocumentProjectIDSystemParams struct {
+type GetDocumentParentSystemParams struct {
 	OrgID uuid.UUID
 	ID    uuid.UUID
 }
 
+type GetDocumentParentSystemRow struct {
+	ProjectID        *uuid.UUID
+	TeamID           *uuid.UUID
+	IssueTeamID      *uuid.UUID
+	CycleTeamID      *uuid.UUID
+	InitiativeTeamID *uuid.UUID
+}
+
 // scope: system
-// The project of a document (NULL: an org-level document), for the scope of
-// an event about the document or its comments (T20 #54).
-func (q *Queries) GetDocumentProjectIDSystem(ctx context.Context, arg GetDocumentProjectIDSystemParams) (*uuid.UUID, error) {
-	row := q.db.QueryRow(ctx, getDocumentProjectIDSystem, arg.OrgID, arg.ID)
-	var project_id *uuid.UUID
-	err := row.Scan(&project_id)
-	return project_id, err
+// The project of a document, and the resolved team of a team, issue or cycle
+// parent; both NULL: an org-level document. For the scope of an event about
+// the document or its comments (T20 #54, T100 #7).
+func (q *Queries) GetDocumentParentSystem(ctx context.Context, arg GetDocumentParentSystemParams) (GetDocumentParentSystemRow, error) {
+	row := q.db.QueryRow(ctx, getDocumentParentSystem, arg.OrgID, arg.ID)
+	var i GetDocumentParentSystemRow
+	err := row.Scan(
+		&i.ProjectID,
+		&i.TeamID,
+		&i.IssueTeamID,
+		&i.CycleTeamID,
+		&i.InitiativeTeamID,
+	)
+	return i, err
 }
 
 const insertEvent = `-- name: InsertEvent :exec

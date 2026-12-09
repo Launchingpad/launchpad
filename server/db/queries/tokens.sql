@@ -1,17 +1,41 @@
 -- name: InsertAPIToken :one
 -- scope: system
-INSERT INTO api_tokens (user_id, org_id, kind, name, token_hash, prefix, scopes, created_by, expires_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+INSERT INTO api_tokens (user_id, org_id, kind, name, token_hash, prefix, scopes, created_by, expires_at, team_limited)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 RETURNING *;
 
 -- name: GetTokenByHash :one
 -- scope: system
-SELECT t.id, t.user_id, t.org_id, t.kind, t.scopes, t.expires_at, t.revoked_at, t.last_used_at,
+SELECT t.id, t.user_id, t.org_id, t.kind, t.scopes, t.expires_at, t.revoked_at, t.last_used_at, t.team_limited,
        u.username, u.name AS user_name, u.email AS user_email, u.is_agent, u.deactivated_at,
        u.is_platform_admin
 FROM api_tokens t
 JOIN users u ON u.id = t.user_id
 WHERE t.token_hash = $1;
+
+-- name: InsertTokenTeams :exec
+-- scope: admin
+-- LAUN-300 (decisions-T67): the teams a new token is limited to. Runs in the
+-- transaction that inserts the token; the ids were resolved in the org.
+INSERT INTO token_teams (org_id, token_id, team_id)
+SELECT sqlc.arg(org_id)::uuid, sqlc.arg(token_id)::uuid, unnest(sqlc.arg(team_ids)::uuid[])
+ON CONFLICT DO NOTHING;
+
+-- name: ListTokenTeamIDs :many
+-- scope: system
+-- The teams of one team-limited token, read with the token on every request
+-- (the auth middleware) and on every stream page. It is not a viewer query:
+-- the token's own list is intersected with the owner's access in Go.
+SELECT team_id FROM token_teams WHERE org_id = $1 AND token_id = $2;
+
+-- name: ListOrgTokenTeamKeys :many
+-- scope: admin
+-- The team keys of every team-limited token of the org, for the token list.
+SELECT tt.token_id, t.key
+FROM token_teams tt
+JOIN teams t ON t.org_id = tt.org_id AND t.id = tt.team_id
+WHERE tt.org_id = $1
+ORDER BY t.key;
 
 -- name: TouchTokenLastUsed :exec
 -- scope: system
@@ -21,7 +45,7 @@ WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 mi
 
 -- name: ListOrgTokens :many
 -- scope: admin
-SELECT t.id, t.kind, t.name, t.prefix, t.scopes, t.created_at, t.expires_at, t.last_used_at, t.revoked_at,
+SELECT t.id, t.kind, t.name, t.prefix, t.scopes, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.team_limited,
        u.id AS user_id, u.username, u.name AS user_name
 FROM api_tokens t
 JOIN users u ON u.id = t.user_id

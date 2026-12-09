@@ -197,3 +197,18 @@ WHERE org_id = $1 AND state = 'skipped' AND skip_reason = 'rate_cap' AND next_at
 -- name: CountPushDevicesOfOrg :one
 -- scope: admin
 SELECT count(*) FROM push_devices WHERE org_id = $1;
+
+-- LAUN-295 (T97 #21): quiet hours defer a push to the end of the window. The row
+-- stays pending and no attempt is counted.
+-- name: DeferPushOutbox :execrows
+-- scope: system
+UPDATE push_outbox SET state = 'pending', next_attempt_at = sqlc.arg('until')
+WHERE org_id = $1 AND id = $2 AND state = 'sending';
+
+-- name: ReleaseHeldPushOutbox :execrows
+-- scope: own
+-- A change of the person's quiet setting: their deferred pushes are due again.
+UPDATE push_outbox o SET next_attempt_at = sqlc.arg('now')
+FROM push_devices d
+WHERE o.org_id = $1 AND d.org_id = o.org_id AND d.id = o.device_id AND d.user_id = $2
+  AND o.state = 'pending' AND o.attempts = 0 AND o.next_attempt_at > sqlc.arg('now');

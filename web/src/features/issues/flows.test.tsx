@@ -251,13 +251,6 @@ describe('narrow screen controls (LAUN-16)', () => {
       window.matchMedia = orig;
     }
   });
-
-  it('a board card shows its created date', async () => {
-    tracker([makeIssue(1, { title: 'Card', createdAt: '2026-10-05T12:00:00Z' })]);
-    renderApp('/orbit/issues?view=board');
-    await screen.findByText('Card');
-    expect(screen.getByText(/Created 5 Oct 2026/)).toBeInTheDocument();
-  });
 });
 
 describe('issue detail', () => {

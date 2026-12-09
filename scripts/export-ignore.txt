@@ -3,3 +3,4 @@
 # are ignored. scripts/export-public.sh removes these from the exported tree.
 CLAUDE.local.md
 .gitlab-ci.yml
+.circleci

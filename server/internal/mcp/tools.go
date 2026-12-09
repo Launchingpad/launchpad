@@ -19,6 +19,10 @@ const (
 	ProfileFull Profile = "full"
 	// ProfileReviewer exposes only reviewerTools. Its client is read-only too.
 	ProfileReviewer Profile = "reviewer"
+	// ProfileReadOnly exposes every tool marked ReadOnly (LAUN-315). Its
+	// client is read-only too: no write tool is registered and no request
+	// but GET can leave the process.
+	ProfileReadOnly Profile = "readonly"
 )
 
 // reviewerTools is the whole reviewer surface (docs/architecture.md, "MCP
@@ -33,8 +37,10 @@ func ParseProfile(s string) (Profile, error) {
 		return ProfileFull, nil
 	case ProfileReviewer:
 		return ProfileReviewer, nil
+	case ProfileReadOnly:
+		return ProfileReadOnly, nil
 	}
-	return "", fmt.Errorf("unknown profile %q (want full or reviewer)", s)
+	return "", fmt.Errorf("unknown profile %q (want full, readonly or reviewer)", s)
 }
 
 // param is one tool argument. Type is a JSON-schema type: string, integer,
@@ -46,9 +52,11 @@ type param struct {
 	Required bool
 	Nullable bool
 	Enum     []string
-	// Items is the item schema of an array of objects. Nil: an array of
+	// Items is the item schema of an array of objects (or of integers, when its type says so). Nil: an array of
 	// strings.
 	Items map[string]any
+	// ItemEnum lists the allowed words of an array of strings.
+	ItemEnum []string
 }
 
 // handler runs one tool call. The args are already checked against the
@@ -80,6 +88,8 @@ func (tl *tool) inputSchema() map[string]any {
 		if p.Type == "array" {
 			if p.Items != nil {
 				s["items"] = p.Items
+			} else if len(p.ItemEnum) > 0 {
+				s["items"] = map[string]any{"type": "string", "enum": p.ItemEnum}
 			} else {
 				s["items"] = map[string]any{"type": "string"}
 			}
@@ -202,6 +212,17 @@ func normalise(p param, v json.RawMessage) (json.RawMessage, error) {
 			}
 		}
 		return json.RawMessage(strconv.FormatBool(b)), nil
+	case "object":
+		// Some clients send an object JSON-encoded as a string.
+		var str string
+		if json.Unmarshal(v, &str) == nil {
+			v = json.RawMessage(strings.TrimSpace(str))
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(v, &obj); err != nil || obj == nil {
+			return nil, fmt.Errorf("must be an object")
+		}
+		return v, nil
 	case "array":
 		// Some clients send an array JSON-encoded as a string
 		// ("[\"Bug\"]"); a plain string is a one-item list.
@@ -214,6 +235,14 @@ func normalise(p param, v json.RawMessage) (json.RawMessage, error) {
 				b, _ := json.Marshal([]string{t})
 				return b, nil
 			}
+		}
+		if p.Items != nil && p.Items["type"] == "integer" {
+			var ns []int64
+			if err := json.Unmarshal(v, &ns); err != nil {
+				return nil, fmt.Errorf("must be an array of integers")
+			}
+			b, _ := json.Marshal(ns)
+			return b, nil
 		}
 		if p.Items != nil {
 			var objs []map[string]json.RawMessage
@@ -305,6 +334,15 @@ func NewTools(c *Client, team string, profile Profile) (*Tools, error) {
 				if !tl.ReadOnly {
 					return nil, fmt.Errorf("reviewer tool %s is not read-only", tl.Name)
 				}
+				t.order = append(t.order, tl)
+			}
+		}
+	case ProfileReadOnly:
+		if !c.readOnly {
+			return nil, fmt.Errorf("the readonly profile needs a read-only client")
+		}
+		for _, tl := range all {
+			if tl.ReadOnly {
 				t.order = append(t.order, tl)
 			}
 		}

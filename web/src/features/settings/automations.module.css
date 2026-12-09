@@ -1,0 +1,18 @@
+/* The automations dialog (LAUN-257). It sits in a portal, so no page class reaches it. */
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fields {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  .form button,
+  .form select {
+    min-height: 40px;
+  }
+}

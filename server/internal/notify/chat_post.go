@@ -32,10 +32,11 @@ const (
 	ChatDiscord = "discord"
 	ChatCustom  = "custom"
 	ChatFluxer  = "fluxer"
+	ChatTeams   = "teams"
 )
 
 // ChatKinds lists the kinds in the order the admin page shows them.
-var ChatKinds = []string{ChatSlack, ChatDiscord, ChatFluxer, ChatCustom}
+var ChatKinds = []string{ChatSlack, ChatDiscord, ChatFluxer, ChatTeams, ChatCustom}
 
 // SlackHost is the only host a Slack webhook URL may name.
 const SlackHost = "hooks.slack.com"
@@ -228,6 +229,61 @@ func ParseFluxerWebhook(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// teamsHosts are the host suffixes a Microsoft Teams webhook URL may name, each
+// with the path prefix its URLs have (decisions-T63 #2). A host needs at least
+// one more label before the suffix.
+var teamsHosts = []struct{ suffix, path string }{
+	// Workflows (Power Automate) "When a Teams webhook request is received".
+	{"logic.azure.com", "/workflows/"},
+	// The newer Power Platform form of the same URL.
+	{"api.powerplatform.com", "/powerautomate/"},
+	// The retiring Office 365 connector URL.
+	{"webhook.office.com", "/webhookb2/"},
+}
+
+// MaxTeamsWebhookBytes bounds a Teams webhook URL: the signed query is long.
+const MaxTeamsWebhookBytes = 1024
+
+// ParseTeamsWebhook checks a Microsoft Teams webhook URL: https, a host that
+// ends in one of teamsHosts, port 443 or none, no user info, no fragment, no
+// encoded path, and the path prefix of that host. The query is allowed and
+// required in practice (the Workflows signature `sig` is in it); the whole URL
+// is the secret. The dial guard is the second line.
+func ParseTeamsWebhook(raw string) (*url.URL, error) {
+	if err := checkChars(raw, MaxTeamsWebhookBytes); err != nil {
+		return nil, err
+	}
+	if strings.Contains(raw, `\`) {
+		return nil, errors.New("must not contain a backslash")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, errors.New("must be a valid URL")
+	}
+	switch {
+	case u.Scheme != "https":
+		return nil, errors.New("must start with https://")
+	case u.User != nil:
+		return nil, errors.New("must not hold a user name or password")
+	case u.Fragment != "" || u.Opaque != "":
+		return nil, errors.New("must not have a fragment")
+	case u.RawPath != "":
+		return nil, errors.New("must not have an encoded path")
+	case u.Port() != "" && u.Port() != "443":
+		return nil, errors.New("must use port 443 or no port")
+	}
+	h := u.Hostname()
+	for _, t := range teamsHosts {
+		if strings.HasSuffix(h, "."+t.suffix) && len(h) > len(t.suffix)+1 && h == strings.ToLower(h) {
+			if !strings.HasPrefix(u.Path, t.path) || len(u.Path) == len(t.path) {
+				return nil, errors.New("must look like the URL Teams or Workflows gave you")
+			}
+			return u, nil
+		}
+	}
+	return nil, errors.New("must be on logic.azure.com, api.powerplatform.com or webhook.office.com")
+}
+
 // ParseChatWebhook checks a webhook URL for a kind.
 func ParseChatWebhook(kind, raw string) (*url.URL, error) {
 	switch kind {
@@ -237,6 +293,8 @@ func ParseChatWebhook(kind, raw string) (*url.URL, error) {
 		return ParseDiscordWebhook(raw)
 	case ChatFluxer:
 		return ParseFluxerWebhook(raw)
+	case ChatTeams:
+		return ParseTeamsWebhook(raw)
 	case ChatCustom:
 		return ParseCustomWebhook(raw)
 	}
@@ -307,6 +365,20 @@ func (m ChatMessage) body(kind string) ([]byte, error) {
 	case ChatDiscord, ChatFluxer: // Fluxer takes the Discord body
 		// allowed_mentions with an empty parse list: no mention can ping anyone.
 		v = map[string]any{"content": text, "allowed_mentions": map[string]any{"parse": []string{}}}
+	case ChatTeams:
+		// The Workflows webhook takes a message with one Adaptive Card attachment
+		// (Microsoft Learn, "Create incoming webhooks with Workflows for Microsoft
+		// Teams"); the card is one TextBlock.
+		v = map[string]any{"type": "message", "attachments": []any{map[string]any{
+			"contentType": "application/vnd.microsoft.card.adaptive",
+			"contentUrl":  nil,
+			"content": map[string]any{
+				"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+				"type":    "AdaptiveCard",
+				"version": "1.4",
+				"body":    []any{map[string]any{"type": "TextBlock", "text": text, "wrap": true}},
+			},
+		}}}
 	default:
 		v = map[string]any{"text": text, "kind": string(m.Event), "id": m.Identifier, "link": m.Link}
 	}
@@ -411,6 +483,11 @@ var (
 	slackEscaper        = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 	discordStateEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", "\\`", "|", `\|`,
 		">", `\>`, "[", `\[`, "]", `\]`, "<", `\<`)
+	// teamsEscaper: the markdown of an Adaptive Card TextBlock (emphasis, lists,
+	// links); a backslash makes a mark plain. "@" needs no rule: a card mentions
+	// nobody without an msteams entity, which a post never holds.
+	teamsEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", "\\`", "|", `\|`,
+		">", `\>`, "<", `\<`, "[", `\[`, "]", `\]`, "(", `\(`, ")", `\)`, "#", `\#`)
 	discordEscaper = strings.NewReplacer(`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", "\\`", "|", `\|`,
 		">", `\>`, "[", `\[`, "]", `\]`, "<", `\<`, "@", "@​")
 )
@@ -457,6 +534,11 @@ func discordStateName(name string) string {
 	return discordStateEscaper.Replace(cleanStateName(name))
 }
 
+// teamsStateName escapes for the markdown of an Adaptive Card TextBlock.
+func teamsStateName(name string) string {
+	return teamsEscaper.Replace(cleanStateName(name))
+}
+
 // customStateName: plain text for a receiver we do not know; angle brackets
 // become look-alike marks so no <!channel> or <@id> form is left.
 func customStateName(name string) string {
@@ -477,6 +559,8 @@ func stateArrow(kind string, m ChatMessage) string {
 		esc = slackStateName
 	case ChatDiscord, ChatFluxer:
 		esc = discordStateName
+	case ChatTeams:
+		esc = teamsStateName
 	}
 	from, to := esc(m.FromState), esc(m.ToState)
 	if strings.TrimSpace(from) == "" || strings.TrimSpace(to) == "" {
@@ -517,6 +601,12 @@ func ChatText(kind string, m ChatMessage) string {
 			b.WriteString("[" + discordEscaper.Replace(m.Identifier) + "] ")
 		}
 		b.WriteString(sentence + sep + "<" + link + ">")
+	case ChatTeams:
+		if m.Identifier != "" {
+			b.WriteString("\\[" + teamsEscaper.Replace(m.Identifier) + "\\] ")
+		}
+		// A markdown link; the parentheses of the URL are encoded so it cannot end early.
+		b.WriteString(sentence + sep + "[open in Launchpad](" + strings.NewReplacer("(", "%28", ")", "%29").Replace(link) + ")")
 	default:
 		if m.Identifier != "" {
 			b.WriteString("[" + m.Identifier + "] ")

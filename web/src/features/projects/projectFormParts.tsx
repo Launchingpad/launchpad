@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { DateField } from '../../ui/DatePicker';
 import { Floating } from '../../ui/Floating';
 import { IconChevron, IconClose, IconPlus } from '../../ui/Icons';
 import ui from '../../styles/ui.module.css';
-import { formatDay } from './projects';
+import { useFormatDay } from '../../lib/useFormatDay';
 import styles from './projects.module.css';
 
 /** A pill for a date (LAUN-177). It opens the app's Floating panel with a native date field, as the issue dialog does. */
@@ -21,6 +22,7 @@ export function DatePill({
   onOpenChange: (open: boolean) => void;
   onChange: (v: string) => void;
 }) {
+  const fmtDay = useFormatDay();
   const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const setTrigger = useCallback((el: HTMLButtonElement | null) => {
@@ -40,13 +42,13 @@ export function DatePill({
         className={`${ui.chipBtn} ${value ? '' : ui.chipUnset}`}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={value ? `${label}: ${formatDay(value)}` : label}
+        aria-label={value ? `${label}: ${fmtDay(value)}` : label}
         onMouseDown={(e) => {
           if (open) e.preventDefault();
         }}
         onClick={() => (open ? close(true) : onOpenChange(true))}
       >
-        <span>{value ? formatDay(value) : label}</span>
+        <span>{value ? fmtDay(value) : label}</span>
       </button>
       {open && anchor && (
         <Floating anchor={anchor} label={label} width={240} onClose={close}>
@@ -76,14 +78,14 @@ function DatePanel({
   return (
     <div className={styles.datePanel}>
       <label htmlFor={fieldId}>{label}</label>
-      <input
-        ref={field}
+      <DateField
+        inputRef={field}
         id={fieldId}
-        type="date"
+        name={label}
         className={ui.input}
         value={value}
         min={min || undefined}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={onChange}
       />
       <button
         type="button"
@@ -186,14 +188,16 @@ export function MilestonesCard({
                   onChange={(e) => !pending && onChange(r.key, { name: e.target.value, error: undefined })}
                   onKeyDown={enterAdds(r)}
                 />
-                <input
-                  type="date"
-                  className={ui.input}
+                <DateField
+                  id={`ms-${r.key}-date`}
+                  name={`Milestone ${i + 1} target date`}
                   aria-label={`Milestone ${i + 1} target date`}
+                  popover
+                  className={ui.input}
                   value={r.date}
                   disabled={r.done}
                   readOnly={pending}
-                  onChange={(e) => !pending && onChange(r.key, { date: e.target.value, error: undefined })}
+                  onChange={(v) => !pending && onChange(r.key, { date: v, error: undefined })}
                   onKeyDown={enterAdds(r)}
                 />
                 <button

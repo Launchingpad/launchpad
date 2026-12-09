@@ -46,14 +46,15 @@ SELECT id, archived_at FROM teams WHERE org_id = $1 AND id = $2 FOR KEY SHARE;
 
 -- name: InsertChatService :one
 -- scope: admin
-INSERT INTO chat_services (id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, updated_by, team_id)
-VALUES ($1, $2, $3, $4, $5, $6, $7, sqlc.arg('events')::text[], $8, $9, $10)
+INSERT INTO chat_services (id, org_id, name, kind, host, webhook_enc, seal_scope, events, enabled, updated_by, team_id, hourly_cap)
+VALUES ($1, $2, $3, $4, $5, $6, $7, sqlc.arg('events')::text[], $8, $9, $10, sqlc.narg('hourly_cap'))
 RETURNING *;
 
 -- name: UpdateChatService :one
 -- scope: admin
 -- name, team, events, enabled keep their value when the argument is NULL. A new
--- webhook (blob and host together) clears the status.
+-- webhook (blob and host together) clears the status. hourly_cap is the
+-- exception (LAUN-210): NULL means no cap, so it changes only when set_hourly_cap.
 UPDATE chat_services SET
   name        = COALESCE(sqlc.narg('name'), name),
   team_id     = COALESCE(sqlc.narg('team_id'), team_id),
@@ -61,6 +62,7 @@ UPDATE chat_services SET
   enabled     = COALESCE(sqlc.narg('enabled'), enabled),
   webhook_enc = COALESCE(sqlc.narg('webhook_enc'), webhook_enc),
   host        = COALESCE(sqlc.narg('host'), host),
+  hourly_cap  = CASE WHEN sqlc.arg('set_hourly_cap')::bool THEN sqlc.narg('hourly_cap')::int ELSE hourly_cap END,
   last_ok_at  = CASE WHEN sqlc.narg('webhook_enc')::bytea IS NOT NULL THEN NULL ELSE last_ok_at END,
   last_error  = CASE WHEN sqlc.narg('webhook_enc')::bytea IS NOT NULL THEN NULL ELSE last_error END,
   updated_by  = sqlc.arg('updated_by'), updated_at = now()

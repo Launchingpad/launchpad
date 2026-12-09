@@ -13,6 +13,7 @@ order); no team had a state of it. This file holds the judgment calls. Code:
    ignores it (an empty column; the picker lists it first). A switch would be
    a new column, a PATCH field and a second code path for one empty state.
    Add it later if a team asks; nothing here blocks that.
+   Addendum (LAUN-283): the switch now exists; see `decisions-T106-triage-settings.md`.
 2. **New teams: nine states.** `DefaultStates` starts with `Triage` (gray
    `#bec2c8`), so `CreateTeamTx` (API and first-run setup) gives position 0
    to Triage and 1 to 8 to the old eight.

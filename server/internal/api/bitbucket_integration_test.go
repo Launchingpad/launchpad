@@ -117,6 +117,9 @@ func bbFixture(t *testing.T, name string, mut func(m map[string]any)) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The Data Center fixtures name a made-up host; the test integration is
+	// Bitbucket Cloud, and a URL must be on the connection's host (LAUN-243).
+	raw = []byte(strings.ReplaceAll(string(raw), "bitbucket.example.test", "bitbucket.org"))
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)

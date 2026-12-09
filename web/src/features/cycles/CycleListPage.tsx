@@ -9,12 +9,36 @@ import { EmptyState, ErrorState, SkeletonRows } from '../../ui/States';
 import { cycleName, dateRange, percent, sectionCycles, type CycleKind } from './cycles';
 import { useNow } from './useNow';
 import { useCycleProgress } from './queries';
+import { burnModel } from './burnModel';
+import {
+  SUCCESS_FORMULA,
+  seriesOf,
+  successScore,
+  usesPoints,
+  verdictText,
+  verdictTitle,
+  type Measure,
+} from './cycleGraph';
 import ui from '../../styles/ui.module.css';
 import styles from './cycles.module.css';
 
 const PAST_SHOWN = 10;
 
-function Progress({ cycle, kind }: { cycle: Cycle; kind: CycleKind }) {
+function Progress({
+  cycle,
+  kind,
+  zone,
+  now,
+  measure,
+  weekend,
+}: {
+  cycle: Cycle;
+  kind: CycleKind;
+  zone: string;
+  now: number;
+  measure: Measure;
+  weekend?: readonly number[];
+}) {
   const q = useCycleProgress(cycle.id, { enabled: kind !== 'next', final: !!cycle.completedAt });
   if (kind === 'next') return <span className={styles.progress}>Not started</span>;
   if (q.isPending)
@@ -25,7 +49,12 @@ function Progress({ cycle, kind }: { cycle: Cycle; kind: CycleKind }) {
     );
   if (q.isError) return <span className={styles.progress}>Progress unavailable</span>;
   if (!q.data) return <span className={styles.progress}>No data yet</span>;
-  const pct = percent(q.data.done, q.data.scope);
+  // The same model as the chart, so the page and the list agree on the days, the unit and the verdict.
+  const m = burnModel(cycle, q.data.rows, zone, now, measure, kind === 'past', weekend);
+  const s = m?.last ?? seriesOf(q.data.row, usesPoints([q.data.row], measure));
+  const pct = percent(s.done, s.scope);
+  const v = kind === 'current' ? (m?.verdict ?? null) : null;
+  const score = kind === 'past' ? successScore(s) : null;
   return (
     <span className={styles.progress}>
       <span
@@ -39,8 +68,18 @@ function Progress({ cycle, kind }: { cycle: Cycle; kind: CycleKind }) {
         <span className={styles.fill} style={{ width: `${pct}%` }} />
       </span>
       <span>
-        {pct}% ({q.data.done}/{q.data.scope})
+        {pct}% ({s.done}/{s.scope} {s.unit})
       </span>
+      {v && (
+        <span data-verdict={v} title={verdictTitle(s.done, m?.verdictTarget ?? 0, s.unit)}>
+          {verdictText(v)}
+        </span>
+      )}
+      {score !== null && (
+        <span data-testid="cycle-success" title={SUCCESS_FORMULA}>
+          Success {score}%
+        </span>
+      )}
     </span>
   );
 }
@@ -52,6 +91,8 @@ function CycleRow({
   kind,
   zone,
   now,
+  measure,
+  weekend,
 }: {
   cycle: Cycle;
   base: string;
@@ -59,6 +100,8 @@ function CycleRow({
   kind: CycleKind;
   zone: string;
   now: number;
+  measure: Measure;
+  weekend?: readonly number[];
 }) {
   return (
     <li className={styles.row}>
@@ -75,7 +118,7 @@ function CycleRow({
         )}
       </Link>
       <span className={styles.dates}>{dateRange(cycle, zone, now)}</span>
-      <Progress cycle={cycle} kind={kind} />
+      <Progress cycle={cycle} kind={kind} zone={zone} now={now} measure={measure} weekend={weekend} />
     </li>
   );
 }
@@ -133,6 +176,8 @@ export function CycleListPage() {
                 kind={kind}
                 zone={teamRow.cycleTimezone}
                 now={now}
+                measure={teamRow.cycleMeasure}
+                weekend={teamRow.cycleWeekendDays}
               />
             ))}
           </ul>

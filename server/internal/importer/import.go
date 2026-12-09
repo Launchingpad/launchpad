@@ -207,7 +207,8 @@ func Run(ctx context.Context, pool *pgxpool.Pool, ex *Export, p *Plan, opts Opti
 	if !opts.DryRun {
 		objects = opts.Store
 	}
-	rows, err := Verify(ctx, q, org.ID, p, objects)
+	vp := r.verifyPlan()
+	rows, err := Verify(ctx, q, org.ID, vp, objects)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +224,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, ex *Export, p *Plan, opts Opti
 	}
 	rep.Committed = true
 	// An independent read after the commit: what is actually stored.
-	rows, err = Verify(ctx, dbq.New(pool), org.ID, p, objects)
+	rows, err = Verify(ctx, dbq.New(pool), org.ID, vp, objects)
 	if err != nil {
 		return rep, err
 	}
@@ -244,8 +245,11 @@ type run struct {
 	maps  map[string]map[string]uuid.UUID // entity -> Linear id -> dev-ops id
 	out   map[string]map[string]Outcome   // entity -> Linear id -> outcome
 	files *fileResolver
-	store ObjectStore
-	dir   *os.Root
+	// skippedIssues holds the source ids of issue rows left out because an
+	// alias holds their number (LAUN-378); what hangs on them is left out too.
+	skippedIssues map[string]bool
+	store         ObjectStore
+	dir           *os.Root
 	// stored is the id and key of each planned file (Plan.Files order).
 	stored     []storedFile
 	orgSlug    string
@@ -896,6 +900,7 @@ func (r *run) issues() error {
 		team   uuid.UUID
 	}
 	held := map[uuid.UUID]map[int32]uuid.UUID{}
+	aliased := map[uuid.UUID]map[int32]uuid.UUID{} // team -> number -> the issue that moved away
 	var todo []planned
 	var clashes []string
 	for _, is := range r.p.Issues {
@@ -912,12 +917,33 @@ func (r *run) issues() error {
 			for _, h := range rows {
 				held[teamID][h.Number] = h.ID
 			}
+			al, err := r.q.ImportTeamIssueAliases(r.ctx, dbq.ImportTeamIssueAliasesParams{OrgID: r.org, TeamID: teamID})
+			if err != nil {
+				return fmt.Errorf("issue aliases: %w", err)
+			}
+			aliased[teamID] = map[int32]uuid.UUID{}
+			for _, a := range al {
+				aliased[teamID][a.Number] = a.IssueID
+			}
 		}
 		id, mapped, err := r.idFor(EntIssue, is.ID, is.CreatedAt)
 		if err != nil {
 			return err
 		}
 		n, _ := whole(is.Number)
+		if owner, ok := aliased[teamID][n]; ok {
+			// A moved issue holds this number as an old identifier: skip the
+			// row, never an error (T93 #39). When the mover is this very
+			// issue, its mapping stays and what hangs on it is still written.
+			if owner != id {
+				if r.skippedIssues == nil {
+					r.skippedIssues = map[string]bool{}
+				}
+				r.skippedIssues[is.ID] = true
+			}
+			r.note(EntIssue, is.ID, OutSkip)
+			continue
+		}
 		if other, ok := held[teamID][n]; ok && other != id {
 			clashes = append(clashes, fmt.Sprintf("%s-%d", r.teamKeys[RefID(is.Team)], n))
 		}
@@ -1020,6 +1046,9 @@ func (r *run) stateChanges() error {
 		if err != nil {
 			return err
 		}
+		if r.skippedIssues[sc.IssueID] {
+			continue
+		}
 		issue, ok := r.target(EntIssue, sc.IssueID)
 		if !ok {
 			return fmt.Errorf("state change %s: issue not written", sc.SourceID)
@@ -1097,6 +1126,9 @@ func (r *run) comments() error {
 		}
 		var issue, doc *uuid.UUID
 		owner := Owner{Entity: EntComment, ID: id}
+		if c.IssueID != nil && r.skippedIssues[*c.IssueID] {
+			continue
+		}
 		if c.IssueID != nil && *c.IssueID != "" {
 			issue = r.ref(EntIssue, *c.IssueID)
 			owner.IssueID = issue
@@ -1151,6 +1183,9 @@ func (r *run) relations() error {
 			continue
 		}
 		typ := r.p.RelationType[rel.ID]
+		if r.skippedIssues[RefID(rel.Issue)] || r.skippedIssues[RefID(rel.RelatedIssue)] {
+			continue
+		}
 		a, okA := r.target(EntIssue, RefID(rel.Issue))
 		b, okB := r.target(EntIssue, RefID(rel.RelatedIssue))
 		if !okA || !okB {
@@ -1203,6 +1238,9 @@ func (r *run) relations() error {
 
 func (r *run) attachments() error {
 	for _, a := range r.p.Attachments {
+		if r.skippedIssues[RefID(a.Issue)] {
+			continue
+		}
 		meta := a.Metadata
 		if len(meta) == 0 || string(meta) == "null" || !json.Valid(meta) {
 			meta = json.RawMessage(`{}`)
@@ -1256,4 +1294,47 @@ func (r *run) counters() error {
 		r.rep.NextNumbers[t.Key] = next
 	}
 	return nil
+}
+
+// verifyPlan is the plan the end-of-run check compares with: the rows left
+// out because an alias holds their number (LAUN-378) are not expected, and
+// neither is what hangs on them. The caller's plan is not changed.
+func (r *run) verifyPlan() *Plan {
+	if len(r.skippedIssues) == 0 {
+		return r.p
+	}
+	vp := *r.p
+	vp.Expected = make(map[string]int, len(r.p.Expected))
+	for k, v := range r.p.Expected {
+		vp.Expected[k] = v
+	}
+	vp.Expected[EntIssue] -= len(r.skippedIssues)
+	for _, sc := range r.p.Changes {
+		if r.skippedIssues[sc.IssueID] {
+			vp.Expected[EntStateChange]--
+		}
+	}
+	for _, c := range r.p.Comments {
+		if c.IssueID != nil && r.skippedIssues[*c.IssueID] {
+			vp.Expected[EntComment]--
+		}
+	}
+	for _, rel := range r.p.Relations {
+		if r.skippedIssues[RefID(rel.Issue)] || r.skippedIssues[RefID(rel.RelatedIssue)] {
+			vp.Expected[EntRelation]--
+		}
+	}
+	for _, a := range r.p.Attachments {
+		if r.skippedIssues[RefID(a.Issue)] {
+			vp.Expected[EntAttachment]--
+		}
+	}
+	vp.Files = nil
+	for _, f := range r.p.Files {
+		if !r.skippedIssues[f.IssueID] {
+			vp.Files = append(vp.Files, f)
+		}
+	}
+	vp.Expected[EntFile] = len(vp.Files)
+	return &vp
 }

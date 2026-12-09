@@ -210,6 +210,18 @@ func attachProductIDs(ctx context.Context, q *dbq.Queries, orgID uuid.UUID, team
 			teams[i].ProductIDs = v
 		}
 	}
+	// LAUN-256: the old identifiers that a delete of the team would end.
+	aliases, err := q.CountIssueAliasesForTeams(ctx, dbq.CountIssueAliasesForTeamsParams{OrgID: orgID, TeamIds: ids})
+	if err != nil {
+		return fmt.Errorf("team old identifiers: %w", err)
+	}
+	for _, a := range aliases {
+		for i := range teams {
+			if teams[i].ID == a.TeamID {
+				teams[i].OldIdentifierCount = int(a.N)
+			}
+		}
+	}
 	return nil
 }
 

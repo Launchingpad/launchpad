@@ -261,6 +261,9 @@ type mrJSON struct {
 	Author       struct {
 		Username string `json:"username"`
 	} `json:"author"`
+	Reviewers *[]struct {
+		Username string `json:"username"`
+	} `json:"reviewers"`
 }
 
 func (m mrJSON) change() scm.Change {
@@ -271,12 +274,19 @@ func (m mrJSON) change() scm.Change {
 	case "closed":
 		state = "closed"
 	}
-	return scm.Change{
+	ch := scm.Change{
 		Number: m.IID, URL: m.WebURL, Title: m.Title, SourceBranch: m.SourceBranch,
 		Description: m.Description, Author: m.Author.Username, Draft: m.Draft || m.WIP,
 		Fork: m.SourceID != m.TargetID, HeadSHA: m.SHA, State: state,
 		Review: scm.ReviewNone, Checks: scm.ChecksNone, UpdatedAt: m.UpdatedAt,
 	}
+	if m.Reviewers != nil {
+		ch.ReviewersKnown = true
+		for _, r := range *m.Reviewers {
+			ch.Reviewers = append(ch.Reviewers, r.Username)
+		}
+	}
+	return ch
 }
 
 // GetChange reads one merge request. Its review and checks state are not read

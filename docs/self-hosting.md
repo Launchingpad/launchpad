@@ -63,6 +63,8 @@ cd launchpad
 deploy/deploy.sh
 ```
 
+Run `deploy/deploy.sh --help` for every option.
+
 On a terminal, the script asks for the bind address, the two host names
 and the two ports. Press Enter to take a default. The host names have no default, so you must
 set `WEB_HOST` and `FILES_HOST` on the first run (type them at the prompt, or export them). To give the answers up front,
@@ -316,6 +318,7 @@ Image signing, SBOMs and a vulnerability scan are future work. The record is
 
 ## Backups
 
+- Backups copy the version history of every document. Deleting text from a document does not purge it from the history; `DELETE /documents/{document}/versions` (admin scope) does.
 - The `backup` service writes a `pg_dump -Fc` file every night at
   `BACKUP_AT_UTC` (default 03:15 UTC) to the `<project>_backups` Docker
   volume and keeps `BACKUP_KEEP_DAYS` days (default 30).
@@ -334,6 +337,8 @@ To change hosts, export the whole install from **Settings**, **Platform**,
 **Move server** on the old server, then on the new, empty server (same
 release, setup link open) choose **Restore from a move file** on `/setup`.
 The page shows a passphrase once: keep it apart from the file.
+
+The move file copies document version history too (see Backups for how to purge it).
 
 - Both servers must run the same release. Stop using the old server before
   the final export: writes after the export are not in the file.

@@ -61,6 +61,23 @@ type cloudPR struct {
 		Nickname  string `json:"nickname"`
 		AccountID string `json:"account_id"`
 	} `json:"author"`
+	// Reviewers is the reviewer list of the payload; nil when it has none.
+	Reviewers *[]struct {
+		Nickname  string `json:"nickname"`
+		AccountID string `json:"account_id"`
+	} `json:"reviewers"`
+	// Participants carry each person's role and approval. When present they
+	// decide who still owes a review (LAUN-309): a reviewer who approved or asked
+	// for changes is not awaited. Nil when the payload has none.
+	Participants *[]struct {
+		Role     string `json:"role"`
+		Approved bool   `json:"approved"`
+		State    string `json:"state"`
+		User     struct {
+			Nickname  string `json:"nickname"`
+			AccountID string `json:"account_id"`
+		} `json:"user"`
+	} `json:"participants"`
 	Source struct {
 		Branch struct {
 			Name string `json:"name"`
@@ -108,6 +125,25 @@ func parseCloudPR(key string, body []byte) (scm.Event, error) {
 		Description: pr.Description, Author: firstNonEmpty(pr.Author.Nickname, pr.Author.AccountID),
 		Draft: pr.Draft, HeadSHA: pr.Source.Commit.Hash, Review: scm.ReviewNone, Checks: scm.ChecksNone,
 		OccurredAt: parseTime(cloudTimeFmt, pr.UpdatedOn),
+	}
+	switch {
+	case pr.Participants != nil:
+		ev.ReviewersRead = true
+		for _, p := range *pr.Participants {
+			if !strings.EqualFold(p.Role, "REVIEWER") || p.Approved || strings.EqualFold(p.State, "approved") || strings.EqualFold(p.State, "changes_requested") {
+				continue // not a reviewer, or one who already answered
+			}
+			if h := firstNonEmpty(p.User.Nickname, p.User.AccountID); h != "" {
+				ev.Reviewers = append(ev.Reviewers, h)
+			}
+		}
+	case pr.Reviewers != nil:
+		ev.ReviewersRead = true
+		for _, r := range *pr.Reviewers {
+			if h := firstNonEmpty(r.Nickname, r.AccountID); h != "" {
+				ev.Reviewers = append(ev.Reviewers, h)
+			}
+		}
 	}
 	// A fork (or a deleted fork: source.repository null) may name any ticket:
 	// open point 16. The source is compared with the destination repository
@@ -176,6 +212,15 @@ type dcPR struct {
 			Name string `json:"name"`
 		} `json:"user"`
 	} `json:"author"`
+	// Reviewers is the reviewer list of the payload; nil when it has none.
+	Reviewers *[]struct {
+		Approved bool   `json:"approved"`
+		Status   string `json:"status"`
+		User     struct {
+			Slug string `json:"slug"`
+			Name string `json:"name"`
+		} `json:"user"`
+	} `json:"reviewers"`
 	Links struct {
 		Self []struct {
 			Href string `json:"href"`
@@ -217,6 +262,17 @@ func parseDCPR(key string, body []byte) (scm.Event, error) {
 		Draft: pr.Draft, HeadSHA: pr.FromRef.LatestCommit, Review: scm.ReviewNone, Checks: scm.ChecksNone,
 		OccurredAt: at,
 	}
+	if pr.Reviewers != nil {
+		ev.ReviewersRead = true
+		for _, r := range *pr.Reviewers {
+			if r.Approved || strings.EqualFold(r.Status, "APPROVED") || strings.EqualFold(r.Status, "NEEDS_WORK") {
+				continue // already answered (LAUN-309)
+			}
+			if h := firstNonEmpty(r.User.Slug, r.User.Name); h != "" {
+				ev.Reviewers = append(ev.Reviewers, h)
+			}
+		}
+	}
 	ev.Fork = true
 	if f := pr.FromRef.Repository; f != nil && f.ID > 0 {
 		ev.SourceRepoKey = strconv.FormatInt(f.ID, 10)
@@ -225,7 +281,7 @@ func parseDCPR(key string, body []byte) (scm.Event, error) {
 	switch key {
 	case EventDCOpened:
 		ev.Action = scm.ActionOpened
-	case EventDCFromRef, EventDCModified:
+	case EventDCFromRef, EventDCModified, EventDCReviewers:
 		ev.Action = scm.ActionUpdated
 	case EventDCMerged:
 		ev.Action = scm.ActionMerged

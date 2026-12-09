@@ -1,7 +1,7 @@
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import { baseRoutes, makeIssue, mockApi } from '../../test/mockApi';
+import { baseRoutes, makeIssue, mockApi, searchHit } from '../../test/mockApi';
 import { renderApp } from '../../test/render';
 
 // LAUN-114: from inside a team the palette searches that team; a ticket number and the
@@ -9,20 +9,21 @@ import { renderApp } from '../../test/render';
 function setup() {
   return mockApi({
     ...baseRoutes([makeIssue(1)]),
-    'GET /api/v1/orgs/:org/issues': (r) => {
-      const q = r.url.searchParams.get('query');
+    // LAUN-371: the palette searches with GET /search (param `q`).
+    'GET /api/v1/orgs/:org/search': (r) => {
+      const q = r.url.searchParams.get('q');
       const team = r.url.searchParams.get('team');
       if (q === 'zzz' && team) return { json: { items: [], nextCursor: null } };
       if (q === 'zzz')
-        return { json: { items: [makeIssue(9, { title: 'zzz elsewhere' })], nextCursor: null } };
-      return { json: { items: [makeIssue(1)], nextCursor: null } };
+        return { json: { items: [searchHit(makeIssue(9, { title: 'zzz elsewhere' }))], nextCursor: null } };
+      return { json: { items: [searchHit(makeIssue(1))], nextCursor: null } };
     },
   });
 }
 
 /** The `team` param of every search call (those with a `query`) made for this text. */
 const teamsFor = (calls: { url: URL }[], text: string) =>
-  calls.filter((c) => c.url.searchParams.get('query') === text).map((c) => c.url.searchParams.get('team'));
+  calls.filter((c) => c.url.searchParams.get('q') === text).map((c) => c.url.searchParams.get('team'));
 
 async function openPalette(path: string) {
   const user = userEvent.setup();

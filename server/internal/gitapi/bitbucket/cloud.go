@@ -177,6 +177,11 @@ type cloudPR struct {
 	Participants *[]struct {
 		Approved bool   `json:"approved"`
 		State    string `json:"state"`
+		Role     string `json:"role"`
+		User     struct {
+			Nickname  string `json:"nickname"`
+			AccountID string `json:"account_id"`
+		} `json:"user"`
 	} `json:"participants"`
 	Author struct {
 		Nickname  string `json:"nickname"`
@@ -222,8 +227,17 @@ func (p cloudPR) change() scm.Change {
 		UpdatedAt: p.UpdatedOn,
 	}
 	if p.Participants != nil {
-		ch.ReviewKnown = true
+		ch.ReviewKnown, ch.ReviewersKnown = true, true
 		for _, r := range *p.Participants {
+			if strings.EqualFold(r.Role, "REVIEWER") && !r.Approved && !strings.EqualFold(r.State, "approved") && !strings.EqualFold(r.State, "changes_requested") {
+				h := r.User.Nickname
+				if h == "" {
+					h = r.User.AccountID
+				}
+				if h != "" {
+					ch.Reviewers = append(ch.Reviewers, h)
+				}
+			}
 			switch {
 			case strings.EqualFold(r.State, "changes_requested"):
 				ch.Review = scm.ReviewChangesRequested

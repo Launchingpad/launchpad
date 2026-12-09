@@ -28,7 +28,7 @@ function rules(css: string): [string, Record<string, string>][] {
     }
     const close = css.indexOf('}', open);
     const decl = Object.fromEntries(
-      [...css.slice(open + 1, close).matchAll(/(--[a-z-]+|color-scheme):\s*([^;]+);/g)].map((m) => [
+      [...css.slice(open + 1, close).matchAll(/(--[a-z0-9-]+|color-scheme):\s*([^;]+);/g)].map((m) => [
         m[1]!.replace(/^--/, ''),
         m[2]!.trim(),
       ]),
@@ -101,9 +101,6 @@ const UI: [string, string][] = [
   ['focus', 'bg-page'],
   ['focus', 'bg-card'],
   ['focus', 'surface'],
-  ['border-strong', 'bg'],
-  ['border-strong', 'bg-page'],
-  ['border-strong', 'surface'],
   ['accent-solid', 'bg'], // primary button, toggle on
   ['accent-solid', 'bg-page'],
 ];
@@ -143,6 +140,29 @@ describe('theme contrast (LAUN-235)', () => {
           expect(r, `${t[fg]} on ${t[bg]} = ${r.toFixed(2)}`).toBeGreaterThanOrEqual(3);
         });
       }
+      // LAUN-242: an input can sit on any fill (the issue detail card, a hovered row, a selected row), so the
+      // control border is checked on every background token, not on three (WCAG 1.4.11).
+      it(`${look} ${vname}: UI border-strong is at least 3:1 on every background`, () => {
+        for (const bg of backgrounds(t)) {
+          const r = ratio(t['border-strong']!, t[bg]!);
+          expect(
+            r,
+            `border-strong ${t['border-strong']} on ${bg} ${t[bg]} = ${r.toFixed(2)}`,
+          ).toBeGreaterThanOrEqual(3);
+        }
+      });
+      // LAUN-304: the Insights series colours are graphics: 3:1 on every background token.
+      it(`${look} ${vname}: the chart colours are at least 3:1 on every background`, () => {
+        for (let i = 1; i <= 8; i++) {
+          for (const bg of backgrounds(t)) {
+            const r = ratio(t[`chart-${i}`]!, t[bg]!);
+            expect(
+              r,
+              `chart-${i} ${t[`chart-${i}`]} on ${bg} ${t[bg]} = ${r.toFixed(2)}`,
+            ).toBeGreaterThanOrEqual(3);
+          }
+        }
+      });
       it(`${look} ${vname}: the state check covers every background token`, () => {
         expect(backgrounds(t).sort()).toEqual(
           [
@@ -228,5 +248,19 @@ describe('theme contrast (LAUN-235)', () => {
       expect(shape(look).shadow).toBe('none');
       expect(shape(look)['shadow-card']).toBe('none');
     }
+  });
+});
+
+// LAUN-401 (decisions-T141): the swimlane and display rules add no colour token: every var() in them is an
+// existing token, which every theme variant already redefines and tests above.
+describe('LAUN-401: swimlane rules use existing tokens only', () => {
+  it('names only tokens that tokens.css defines', () => {
+    const issues = readFileSync(resolve(process.cwd(), 'src/features/issues/issues.module.css'), 'utf8');
+    const start = issues.indexOf('/* LAUN-401: board swimlanes');
+    expect(start).toBeGreaterThan(0);
+    const used = [...issues.slice(start).matchAll(/var\(--([a-z0-9-]+)/g)].map((m) => m[1]!);
+    expect(used.length).toBeGreaterThan(0);
+    const defined = new Set([...read('tokens.css').matchAll(/--([a-z0-9-]+):/g)].map((m) => m[1]!));
+    for (const u of used) expect(defined.has(u), u).toBe(true);
   });
 });

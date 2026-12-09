@@ -376,6 +376,11 @@ func TestMoveRestore_RoundTrip(t *testing.T) {
 	src := newMoveEnv(t, moveEnvOpts{store: srcStore, logLevel: slog.LevelDebug})
 	admin := src.platformAdminToken()
 	is := src.createIssue(src.chen, map[string]any{"title": "carry me over", "description": "body"})
+	// LAUN-261: an issue made from a comment keeps source_comment_id through the move
+	// (issues and comments point at each other: the registry defers that column).
+	srcComment := src.threadComment(src.chen, is.Identifier, "a comment to carry", nil)
+	var fromComment tracker.Issue
+	src.must(201, src.do("POST", "/api/v1/orgs/orbit/comments/"+srcComment.ID.String()+"/issues", src.chen, map[string]any{})).json(t, &fromComment)
 	srcEvents := src.countRows(`SELECT count(*) FROM events`)
 	r, bundle := exportBundle(t, src, admin, true)
 	if n := src.countRows(`SELECT count(*) FROM events`); n != srcEvents {
@@ -398,6 +403,14 @@ func TestMoveRestore_RoundTrip(t *testing.T) {
 	}
 	if res.Header.Get("Cache-Control") != "no-store" {
 		t.Errorf("Cache-Control %q", res.Header.Get("Cache-Control"))
+	}
+	// LAUN-373: the restore session is a login (one row for each org of the
+	// person) and the install row is written in the same transaction.
+	if n := dst.countRows(`SELECT count(*) FROM audit_log WHERE action = 'login.succeeded' AND actor_id = '` + out.User.ID.String() + `'`); n != len(out.Orgs) {
+		t.Errorf("login rows %d, want %d", n, len(out.Orgs))
+	}
+	if n := dst.countRows(`SELECT count(*) FROM audit_log WHERE action = 'move.restored' AND org_id IS NULL`); n != 1 {
+		t.Errorf("move.restored rows %d, want 1", n)
 	}
 	var sess *http.Cookie
 	for _, c := range res.Cookies() {
@@ -425,6 +438,11 @@ func TestMoveRestore_RoundTrip(t *testing.T) {
 	dst.must(200, dst.do("GET", "/api/v1/orgs/orbit/issues/"+is.Identifier, tok, nil)).json(t, &got)
 	if got.Title != "carry me over" {
 		t.Fatalf("issue %+v", got)
+	}
+	var carried tracker.Issue
+	dst.must(200, dst.do("GET", "/api/v1/orgs/orbit/issues/"+fromComment.Identifier, tok, nil)).json(t, &carried)
+	if carried.SourceComment == nil || carried.SourceComment.ID != srcComment.ID {
+		t.Fatalf("sourceComment after the move: %+v", carried.SourceComment)
 	}
 	dst.must(200, dst.do("GET", "/api/v1/auth/session", dst.asSession(sess.Value), nil))
 	if dst.setupRequired() {
@@ -723,4 +741,34 @@ func TestMoveRestore_LargeStreamedRoundTrip(t *testing.T) {
 	if got := hex.EncodeToString(h2.Sum(nil)); got != want {
 		t.Fatalf("object checksum %s, want %s", got, want)
 	}
+}
+
+// LAUN-373: the restore's login and install rows are written in the import
+// transaction, so a table that refuses them rolls the whole restore back and
+// leaves the install in setup state with the link still usable.
+func TestMoveRestore_AuditRowFailureRollsBack(t *testing.T) {
+	src := newMoveEnv(t, moveEnvOpts{})
+	r, bundle := exportBundle(t, src, src.platformAdminToken(), false)
+	dst := newMoveEnv(t, moveEnvOpts{empty: true, keys: 0x33})
+	link := dst.mintLink()
+	// Only the rows of the restore itself are refused; rows of the bundle may load.
+	if _, err := dst.pool.Exec(context.Background(),
+		`ALTER TABLE audit_log ADD CONSTRAINT audit_refuse CHECK (action NOT IN ('login.succeeded', 'move.restored')) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	res := dst.restore(bytes.NewReader(bundle), link, r.Passphrase)
+	if b := readAll(t, res); res.StatusCode < 500 {
+		t.Fatalf("restore without its audit row: %d %s", res.StatusCode, b)
+	}
+	if !dst.setupRequired() {
+		t.Fatal("the install left setup state although the restore failed")
+	}
+	if n := dst.countRows(`SELECT count(*) FROM users`); n != 0 {
+		t.Fatalf("a failed restore left %d users", n)
+	}
+	// The link is still good: with the constraint gone the same restore works.
+	if _, err := dst.pool.Exec(context.Background(), `ALTER TABLE audit_log DROP CONSTRAINT audit_refuse`); err != nil {
+		t.Fatal(err)
+	}
+	dst.restoreOK(bytes.NewReader(bundle), link, r.Passphrase)
 }

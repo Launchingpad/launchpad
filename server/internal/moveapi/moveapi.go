@@ -29,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"devops/internal/audit"
 	"devops/internal/auth"
 	"devops/internal/dbq"
 	"devops/internal/httpx"
@@ -403,6 +404,17 @@ WHERE m.user_id = $1 ORDER BY o.slug`, u.ID)
 	})
 	if err != nil {
 		return login.Session{}, RestoreResponse{}, fmt.Errorf("insert restore token: %w", err)
+	}
+	// The restore session is a login: one row for each org of the person, and
+	// the install row, in the import transaction (decisions-T126 #6).
+	for i := range orgs {
+		if err := audit.Write(ctx, q, audit.Entry{OrgID: &orgs[i].ID, Action: audit.LoginSucceeded, ActorID: &u.ID,
+			Via: audit.ViaSession, SubjectType: audit.SubjectUser, SubjectID: &u.ID, Detail: audit.DetailWeb}); err != nil {
+			return login.Session{}, RestoreResponse{}, err
+		}
+	}
+	if err := audit.Write(ctx, q, audit.Entry{Action: audit.MoveRestored, Via: audit.ViaSystem}); err != nil {
+		return login.Session{}, RestoreResponse{}, err
 	}
 	return sess, RestoreResponse{
 		User: u, Orgs: orgs, CSRFToken: sess.CSRF,

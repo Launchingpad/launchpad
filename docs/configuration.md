@@ -116,3 +116,71 @@ The production stack sets most server variables for you (see
   `deploy/.env.example` lists the keys with placeholder values.
 - The MCP server also takes a flag: `--profile full` (default) or
   `--profile reviewer`. See [`mcp.md`](mcp.md).
+
+## Change a value
+
+### Production: `deploy/.env`
+
+`deploy/deploy.sh` writes `deploy/.env` on the first run (mode 0600, ignored
+by git). It holds your settings and the secrets it generated. After that
+first run, this file is the one place to change a value.
+
+To change a value:
+
+1. Edit `deploy/.env` on the server. Keep the form `KEY='value'`. A value
+   cannot hold a single quote or a line break. Host names are lower-case and
+   hold a dot. Keep the file mode 0600.
+2. Run `deploy/deploy.sh` again. It keeps every value in the file, checks
+   them, rebuilds what changed and restarts it. It adds a key that a newer
+   version needs, and it names the key. It never changes a value you set.
+   If a value is wrong, it names the key and stops.
+
+A variable exported in your shell does not reach the stack. Edit the file.
+If you change a host, port or bind address, change your reverse proxy to
+match.
+
+Set these on the first run only:
+
+- `DEPLOY_PROJECT` (default `launchpad`; never `dev-ops`): a new project
+  name makes new, empty volumes and leaves the old data behind.
+- `S3_BUCKET` (default `devops-attachments`): a new bucket name hides the
+  old attachments.
+
+Do not change these:
+
+- `POSTGRES_PASSWORD`, `SILO_ROOT_USER`, `SILO_ROOT_PASSWORD`: the volumes
+  were made with them. `deploy.sh` never makes them again.
+- `SETTINGS_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`: they seal the mail
+  secrets, the git tokens and webhook secrets, and the backup destination
+  secrets. There is no key rotation. A changed or lost key makes those
+  values unreadable and you must enter them again. If a key is missing or
+  wrong, restore it from your copy of `deploy/.env`. Do not make a new one.
+- The other generated values (`AUTH_OTP_PEPPER`, `S3_ACCESS_KEY`,
+  `S3_SECRET_KEY`, `OFFSITE_*`): leave them as they are.
+
+Keep a copy of `deploy/.env` off the server, in a password manager or an
+encrypted backup. Never commit, paste or print it. Do not delete it while
+the stack's volumes exist. Never run `--nuke` on an install that holds real
+data.
+
+### Dev stack: `server/docker-compose.yml`
+
+The dev stack has public, fixed values: the database password `devops`, the
+S3 keys, the login-code pepper and both encryption keys. It logs login
+codes. It is for one computer only. Never use these values, or this stack,
+in production.
+
+- Set the project name with `-p <name>`, or put `DEV_OPS_PROJECT=<name>` in
+  `server/.env` (ignored by git). There is no default.
+- Change the host ports with `DEV_OPS_APP_PORT` (8090), `DEV_OPS_PG_PORT`
+  (5433) and `DEV_OPS_S3_PORT` (9100). They bind to `127.0.0.1` only. If you
+  change the app port, also set `PUBLIC_BASE_URL` to match.
+- Put other overrides in `server/.env` too, or on the `up` command. Only
+  variables that `server/docker-compose.yml` writes as `${VAR}` take effect.
+  Run `docker compose -p <name> up -d` again after a change. Compose
+  recreates the container.
+- `AUTH_FIXED_OTP=000000` makes every login code `000000`. It must be
+  exactly 6 digits, `LOG_ENV` must be `local` or `test` (the dev stack's
+  default), and no Postmark token may be set. The production compose file
+  does not pass it, and the app refuses it outside `local` and `test`. Use
+  it on a throwaway stack only.

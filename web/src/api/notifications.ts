@@ -21,26 +21,33 @@ import { useToast } from '../ui/Toast';
 
 // The inbox of the signed-in person (decisions-T13 #27-#31, LAUN-37).
 
-export type InboxFilter = 'unread' | 'all' | 'archived';
-export const INBOX_FILTERS: InboxFilter[] = ['unread', 'all', 'archived'];
+export type InboxFilter = 'unread' | 'all' | 'archived' | 'snoozed';
+export const INBOX_FILTERS: InboxFilter[] = ['unread', 'all', 'archived', 'snoozed'];
 const PAGE = 30;
 
 type InboxData = InfiniteData<InboxNotificationList>;
 type CountData = { count: number };
 
-/** Does the row show in this filter's list? */
-export function inFilter(f: InboxFilter, n: Pick<InboxNotification, 'readAt' | 'archivedAt'>): boolean {
+type RowState = Pick<InboxNotification, 'readAt' | 'archivedAt'> & { snoozedUntil?: string | null };
+
+/** Does the row show in this filter's list? A snoozed row shows only in Snoozed (LAUN-293). */
+export function inFilter(f: InboxFilter, n: RowState): boolean {
   if (f === 'archived') return n.archivedAt !== null;
   if (n.archivedAt !== null) return false;
+  if (f === 'snoozed') return !!n.snoozedUntil;
+  if (n.snoozedUntil) return false;
   return f === 'all' || n.readAt === null;
 }
 
 /** Does the row count in the unread badge? */
-export const counts = (n: Pick<InboxNotification, 'readAt' | 'archivedAt'>): boolean =>
-  n.readAt === null && n.archivedAt === null;
+export const counts = (n: RowState): boolean => n.readAt === null && n.archivedAt === null && !n.snoozedUntil;
 
-export function filterQuery(f: InboxFilter): { state: 'unread' | 'all'; archived: boolean } {
-  return { state: f === 'unread' ? 'unread' : 'all', archived: f === 'archived' };
+export function filterQuery(f: InboxFilter): {
+  state: 'unread' | 'all';
+  archived: boolean;
+  snoozed: boolean;
+} {
+  return { state: f === 'unread' ? 'unread' : 'all', archived: f === 'archived', snoozed: f === 'snoozed' };
 }
 
 export function useUnreadCount() {
@@ -53,16 +60,38 @@ export function useUnreadCount() {
   });
 }
 
-export function useInbox(filter: InboxFilter) {
+/** LAUN-362 (decisions-T133): kinds and search words the server applies to every page, not only the loaded ones. */
+export interface InboxSearch {
+  kinds?: InboxNotification['kind'][];
+  q?: string;
+}
+
+export function useInbox(filter: InboxFilter, search?: InboxSearch) {
   const org = useOrgSlug();
   const q = filterQuery(filter);
+  const kinds = search?.kinds?.length ? [...search.kinds].sort().join(',') : undefined;
+  const words = search?.q?.trim() || undefined;
+  // A narrowed list lives under the key of its filter (the stream, a refresh and an access change reach it by
+  // prefix); a plain list keeps the key it always had.
+  const queryKey =
+    kinds || words
+      ? ([...keys.inbox(org, filter), 'find', kinds ?? '', words ?? ''] as const)
+      : keys.inbox(org, filter);
   return useInfiniteQuery({
-    queryKey: keys.inbox(org, filter),
+    queryKey,
     initialPageParam: undefined as string | undefined,
+    // While the next search answers, the last rows stay (the page also narrows them at once).
+    placeholderData:
+      kinds || words
+        ? (prev: InboxData | undefined, prevQuery) => (prevQuery?.queryKey[3] === filter ? prev : undefined)
+        : undefined,
     queryFn: ({ pageParam }) =>
       unwrap(
         client.GET('/api/v1/orgs/{org}/notifications', {
-          params: { path: { org }, query: { ...q, limit: PAGE, cursor: pageParam } },
+          params: {
+            path: { org },
+            query: { ...q, kinds, q: words, limit: PAGE, cursor: pageParam as string | undefined },
+          },
         }),
       ),
     getNextPageParam: (last) => last.nextCursor ?? undefined,
@@ -74,21 +103,44 @@ export function flatRows(data: InboxData | undefined): InboxNotification[] {
   return data?.pages.flatMap((p) => p.items) ?? [];
 }
 
+type ListSnapshot = [readonly unknown[], InboxData | undefined][];
+
+/** Every cached inbox list of the org: the plain ones and the narrowed ones, with the filter each belongs to. */
+function cachedLists(
+  qc: QueryClient,
+  org: string,
+): { key: readonly unknown[]; f: InboxFilter; data: InboxData }[] {
+  const out: { key: readonly unknown[]; f: InboxFilter; data: InboxData }[] = [];
+  for (const [key, data] of qc.getQueriesData<InboxData>({ queryKey: keys.inboxAll(org) })) {
+    const f = key[3] as InboxFilter;
+    if (data && INBOX_FILTERS.includes(f)) out.push({ key, f, data });
+  }
+  return out;
+}
+
+function snapshotLists(qc: QueryClient, org: string): ListSnapshot {
+  return cachedLists(qc, org).map((l) => [l.key, l.data]);
+}
+
+function restoreLists(qc: QueryClient, snapshot: ListSnapshot) {
+  for (const [key, data] of snapshot) qc.setQueryData(key, data);
+}
+
 function mapLists(
   qc: QueryClient,
   org: string,
   fn: (f: InboxFilter, rows: InboxNotification[]) => InboxNotification[],
 ) {
-  for (const f of INBOX_FILTERS) {
-    qc.setQueryData<InboxData>(keys.inbox(org, f), (old) =>
+  for (const { key, f } of cachedLists(qc, org)) {
+    qc.setQueryData<InboxData>(key, (old) =>
       old ? { ...old, pages: old.pages.map((p) => ({ ...p, items: fn(f, p.items) })) } : old,
     );
   }
 }
 
 function findRow(qc: QueryClient, org: string, id: string): InboxNotification | undefined {
-  for (const f of INBOX_FILTERS) {
-    const row = flatRows(qc.getQueryData<InboxData>(keys.inbox(org, f))).find((r) => r.id === id);
+  for (const { data } of cachedLists(qc, org)) {
+    const row = flatRows(data).find((r) => r.id === id);
     if (row) return row;
   }
   return undefined;
@@ -103,17 +155,26 @@ export function useUpdateNotification() {
   const org = useOrgSlug();
   const toast = useToast();
   return useMutation({
-    mutationFn: ({ id, ...body }: { id: string; read?: boolean; archived?: boolean }) =>
+    mutationFn: ({
+      id,
+      ...body
+    }: {
+      id: string;
+      read?: boolean;
+      archived?: boolean;
+      /** An ISO time to snooze until, or null to wake the row now (LAUN-293). */
+      snoozedUntil?: string | null;
+    }) =>
       unwrap(
         client.PATCH('/api/v1/orgs/{org}/notifications/{id}', {
           params: { path: { org, id } },
           body,
         }),
       ),
-    onMutate: async ({ id, read, archived }) => {
+    onMutate: async ({ id, read, archived, snoozedUntil }) => {
       await qc.cancelQueries({ queryKey: keys.inboxAll(org) });
       await qc.cancelQueries({ queryKey: keys.unread(org) });
-      const snapshot = INBOX_FILTERS.map((f) => [f, qc.getQueryData<InboxData>(keys.inbox(org, f))] as const);
+      const snapshot = snapshotLists(qc, org);
       const count = qc.getQueryData<CountData>(keys.unread(org));
       const before = findRow(qc, org, id);
       if (before) {
@@ -127,6 +188,9 @@ export function useUpdateNotification() {
               : archived
                 ? (before.archivedAt ?? new Date().toISOString())
                 : null,
+          // Archiving clears a snooze (decisions-T86 #3).
+          snoozedUntil:
+            snoozedUntil !== undefined ? snoozedUntil : archived ? null : (before.snoozedUntil ?? null),
         };
         mapLists(qc, org, (f, rows) =>
           rows.flatMap((r) => (r.id !== id ? [r] : inFilter(f, after) ? [after] : [])),
@@ -141,11 +205,37 @@ export function useUpdateNotification() {
     onError: (err, _v, ctx) => {
       // Not after an access reset of the inbox (T20 #76): the snapshot may hold rows of a team now hidden.
       if (ctx && ctx.gen === accessGeneration(qc, org)) {
-        for (const [f, data] of ctx.snapshot) qc.setQueryData(keys.inbox(org, f), data);
+        restoreLists(qc, ctx.snapshot);
         if (ctx.count) qc.setQueryData(keys.unread(org), ctx.count);
       }
       toast.show(errorMessage(err), { kind: 'error' });
     },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: keys.unread(org) });
+      void qc.invalidateQueries({ queryKey: keys.inboxAll(org) });
+    },
+  });
+}
+
+/**
+ * Delete every read row up to `before` (LAUN-293, decisions-T86 #14). `before` is the createdAt of the newest
+ * row the person has loaded, as for read-all. It cannot be undone, so the caller asks first.
+ */
+export function useDeleteRead() {
+  const qc = useQueryClient();
+  const org = useOrgSlug();
+  const toast = useToast();
+  return useMutation({
+    mutationFn: (before: string) =>
+      unwrap(
+        client.POST('/api/v1/orgs/{org}/notifications/delete-read', {
+          params: { path: { org } },
+          body: { before },
+        }),
+      ),
+    onSuccess: (r) =>
+      toast.show(r.deleted === 1 ? 'Deleted 1 read notification' : `Deleted ${r.deleted} read notifications`),
+    onError: (err) => toast.show(errorMessage(err), { kind: 'error' }),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: keys.unread(org) });
       void qc.invalidateQueries({ queryKey: keys.inboxAll(org) });
@@ -172,14 +262,15 @@ export function useReadAll() {
     onMutate: async (before) => {
       await qc.cancelQueries({ queryKey: keys.inboxAll(org) });
       await qc.cancelQueries({ queryKey: keys.unread(org) });
-      const snapshot = INBOX_FILTERS.map((f) => [f, qc.getQueryData<InboxData>(keys.inbox(org, f))] as const);
+      const snapshot = snapshotLists(qc, org);
       const count = qc.getQueryData<CountData>(keys.unread(org));
       const t = Date.parse(before);
       const now = new Date().toISOString();
       let newer = 0;
       mapLists(qc, org, (f, rows) =>
         rows.flatMap((r) => {
-          if (r.readAt !== null || r.archivedAt !== null || Date.parse(r.createdAt) > t) return [r];
+          if (r.readAt !== null || r.archivedAt !== null || r.snoozedUntil || Date.parse(r.createdAt) > t)
+            return [r];
           const after = { ...r, readAt: now };
           return inFilter(f, after) ? [after] : [];
         }),
@@ -193,7 +284,7 @@ export function useReadAll() {
     onError: (err, _v, ctx) => {
       // Not after an access reset of the inbox (T20 #76): the snapshot may hold rows of a team now hidden.
       if (ctx && ctx.gen === accessGeneration(qc, org)) {
-        for (const [f, data] of ctx.snapshot) qc.setQueryData(keys.inbox(org, f), data);
+        restoreLists(qc, ctx.snapshot);
         if (ctx.count) qc.setQueryData(keys.unread(org), ctx.count);
       }
       toast.show(errorMessage(err), { kind: 'error' });

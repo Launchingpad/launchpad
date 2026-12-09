@@ -1,0 +1,91 @@
+/* Document history (LAUN-303). */
+.histBody {
+  display: grid;
+  grid-template-columns: minmax(200px, 260px) minmax(0, 1fr);
+  gap: 12px;
+  min-height: 240px;
+}
+@media (max-width: 760px) {
+  .histBody {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.histList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 55vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.histItem {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--border);
+}
+.histItem:last-child {
+  border-bottom: 0;
+}
+.histItem:hover {
+  background: var(--surface-hover);
+}
+.histItemOn {
+  background: var(--surface-hover);
+  box-shadow: inset 3px 0 0 var(--accent-solid);
+}
+.histWho {
+  font-weight: 600;
+}
+.histTag,
+.histMeta {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.histPane {
+  min-width: 0;
+}
+.histNote {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.histDiff {
+  max-height: 55vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.histLine {
+  display: flex;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 0 8px;
+}
+.histMark {
+  flex: none;
+  width: 1.5em;
+  user-select: none;
+}
+.hist_add {
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+}
+.hist_del {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+}
+.hist_same {
+  color: var(--muted);
+}
+.dialogFooter {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
