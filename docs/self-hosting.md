@@ -313,7 +313,10 @@ The release workflow pushes
 `ghcr.io/launchingpad/launchpad-web:<version>` for amd64 and arm64 on each
 version tag, with the version and the full commit sha as tags and never
 `latest`. The version is the tag without the `v`. The images carry OCI labels.
-Image signing, SBOMs and a vulnerability scan are future work. The record is
+The web image listens on port 8080 and carries the full nginx config (web
+app and `/api`). It answers `421` for any Host other than `WEB_HOST` and `502`
+on `/api` when no API is reachable at `LAUNCHPAD_API_UPSTREAM`. The compose
+files set both. Image signing, SBOMs and a vulnerability scan are future work. The record is
 [`decisions-T45-docker-distribution.md`](internal/decisions-T45-docker-distribution.md).
 
 ## Backups

@@ -58,7 +58,7 @@ in the text):
   Only some `POST` routes take `Idempotency-Key` (create issue, comment and
   attachment; not `prepare`). It lasts 24 hours, per user, over the RAW body bytes.
 - Notification routes answer `403 forbidden` for an agent token (`refuseAgents`).
-- `web/deploy/nginx.conf.template` sends every unknown path to `index.html`
+- `web/deploy/nginx.conf.template` (removed in LAUN-437; now `web/deploy/default.conf.template`) sends every unknown path to `index.html`
   (`try_files $uri /index.html`). There is no `.well-known` file today.
 - The web issue page is `/:org/issue/:identifier` (`web/src/App.tsx`).
 - `.gitlab-ci.yml` of the server repo defines four jobs (`test`, `build`, `mcp-darwin`, `web`).
@@ -805,7 +805,7 @@ in the text):
       wildcard host (#38) it must be on the ROOT domain (`example.com`), which
       this stack's nginx does not serve; a wildcard therefore needs a change outside
       this repo.
-    **Today** `web/deploy/nginx.conf.template` answers any unknown path with
+    **Today** `web/deploy/nginx.conf.template` (removed in LAUN-437; now `web/deploy/default.conf.template`) answers any unknown path with
     `index.html` (200, HTML), so both files would be served as HTML and fail the
     check. The fix is two `location =` blocks and two small files in the web
     image, in the SERVER repo (`web/deploy/`), so it is an MR there (#60). It is part of

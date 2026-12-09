@@ -87,7 +87,7 @@ deploy-test:
 
 # shellcheck on the deploy scripts, in docker (no host install needed).
 SHELLCHECK_IMAGE ?= koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb
-DEPLOY_LINT_FILES := deploy/deploy.sh deploy/restore.sh deploy/test-restore.sh deploy/test-restore-remote.sh deploy/test-env.sh deploy/test-offsite.sh scripts/install-mcp.sh scripts/test-install-mcp.sh scripts/test-launchpad-plugin.sh plugins/launchpad/scripts/launchpad-mcp plugins/launchpad/lib/install-mcp.sh deploy/check-compose.sh deploy/test-compose-check.sh deploy/example-env.sh deploy/test-gen-env.sh deploy/test-move-nginx.sh deploy/test-compose-stack.sh deploy/caprover/gen-one-click.sh deploy/caprover/test-one-click.sh deploy/caprover/print-nginx-conf.sh scripts/gen-env.sh deploy/lib.sh deploy/backup/backup.sh scripts/export-public.sh scripts/audit-public.sh scripts/test-export.sh scripts/test-audit.sh
+DEPLOY_LINT_FILES := deploy/deploy.sh deploy/restore.sh deploy/test-restore.sh deploy/test-restore-remote.sh deploy/test-env.sh deploy/test-offsite.sh scripts/install-mcp.sh scripts/test-install-mcp.sh scripts/test-launchpad-plugin.sh plugins/launchpad/scripts/launchpad-mcp plugins/launchpad/lib/install-mcp.sh deploy/check-compose.sh deploy/test-compose-check.sh deploy/example-env.sh deploy/test-gen-env.sh deploy/test-move-nginx.sh deploy/test-compose-stack.sh deploy/caprover/test-one-click.sh web/deploy/05-launchpad-config-check.sh scripts/gen-env.sh deploy/lib.sh deploy/backup/backup.sh scripts/export-public.sh scripts/audit-public.sh scripts/test-export.sh scripts/test-audit.sh
 
 deploy-lint:
 	docker run --rm -v "$(abspath $(CURDIR)/..)":/mnt -w /mnt $(SHELLCHECK_IMAGE) -x $(DEPLOY_LINT_FILES)

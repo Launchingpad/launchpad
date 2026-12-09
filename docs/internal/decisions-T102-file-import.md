@@ -202,7 +202,7 @@ option. Each choice is listed so a later ticket can change it on purpose.
 
 32. **Behind nginx only this path takes more than 2 MiB.** `deploy/nginx/default.conf.template`
     (shared by `deploy/docker-compose.yml`, the root compose file and, through
-    `gen-one-click.sh`, the CapRover app) has a regex location
+    `gen-one-click.sh` (removed in LAUN-437; the image carries the file), the CapRover app) has a regex location
     `^/api/v1/orgs/[^/]+/import/file$` with `client_max_body_size 11m` and
     `proxy_request_buffering off`; `deploy/test-move-nginx.sh` proves 10 MiB passes,
     12 MiB is 413 and a sibling path stays at 2 MiB.
