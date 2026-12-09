@@ -63,7 +63,7 @@ docker run -d --name "$id-app" --network "$id" --network-alias app \
 # temp files at once, so looking for files would prove nothing; this does.
 docker run -d --name "$id-web" --network "$id" -p "127.0.0.1:$port:8080" \
 	--tmpfs /var/cache/nginx:size=32m --tmpfs /tmp:size=32m \
-	-e WEB_HOST=lp.example.com -e FILES_ORIGIN= -e API_ORIGIN= \
+	-e WEB_HOST=lp.example.com -e FILES_ORIGIN= -e API_ORIGIN= -e LAUNCHPAD_API_UPSTREAM=http://app:8080 \
 	-v "$scratch/templates":/etc/nginx/templates:ro "$nginx_image" >/dev/null
 
 base="http://127.0.0.1:$port"

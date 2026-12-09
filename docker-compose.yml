@@ -252,6 +252,9 @@ services:
       WEB_HOST: ${WEB_HOST}
       FILES_ORIGIN: https://${FILES_HOST}
       API_ORIGIN: ""
+      # Where /api goes (the nginx template reads it). The image default is the
+      # CapRover name, so the stacks set the compose service name.
+      LAUNCHPAD_API_UPSTREAM: http://app:8080
     volumes:
       # Replaces the image's server block with the same-origin one (/api goes
       # to the app). A config file, read-only. Run compose from this directory.

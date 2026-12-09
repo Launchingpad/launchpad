@@ -3157,7 +3157,7 @@ on a fast host and tests less on a slow one. Replaced with signals:
 
 ## LAUN-337: CapRover makes no dumps (documented, not built)
 
-The CapRover template (`deploy/caprover/one-click-app.yml.in`) has no `backup` service and no `offsite` worker, and CapRover
+The CapRover template (`deploy/caprover/one-click-app.yml.in`, removed in LAUN-437; the template is now `one-click-app.yml`) has no `backup` service and no `offsite` worker, and CapRover
 has no scheduler. So `backup_dumps` stays empty, the "no dump in 36 hours" banner (#41) always shows, and off-site backup
 cannot run there.
 

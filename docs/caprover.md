@@ -83,13 +83,29 @@ The web app's own nginx allows an unlimited restore upload on that one route.
 
 ## How the web app gets its config
 
-The web app uses the stock web image. At start, its command writes the
-production nginx config over the image's default one. That config comes from
-`deploy/nginx/default.conf.template`, and the template file
-`deploy/caprover/one-click-app.yml` holds a copy of it. Do not edit the copy.
-Edit `deploy/caprover/one-click-app.yml.in` or the nginx file, then run
-`deploy/caprover/gen-one-click.sh`. The test `deploy/caprover/test-one-click.sh`
-fails when the generated file is out of date.
+The web image carries the full production nginx config: the web app, `/api`,
+the streams, the size limits and the security headers. The one-click template
+makes the web app from the image name, with environment variables only. There
+is no Dockerfile line, no command and no config variable.
+
+| Variable | Meaning | Default in the image |
+|---|---|---|
+| `WEB_HOST` | public host name (required) | none |
+| `FILES_ORIGIN` | origin of the file store, for the CSP | empty |
+| `API_ORIGIN` | leave empty (the API is on the same host) | empty |
+| `LAUNCHPAD_API_UPSTREAM` | where `/api` goes, `http://HOST:PORT` | `http://srv-captain--launchpad-api:8080` |
+
+The image listens on port 8080 and carries the full config. It answers `421`
+for any Host other than `WEB_HOST`, and `502` on `/api` when no API app is
+reachable at `LAUNCHPAD_API_UPSTREAM`.
+
+The template sets all four. It sets `LAUNCHPAD_API_UPSTREAM` from the app name
+you chose. Change it only when you rename the API app.
+
+The config file is `deploy/nginx/default.conf.template`. The image holds a copy
+(`web/deploy/default.conf.template`). The test
+`deploy/caprover/test-one-click.sh` fails when the two differ. The compose
+stacks use the same file and set `LAUNCHPAD_API_UPSTREAM=http://app:8080`.
 
 ## Track develop
 
@@ -117,12 +133,8 @@ develop image exists.
    app `launchpad-api`, then Deployment, "Deploy via ImageName".
    Enter `ghcr.io/launchingpad/launchpad-api:develop` and deploy. Do the same
    for the web app `launchpad`, with `ghcr.io/launchingpad/launchpad-web:develop`.
-   The web app is built from the template's Dockerfile lines (its command
-   writes the nginx config at start). Deploying a bare image replaces those
-   lines and the command, so use "Deploy via Dockerfile" for the web
-   app and paste the template's lines (`FROM ...launchpad-web:develop` and the
-   `CMD`) instead. When you are not sure, change the `Launchpad version`
-   by creating a new app from the template.
+   An install made before release 0.3.1 must make the one-time switch first
+   (see "Switch an older install" below).
 4. **Redeploy after a push.** A tag that moves is not pulled again by
    itself. Redeploy by hand: in each app open the Deployment tab and use
    "Deploy via ImageName" again with the same image name, or run
@@ -143,34 +155,75 @@ form check and the tag names are checked; the redeploy steps are not.
 ## Update
 
 **Status: written from the repository. No one has tested it on a real
-CapRover install.** A note "Not yet tested" below marks a step that is a
-guess, not a result. Use the checklist at the end for the first real update,
-and write down what you see.
+CapRover install.** See "What was tested" below.
 
-What the repository tells us:
+An update is ONE value per app in the CapRover web interface. Nothing else
+changes. A deploy keeps the environment variables of the app.
 
-- The API app takes its image by name.
-- The web app and the files app are built from `dockerfileLines`. The
-  template sends those lines once, when it creates the apps. The web version
-  is inside them.
-- The web nginx config is in the variable `LAUNCHPAD_NGINX_CONF` of the app
-  `launchpad`. The web command writes it to a file at each start.
-- The API runs the database migrations at start. Migrations go forward only.
+**An install made before release 0.3.1** (web app from Dockerfile lines, with
+the variable `LAUNCHPAD_NGINX_CONF`) does the switch below ONCE, and not the
+plain steps here. After the switch, the plain steps work.
 
-### Before you start
+1. Read the release notes. Pick an exact release tag, for example `0.3.1`
+   (there is no `latest`). Check that BOTH images have the tag on GHCR.
+2. Back up the database (next part). Save the two keys
+   `SETTINGS_ENCRYPTION_KEY` and `BACKUP_ENCRYPTION_KEY`. Never change them.
+3. API: open the app `launchpad-api`, then Deployment, "Deploy via
+   ImageName". Enter `ghcr.io/launchingpad/launchpad-api:<version>` and deploy.
+   Open the app logs. A good result: the migrations run and there is no error.
+   If this step fails, stop. Do not deploy the web app.
+4. Web: open the app `launchpad`, then Deployment, "Deploy via ImageName".
+   Enter `ghcr.io/launchingpad/launchpad-web:<version>` and deploy.
+5. Check: `curl -sI https://<WEB_HOST>/` gives `HTTP/2 200`, and
+   `curl -sI https://<WEB_HOST>/healthz` gives `HTTP/2 200`.
+   Both apps must run the same version.
 
-1. Read the release notes. Look for a change to
-   `deploy/nginx/default.conf.template` and for new settings.
-2. Pick an exact release tag, for example `0.2.2`. There is no `latest`.
-   Check that BOTH images have the tag on GHCR:
-   `ghcr.io/launchingpad/launchpad-api:<version>` and
-   `ghcr.io/launchingpad/launchpad-web:<version>`.
-3. Never change `SETTINGS_ENCRYPTION_KEY` or `BACKUP_ENCRYPTION_KEY`. A
-   deploy keeps the environment variables of the app. Save the two values
-   somewhere safe: a backup cannot be read without them.
-4. Do the API step and the web step in one sitting. The two apps must run
-   the same version. If the API step fails, stop. Do not deploy the web app.
-5. Make the backup (next part).
+Do steps 3 and 4 in one sitting.
+
+The web image listens on port **8080**. In the app `launchpad`, open HTTP
+Settings and check that "Container HTTP Port" is `8080`. An app made from the
+template already has it. An app you made by hand on port 80 must be changed
+to 8080, or CapRover answers 502.
+
+A 502 on `/api` means the API app has another name than the image expects.
+Check `LAUNCHPAD_API_UPSTREAM` in the web app (see "How the web app gets its
+config"). A 502 on `/` usually means the wrong container port.
+
+None of this has run on a real CapRover install.
+
+### Switch an older install (one time)
+
+An install made with a template before release 0.3.1 runs the web app from
+Dockerfile lines and the variable `LAUNCHPAD_NGINX_CONF`. Switch it once. You
+need the name of your API app (default `launchpad-api`). **The order matters.**
+
+1. Open the app `launchpad`, then App Configs, Environmental Variables. Add
+   `LAUNCHPAD_API_UPSTREAM` = `http://srv-captain--<api app name>:8080`. With
+   the default names the image already has this value, but set it anyway. Check
+   that `WEB_HOST` and `FILES_ORIGIN` are there. Do NOT delete
+   `LAUNCHPAD_NGINX_CONF` yet. Save. (A Save restarts the app on the old
+   image. That is harmless: the old lines and the old variable are still there.)
+2. Open HTTP Settings and check that "Container HTTP Port" is `8080`.
+3. Open Deployment, "Deploy via ImageName". Enter
+   `ghcr.io/launchingpad/launchpad-web:<version>` (0.3.1 or newer) and deploy.
+   This replaces the old Dockerfile lines.
+4. Check `curl -sI https://<WEB_HOST>/` and `curl -sI https://<WEB_HOST>/healthz`:
+   both `HTTP/2 200`.
+5. Only now delete `LAUNCHPAD_NGINX_CONF` from the Environmental Variables and
+   save. The new image does not read it, so this is cleanup. A Save restarts
+   the app, so do it when a short restart is fine.
+
+**Do not reverse the order.** If you delete `LAUNCHPAD_NGINX_CONF` and save
+while the app still runs the OLD image, the restart runs the old command with
+an empty variable. It writes an empty nginx config, nginx has no server, and
+the site is down until you finish the deploy in step 3.
+
+What if the old command stays? A new image deployed with the OLD Dockerfile
+lines still starts. The old command writes the old config (from
+`LAUNCHPAD_NGINX_CONF`) over the image's own, so the app keeps the old config,
+`LAUNCHPAD_API_UPSTREAM` does nothing, and later nginx changes do not arrive.
+The image prints a notice in the app log when it sees this ("is not the image's
+own config"). Switch as above.
 
 ### Back up the database first
 
@@ -190,48 +243,6 @@ file off the server. When attachments matter, also copy the files volume
 `launchpad-files-data`. The database volume is `launchpad-db-data`. Check the
 real volume names with `docker volume ls`. Not yet tested on a real CapRover
 install.
-
-### Update the API
-
-Open the app `launchpad-api`, then Deployment. Use the box
-"Deploy via ImageName". Enter `ghcr.io/launchingpad/launchpad-api:<version>`
-and deploy. Then open the app logs. A good result: the migrations run, the
-log shows no error, and the app is running.
-
-### Update the web app
-
-Read this first. The app `launchpad` has no visible Dockerfile in CapRover.
-Use the box "Deploy via Dockerfile". Do NOT use "Deploy via ImageName" on
-this app. It replaces the Dockerfile lines, and the `CMD` line is lost.
-Without the `CMD` line, the web app does not write its nginx config, and it
-is broken.
-
-If the release changed the nginx config, do this FIRST, before the deploy.
-Make the new value of the variable:
-
-```
-deploy/caprover/print-nginx-conf.sh launchpad
-```
-
-Run it from a checkout of the release. `launchpad` is your app name. It prints
-the config with the API address filled in and with no indent. Open the app
-`launchpad`, then App Configs, Environmental Variables. Replace the value of
-`LAUNCHPAD_NGINX_CONF` with that output and save. Do not paste the block from
-`one-click-app.yml`. It has `$$cap_appname` placeholders and a YAML indent,
-and `/api` stops working. Not yet tested on a real CapRover install.
-
-Then open Deployment and use "Deploy via Dockerfile". Paste these two lines
-and replace `<version>`:
-
-```
-FROM ghcr.io/launchingpad/launchpad-web:<version>
-CMD ["/bin/sh", "-c", "printf '%s\\n' \"$LAUNCHPAD_NGINX_CONF\" > /etc/nginx/templates/default.conf.template && exec /docker-entrypoint.sh nginx -g 'daemon off;'"]
-```
-
-These lines come from `deploy/caprover/one-click-app.yml.in`. A good result:
-the app starts, the page loads and `/api` calls answer. Not yet tested on a
-real CapRover install. We do not know where CapRover keeps the saved
-definition of an app made from the template.
 
 ### Roll back
 
@@ -254,13 +265,35 @@ old version. Not yet tested on a real CapRover install.
    migration table. The other way is to stop `launchpad-db` and put back a
    copy of the volume `launchpad-db-data`.
 3. Restore the files volume only if attachments changed since the backup.
-4. Deploy the old version on BOTH apps. Use "Deploy via ImageName" on the
-   API. Use "Deploy via Dockerfile" on the web app, with the old `<version>`.
-   If the nginx config changed, put back the old `LAUNCHPAD_NGINX_CONF` too.
+4. Deploy the old version on BOTH apps with "Deploy via ImageName"
+   (`launchpad-api:<old version>` and `launchpad-web:<old version>`). A web
+   image older than 0.3.1 has no proxy config: an install on such an image needs
+   the old Dockerfile lines and `LAUNCHPAD_NGINX_CONF` of that release
+   (`docs/releases/v0.3.0.md`).
 5. Set the API instance count back to 1. Check the logs.
 
 The "Restore" option on the setup page is not for this. It takes a move file
 into an EMPTY install. It does not take a `pg_dump` file.
+
+### What was tested
+
+Tested on a laptop with Docker, not on CapRover: the web image built from
+`web/Dockerfile`, run on a Docker network with a stub API named
+`srv-captain--launchpad-api`, with no `LAUNCHPAD_NGINX_CONF`. It served the
+app, fell back to `index.html`, proxied `/api`, did not buffer or cut a
+stream, sent the security headers, enforced the size limits, and kept the
+calendar token out of the access log (the unsubscribe token path is still
+logged: a known issue). It also ran with a
+different upstream name set through `LAUNCHPAD_API_UPSTREAM`, and with the old
+command against the new image (see "Switch an older install"). The switch
+steps in their right order (add the variable, deploy the image, check, delete
+the old variable) kept `/`, `/healthz` and `/api` at 200 at every step on a
+stand-in for the old app. The reverse order (delete the variable on the old
+image) made nginx refuse connections. The template
+file was checked (YAML, placeholders, same nginx text as the stacks).
+
+NOT tested: a real CapRover (the one-click create, "Deploy via ImageName" on
+the web app, how CapRover treats the old Dockerfile lines when you switch).
 
 ### Checklist for the first real update
 
@@ -271,13 +304,12 @@ each line.
       copied it off the server. The two keys are saved.
 - [ ] API: the logs show the migrations and no error.
 - [ ] Web: the page loads and `/api` calls answer 200.
-- [ ] Same version: the Deployment tab of each app shows the same tag (the
-      image name of the API, the `FROM` line of the web app). Settings shows
-      no version.
-- [ ] Nginx change: after the variable change and the deploy,
-      `curl -sI https://<WEB_HOST>/` gives `HTTP/2 200`. Pass: 200 here and
-      200 from `curl -sI https://<WEB_HOST>/api/v1/health`. Fail: a 502 or a
-      404.
+- [ ] Same version: the Deployment tab of each app shows the same tag in
+      its image name. Settings shows no version.
+- [ ] Web image: the app has no `LAUNCHPAD_NGINX_CONF`, and the log has no
+      "NOTICE" line from `launchpad:`. `curl -sI https://<WEB_HOST>/` gives
+      `HTTP/2 200`, and so does `curl -sI https://<WEB_HOST>/healthz`.
+      Fail: a 502 or a 404.
 - [ ] Keys unchanged: Settings, Platform, Mail opens, and the saved values
       still show as saved.
 - [ ] Rollback on the spare install: do "Roll back", then sign in.
